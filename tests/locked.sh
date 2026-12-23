@@ -7,12 +7,14 @@ unset CDPATH
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 holder=
-trap 'if [ -n "$holder" ]; then kill "$holder" 2>/dev/null || true; fi; rm -f "$work/lock/pid" "$work/test-all.sh"; rmdir "$work/lock" "$work" 2>/dev/null || true' EXIT
+trap 'if [ -n "$holder" ]; then kill "$holder" 2>/dev/null || true; fi; rm -f "$work/lock/pid" "$work/test-all.sh" "$work/never"; rmdir "$work/lock" "$work" 2>/dev/null || true' EXIT
 MEDIA_TESTS_LOCK_FOR_ITS_OWN_TEST="$work/lock"
 export MEDIA_TESTS_LOCK_FOR_ITS_OWN_TEST
 
-# A run that is alive: a process whose command is a script named test-all.sh.
-printf '#!/bin/sh\nsleep 300\n' > "$work/test-all.sh"
+# A run that is alive: a process whose command is a script named test-all.sh. It waits at a pipe
+# nobody writes to, so it starts no process of its own, and ends when it is told to.
+mkfifo "$work/never"
+printf '#!/bin/sh\nread nothing < "%s"\n' "$work/never" > "$work/test-all.sh"
 sh "$work/test-all.sh" &
 holder=$!
 mkdir "$work/lock"
@@ -35,6 +37,12 @@ fi
 sh -c '. ./tests/lock.sh; unlock'
 if [ "$(cat "$work/lock/pid" 2>/dev/null)" != "$holder" ]; then
     echo "A run that didn't hold the lock removed it." >&2
+    exit 1
+fi
+
+# The stand-in for a run has no process of its own: one would go on after it, and after this test.
+if [ -n "$(pgrep -P "$holder" || true)" ]; then
+    echo "The stand-in for a run started a process of its own, which is left when the run is ended." >&2
     exit 1
 fi
 
