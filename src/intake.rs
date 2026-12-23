@@ -24,11 +24,37 @@ use crate::name::{self, Named, Unnamed};
 use crate::picture::{self, Unread};
 use crate::sizes::{self, Planned};
 
+/// The largest picture taken, in bytes, however large the largest file is set. A picture is
+/// held in memory whole while it is uploaded, and again by each job that makes a size of it;
+/// a film is not. An application that takes films of a gigabyte doesn't thereby take pictures
+/// of one.
+pub(crate) const MAX_PICTURE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// How many uploads are looked at and stored at once in one process. Each may hold a picture
+/// in memory twice over, so this, times twice the largest picture, is what uploads can take of
+/// a copy's memory. Further uploads wait their turn.
+const AT_ONCE: usize = 4;
+
+static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AT_ONCE);
+
+/// A turn at the door: held from before a file is looked at until it is stored or refused.
+pub(crate) type Turn = tokio::sync::SemaphorePermit<'static>;
+
+/// Waits for a turn. Whoever stops waiting, because their request ended, takes none.
+pub(crate) async fn turn() -> laravel::Result<Turn> {
+    TURNS
+        .acquire()
+        .await
+        .map_err(|closed| laravel::Error::msg(format!("the library takes no more uploads: {closed}")))
+}
+
 /// What a file is held to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// The largest file taken, in bytes.
     pub(crate) max_bytes: u64,
+    /// The largest picture taken, in bytes: never more than the largest file.
+    pub(crate) max_picture_bytes: u64,
     /// The most pixels a picture may have.
     pub(crate) max_pixels: u64,
     /// Whether the worker can resize a GIF and a WebP too.
@@ -48,6 +74,8 @@ pub(crate) enum Refused {
     Empty,
     /// It is larger than the largest file taken.
     TooBig,
+    /// It is a picture, and larger than the largest picture taken.
+    PictureTooBig,
     /// Its content is not what its name says it is.
     NotWhatItSays,
     /// It is named as a picture and can't be read as one.
@@ -107,6 +135,10 @@ impl Refused {
             Self::TooBig => format!(
                 "{file} exceeds the maximum upload size for this site, which is {}.",
                 in_words(limits.max_bytes)
+            ),
+            Self::PictureTooBig => format!(
+                "{file} is too large a file for a picture: at most {} are taken.",
+                in_words(limits.max_picture_bytes)
             ),
             Self::NotWhatItSays => {
                 format!(
@@ -188,11 +220,16 @@ pub(crate) fn look(path: &Path, sent: &str, limits: &Limits) -> Looked {
         }));
     };
 
-    // A picture is read whole: no more of the file than its size said, which is within the limit.
+    // A picture is read whole, so it is held to a limit of its own first.
+    let most = limits.max_picture_bytes.min(limits.max_bytes);
+    if size > most {
+        return Ok(Err(Refused::PictureTooBig));
+    }
+    // No more of the file than its size said, which is within the limit.
     let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    file.take(limits.max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limits.max_bytes {
-        return Ok(Err(Refused::TooBig));
+    file.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Ok(Err(Refused::PictureTooBig));
     }
     if !named.kind.is(FileFormat::from_bytes(&bytes)) {
         return Ok(Err(Refused::NotWhatItSays));
@@ -235,6 +272,7 @@ mod tests {
 
     const LIMITS: Limits = Limits {
         max_bytes: 1_000,
+        max_picture_bytes: 600,
         max_pixels: 1_000_000,
         resizes_every_picture: false,
     };
@@ -265,6 +303,20 @@ mod tests {
         let mut picture = b"\x89PNG\r\n\x1a\n".to_vec();
         picture.resize(1_001, 0);
         assert_eq!(looked("over.png", &picture), Err(Refused::TooBig));
+        // And a picture has a limit of its own, below the largest file's: it is held in memory.
+        picture.truncate(601);
+        assert_eq!(looked("large.png", &picture), Err(Refused::PictureTooBig));
+        picture.truncate(600);
+        assert_eq!(looked("fits.png", &picture), Err(Refused::NotAPicture));
+        assert!(looked("fits.pdf", &pdf(601)).is_ok());
+    }
+
+    #[test]
+    fn only_so_many_uploads_have_a_turn_at_once() {
+        let held: Vec<_> = (0..AT_ONCE).map(|_| TURNS.try_acquire().expect("a turn")).collect();
+        assert!(TURNS.try_acquire().is_err(), "more than {AT_ONCE} uploads had a turn");
+        drop(held);
+        assert!(TURNS.try_acquire().is_ok());
     }
 
     #[test]

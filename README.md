@@ -243,6 +243,10 @@ GIF or a WebP is kept as it is and shown as it is at every size. To give them si
 in the worker's image and set `MEDIA_IMAGEMAGICK=true`. Spatie's documentation says to sandbox it: it then runs on
 bytes that were uploaded. This package's tests don't run ImageMagick.
 
+A copy looks at four uploads at a time, and further ones wait their turn: each may hold a picture in memory twice
+over, so uploads take at most eight times the largest picture of a copy's memory. A picture's file is at most 64 MB
+however large `MEDIA_MAX_FILE_SIZE` is set: a film is handed on as a stream, a picture is not.
+
 A worker holds one picture at a time (`--concurrency`), decoded, at about four bytes a pixel: 160 MB for the largest
 picture the default `MEDIA_MAX_PIXELS` takes, and each size is a job of its own that reads the picture again. Set
 `MEDIA_MAX_PIXELS` to what the worker's memory allows: 24,000,000 for about 100 MB. A job that runs out of memory or

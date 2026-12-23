@@ -40,6 +40,9 @@ serde_json = "1"
 # Stores every file, makes every smaller size and keeps the `media` table. Held to the exact
 # release this package was tested with: its patch releases change its API.
 spatie-laravel-medialibrary = "=0.1.14"
+# The framework's own runtime, named here for one thing: counting the uploads that are being
+# looked at, so that only a few hold a picture in memory at once.
+tokio = { version = "1", default-features = false, features = ["sync"] }
 tracing = "0.1"
 
 [dev-dependencies]

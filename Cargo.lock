@@ -3684,6 +3684,7 @@ dependencies = [
  "spatie-laravel-medialibrary",
  "spatie-laravel-permission",
  "tempfile",
+ "tokio",
  "tracing",
  "zip",
 ]

@@ -77,6 +77,7 @@ impl<U> Library<U> {
 
         Limits {
             max_bytes: self.largest,
+            max_picture_bytes: self.largest.min(intake::MAX_PICTURE_BYTES),
             max_pixels: settings.max_pixels,
             resizes_every_picture: settings.imagemagick,
         }
@@ -456,6 +457,9 @@ impl<U: AdminUser> Resource for Library<U> {
         }
         let limits = self.limits();
         let sent = file.client_name().to_owned();
+        // Its turn: only so many uploads are looked at and stored at once, since each may hold a
+        // picture in memory. The turn is kept until the file is stored or refused.
+        let turn = intake::turn().await?;
         // The file is looked at on a thread of its own: it is read from the disk, and a picture
         // is held in memory while what was written beside it is taken out.
         let looked = {
@@ -475,6 +479,7 @@ impl<U: AdminUser> Resource for Library<U> {
         let file = file.clone();
 
         actor::to_the_end(async move {
+            let _turn = turn;
             let added = db::transaction(async |_| add::<U>(&entered, taken, &file).await).await;
             let (item, media) = match added {
                 Ok(added) => added,
