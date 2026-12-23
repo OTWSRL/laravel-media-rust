@@ -733,8 +733,24 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
         log.iter().any(|line| line.contains("connection test failed")),
         "a failed test is in the log"
     );
+    assert!(
+        log.iter().any(|line| line.starts_with("aws_")),
+        "the storage client's own lines are among those looked at"
+    );
     for line in &log {
-        assert!(!line.contains(&secret), "the log holds the secret: {line}");
+        assert!(
+            !line.contains(&secret),
+            "the log holds the secret: {}",
+            &line[..line.len().min(200)]
+        );
+        // The access key's ID is in no line of this package's or the admin's. The storage
+        // client's own lines name it when the log is kept at debug level, as they do for a
+        // bucket of the environment's: that is said in the README.
+        assert!(
+            !line.starts_with("otwdesign_") || !line.contains(&key),
+            "the package's log holds the access key: {}",
+            &line[..line.len().min(200)]
+        );
         assert!(
             !line.contains("a-wrong-secret-typed"),
             "the log holds a typed secret: {line}"

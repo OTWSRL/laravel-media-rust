@@ -489,7 +489,9 @@ network; the folder is added to it), the access key ID and the secret access key
   runs the same test for a saved bucket, and so does "Store new files here" before it chooses one.
 - **The keys are kept encrypted with the application's key** (`APP_KEY`), by the framework's own encryption, bound
   to the bucket they were saved for. The secret is never sent to a browser again: the form shows that a key is
-  saved, by the last four characters of its ID, and leaving both boxes empty keeps it. Neither is written to the log.
+  saved, by the last four characters of its ID, and leaving both boxes empty keeps it. The secret is in no line of
+  the log, the storage client's own included, at any level. The access key's ID is in none of this package's lines;
+  the storage client names it in its own lines at debug level, as it does for a bucket of the environment's.
 - **When `APP_KEY` changes, the saved keys can't be read** (unless the old key is in the framework's
   `APP_PREVIOUS_KEYS`). The screen says so and asks for them again. Until then the files of that bucket are still
   listed and served, since an address needs no key; an upload to it is refused with that reason, and a deleted
