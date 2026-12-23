@@ -603,6 +603,28 @@ def the_load_balancer_keeps_nothing_it_does_not_hand_on():
         check(scenario, "what a web copy holds after a stranger's upload", files_in(container), [])
 
 
+def the_load_balancer_names_no_copy():
+    """Nothing a visitor is answered says where a copy is: no header carries an address of the
+    network the copies are on, a copy's name there, or a header that is the test's alone."""
+    scenario = "what an answer says of the copies"
+    inside = {BALANCER}
+    for service in ["web", "worker", "proxy"]:
+        for container in containers(service):
+            inside |= {address(container), container[:12], docker("inspect", "--format", "{{.Name}}", container).stdout.strip().lstrip("/")}
+    answers = [("a page", raw("GET", "/", {})), ("the health check", raw("GET", "/up", {})),
+               ("the sign-in page", raw("GET", "/admin/login", {})),
+               ("the library, asked by a stranger", raw("GET", "/admin/media", {})),
+               ("an address nothing answers at", raw("GET", "/nowhere", {})),
+               ("a refused upload", raw("POST", "/admin/media/upload", {"Content-Type": "multipart/form-data; boundary=x"}, b"--x--\r\n")),
+               ("a body the load balancer refuses", raw("POST", "/admin/login", {}, b"a" * (128 * 1024)))]
+    for what, (status, headers) in answers:
+        holds(scenario, f"{what} was answered", isinstance(status, int), str(status))
+        said = " ".join(f"{name}: {value}" for name, value in headers.items())
+        named = sorted(word for word in inside if word and word in said)
+        check(scenario, f"{what}: what its headers name of the stack", (named, re.findall(r"\b172\.31\.96\.\d+\b", said)), ([], []))
+        check(scenario, f"{what}: headers that name a copy", [name for name in headers if name.lower() in ("x-copy", "x-upstream", "x-served-by", "x-backend", "via")], [])
+
+
 def a_file_as_large_as_the_library_takes_goes_through(art):
     scenario = "a large file"
     proxy = containers("proxy")[0]
@@ -712,6 +734,12 @@ def passwords_are_stored_at_the_cost_the_framework_sets():
     holds(scenario, "the lowest cost of a stored password is the framework's own or more", lowest.isdigit() and int(lowest) >= 12, lowest)
 
 
+# What the README's "Sizes" says of a worker's memory, in megabytes: the most that was measured,
+# and what to give a worker. The example (compose.yml) holds its worker to the second.
+MEASURED = 465
+GIVEN = 768
+
+
 def the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art):
     """The worker is held to the memory the README names for it. The pictures that take a worker
     the most, at the largest the library lets in, each get their sizes there, and the worker is
@@ -719,7 +747,7 @@ def the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art):
     scenario = "the worker's memory"
     worker = containers("worker")[0]
     limit = json.loads(docker("inspect", worker).stdout)[0]["HostConfig"]["Memory"]
-    check(scenario, "the worker's memory limit, in megabytes", limit // (1024 * 1024), 512)
+    check(scenario, "the worker's memory limit, in megabytes", limit // (1024 * 1024), GIVEN)
     largest = [
         # A progressive JPEG of four channels, as a printer's picture has them: the heaviest kind.
         ("Largest Print.jpg", jpeg_of(6324, 6324, 4, progressive=True)),
@@ -745,11 +773,13 @@ def the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art):
     check(scenario, "the worker was killed for its memory", state["State"]["OOMKilled"], False)
     check(scenario, "how often the worker was started again", state["RestartCount"], 0)
     check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
-    # What the kernel counted for the worker at its fullest: these pictures were heavy, and fitted.
+    # What the kernel counted for the worker at its fullest. These pictures were the heavy ones
+    # (the heaviest alone takes over 400 MB), and took no more than the README says was measured.
     counted = docker("exec", worker, "cat", "/sys/fs/cgroup/memory.peak", check_status=False).stdout.strip()
     peak = int(counted) // (1024 * 1024) if counted.isdigit() else 0
-    holds(scenario, "the worker held a picture of hundreds of megabytes, within its limit", 250 <= peak <= 512, f"{peak} MB")
-    print(f"The worker's memory at its fullest, for the three heaviest kinds of picture: {peak} MB of 512.")
+    holds(scenario, f"the worker's memory at its fullest is between 400 MB and the {MEASURED} MB the README names, with a tenth over",
+          400 <= peak <= MEASURED * 11 // 10, f"{peak} MB")
+    print(f"The worker's memory at its fullest, for the three heaviest kinds of picture: {peak} MB of {GIVEN}.")
     # One sixteen-bit picture more than the library takes is refused at the door, and says why.
     refused = upload(art, "Too Deep.png", png_of(6324, 3163, 16, 6), timeout=120)
     check(scenario, "a picture of sixteen bits over half the pixels", refused.status, 422)
@@ -797,6 +827,7 @@ def main():
         a_picture_put_into_a_text_is_shown_to_visitors(art, item)
     refused_uploads_take_no_copy_out()
     the_load_balancer_keeps_nothing_it_does_not_hand_on()
+    the_load_balancer_names_no_copy()
     a_file_as_large_as_the_library_takes_goes_through(art)
     the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art)
     a_deleted_file_does_not_wait_behind_pictures(art)

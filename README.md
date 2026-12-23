@@ -297,7 +297,7 @@ Each picture below was uploaded once to a worker container started for it, at th
 `MEDIA_MAX_PIXELS` lets in (6324 × 6324, 40.0 megapixels, unless said), and got its three sizes; the number is the
 most memory the container held, as the kernel counted it (`memory.peak`). The build was the example site's image
 (`tests/stack/Dockerfile`: Debian, the `stack` profile, `opt-level = 1`), in Docker Desktop on an Apple M2 Max
-(linux/arm64), on 23 December 2026.
+(linux/arm64), on 23 December 2026. The pictures were of one colour, a few hundred kilobytes each.
 
 | Picture | Most memory |
 | --- | --- |
@@ -307,16 +307,26 @@ most memory the container held, as the kernel counted it (`memory.peak`). The bu
 | PNG, 8-bit colour with what shows through; a palette with it; 16-bit grey with it | 266 MB |
 | PNG, 16-bit colour, 5163 × 5163 (26.7 megapixels: the most taken at six bytes a pixel) | 250 MB |
 | PNG, 16-bit colour with what shows through, 6324 × 3162 (20.0 megapixels: the most at eight) | 217 MB |
+| each of the last three, with a record that says the camera was on its side | 318 MB |
 | JPEG, baseline, of three or of four channels | 229 MB |
-| JPEG, progressive, of three channels | 243 MB |
-| JPEG, progressive, of four channels (CMYK) | 320 MB |
+| JPEG, progressive, of three channels, two of them at half size (as most programs write a photo) | 243 MB |
+| JPEG, progressive, of three channels at full size | 360 MB |
+| JPEG, progressive, of four channels (CMYK), two of them at half size | 320 MB |
+| JPEG, progressive, of four channels at full size, upright or on its side | 435 MB |
+| a worker that goes on working: the four heaviest kinds and a small picture in turn, eight times over | 465 MB |
 
-Give a worker **512 MB**: the most that was measured, with room to spare. `tests/stack/compose.yml` holds its
-worker to that, and `./test-all.sh` uploads the three heaviest kinds there and checks that each got its sizes and
-that the worker was not killed. A worker held to less is killed by one such picture and, since the job is tried
-again, killed again when it is back. Where a worker must be smaller, lower `MEDIA_MAX_PIXELS`: what a picture takes
-grows with its pixels, at about eight bytes a pixel for the heaviest kind. With `--concurrency` above 1, it is this
-much for each picture being resized at once.
+The heaviest picture is a progressive JPEG whose four channels are all at full size: its decoder keeps the numbers
+of every block of every channel while it reads the scans. That came to about eleven bytes a pixel. A worker that
+has resized such pictures before holds a little more for the next one than a new worker does: over eight turns the
+most it held rose to 465 MB in the second turn and stayed there.
+
+Give a worker **768 MB**: the most that was measured, and half as much again. `tests/stack/compose.yml` holds its
+worker to that, and `./test-all.sh` uploads the three heaviest kinds there and checks that each got its sizes, that
+the worker was not killed, and that it took no more than was measured here and a tenth. A worker held to less than
+a picture takes is killed by it and, since the job is tried again, killed again when it is back. Where a worker
+must be smaller, lower `MEDIA_MAX_PIXELS`: what a picture takes grows with its pixels. With `--concurrency` above
+1, it is this much for each picture being resized at once. Not measured: a picture with ImageMagick switched on,
+which is another program's memory (its own limits are named above).
 
 `MEDIA_MAX_PIXELS` above 64,000,000 is read as that: Spatie's library decodes no larger picture.
 

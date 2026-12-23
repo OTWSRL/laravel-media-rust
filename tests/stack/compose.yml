@@ -96,11 +96,11 @@ services:
     # The removal of deleted files first, then the sizes of new pictures, then the
     # application's own work: a deleted file never waits behind someone's pictures.
     command: ["queue:work", "--queue=media,media-sizes,default", "--sleep=1"]
-    # What a worker was measured to take for the largest pictures the library lets in, with
-    # room to spare: README, "Sizes". A worker held to less is killed by one such picture,
-    # and again each time it starts.
-    mem_limit: 512m
-    memswap_limit: 512m
+    # What a worker was measured to take for the heaviest pictures the library lets in (465 MB,
+    # for a worker that goes on working), and half as much again: README, "Sizes". A worker
+    # held to less than such a picture takes is killed by it, and again each time it starts.
+    mem_limit: 768m
+    memswap_limit: 768m
     depends_on:
       install:
         condition: service_completed_successfully
