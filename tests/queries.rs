@@ -123,8 +123,9 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
     let queries = Queries::listen();
 
     // An upload. The admin's two. The admin's look at the person once the upload's body has
-    // arrived: their row and their grants. The same look again, inside the transaction that
-    // writes, with the row held. The item. Then Spatie's own four: the owner's other media
+    // arrived: their row and their grants. The places an administrator saved, to learn where
+    // the file goes. The same look at the person again, inside the transaction that writes,
+    // with the row held. The item. Then Spatie's own four: the owner's other media
     // (there are none), its row, the row again with where the file went, and the media as it
     // stands. A picture with sizes adds what its queue writes; this one has none.
     //
@@ -204,7 +205,9 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
 /// once more when the body has arrived, in front of the resource: the person's row and their
 /// grants, two more. Where sessions are kept in the database or in files, each look at the
 /// person also asks whether the session is still stored; a test's sessions are kept in memory.
-const UPLOAD: usize = 11;
+/// It is 12 since an administrator can choose where new files go: an upload reads the saved
+/// places once, to learn which takes it, or that none was chosen and the environment decides.
+const UPLOAD: usize = 12;
 /// What a save runs. The admin's two. The file as the form shows it, which the admin reads
 /// before it lets a save through: the item, its media, its uploader's name. Then the save
 /// itself: the item, held; the person again, their row and their grants; the write.

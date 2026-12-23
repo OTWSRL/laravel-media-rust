@@ -41,6 +41,7 @@ for name in $(env | sed -n 's/^\(COMPOSE_[A-Za-z0-9_]*\)=.*/\1/p'); do
 done
 # What the tests read. Nothing a shell exported under these names plays a part.
 unset MEDIA_TEST_DATABASE_URL MEDIA_TEST_STORE_KEY MEDIA_TEST_STORE_SECRET MEDIA_TEST_STORE_REQUIRED
+unset MEDIA_TEST_STORE_ADDRESS
 unset MEDIA_TEST_MB3_DATABASE_URL MEDIA_TEST_MB3_REQUIRED
 cd "$(dirname "$0")"
 quick=

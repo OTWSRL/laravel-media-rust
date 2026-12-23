@@ -15,8 +15,15 @@ use common::files::{self, SECRETS};
 use common::*;
 use laravel::testing::prelude::*;
 
-/// Where the store is. Not a setting: the tests write to it and delete from it.
-const STORE: &str = "http://127.0.0.1:9961";
+/// Where the store is: the test servers' own. Whoever runs a second set of test servers beside
+/// them names theirs in `MEDIA_TEST_STORE_ADDRESS`; `./test-all.sh` takes the name away, so that
+/// a whole run always writes to, and deletes from, the store it asked for.
+fn store() -> String {
+    std::env::var("MEDIA_TEST_STORE_ADDRESS")
+        .ok()
+        .filter(|address| !address.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:9961".to_owned())
+}
 const BUCKET: &str = "media-tests";
 
 fn key_and_secret() -> Option<(String, String)> {
@@ -54,7 +61,7 @@ fn in_a_bucket() -> Application {
 
     bare()
         .with_env("MEDIA_DISK", "s3")
-        .with_env("AWS_ENDPOINT", STORE)
+        .with_env("AWS_ENDPOINT", store())
         .with_env("AWS_BUCKET", BUCKET)
         .with_env("AWS_USE_PATH_STYLE_ENDPOINT", "true")
         .with_env("AWS_DEFAULT_REGION", "us-east-1")
@@ -123,7 +130,7 @@ async fn a_photo_goes_to_the_bucket_and_is_served_from_there_as_what_it_is(app: 
     let file = taken.json()["row"]["file"].clone();
     let address = file["url"].as_str().expect("the file's address").to_owned();
     // The address is the bucket's, in this application's folder of it, under the stored name.
-    assert!(address.starts_with(&format!("{STORE}/{BUCKET}/t")), "{address}");
+    assert!(address.starts_with(&format!("{}/{BUCKET}/t", store())), "{address}");
     assert!(address.ends_with("/from-my-phone.jpg"), "{address}");
 
     // Anyone can fetch it there, and is told it is a JPEG. What they get holds nothing of the
@@ -161,12 +168,12 @@ async fn a_photo_goes_to_the_bucket_and_is_served_from_there_as_what_it_is(app: 
         .header("content-security-policy")
         .unwrap_or_default()
         .to_owned();
-    let folder = address[format!("{STORE}/{BUCKET}/").len()..]
+    let folder = address[format!("{}/{BUCKET}/", store()).len()..]
         .split('/')
         .next()
         .expect("the application's folder of the bucket");
     assert!(
-        policy.contains(&format!("img-src 'self' data: {STORE}/{BUCKET}/{folder}/;")),
+        policy.contains(&format!("img-src 'self' data: {}/{BUCKET}/{folder}/;", store())),
         "{policy}"
     );
     assert_eq!(policy.matches("http").count(), 1, "{policy}");
@@ -254,7 +261,7 @@ async fn a_refused_upload_leaves_nothing_in_the_bucket(app: Application) -> lara
     assert_eq!(rows("media_items").await, 0);
     assert_eq!(rows("media").await, 0);
     // The bucket hands out a file to whoever knows its address, and its list to nobody.
-    let (status, _, _) = fetched(&format!("{STORE}/{BUCKET}/?list-type=2")).await;
+    let (status, _, _) = fetched(&format!("{}/{BUCKET}/?list-type=2", store())).await;
     assert_eq!(status, 403);
 
     Ok(())
