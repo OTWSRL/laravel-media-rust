@@ -254,9 +254,31 @@ fn value(values: &Values, key: &str) -> String {
     values.get(key).cloned().unwrap_or_default()
 }
 
+/// A picture's file as it is stored, made from the upload a second time: what the door made
+/// the first time was handed to Spatie's library, and the change it was handed over in is
+/// being run again. The same upload gives the same file. One that can no longer be read as the
+/// picture it was is an error, and is never stored as it was sent.
+async fn made_again(file: &UploadedFile, sent: &str, limits: Limits) -> laravel::Result<Vec<u8>> {
+    let (file, sent) = (file.clone(), sent.to_owned());
+    let looked = laravel::task::spawn_blocking(move || intake::look(file.path(), &sent, &limits)).await;
+    match looked {
+        Ok(Ok(Ok(Taken { bytes: Some(bytes), .. }))) => Ok(bytes),
+        Ok(Err(error)) => Err(error.into()),
+        _ => Err(laravel::Error::msg(
+            "an uploaded picture could not be read a second time, to run its change again",
+        )),
+    }
+}
+
 /// Adds a file that passed the door: the item's row, then the file itself, through Spatie's
-/// media library, in one transaction.
-async fn add<U: AdminUser>(arrived: &Actor, taken: &Taken, file: &UploadedFile) -> laravel::Result<(Item, Media)> {
+/// media library, in one transaction. `bytes` is a picture's file as it is stored; any other
+/// file is added from where the upload lies.
+async fn add<U: AdminUser>(
+    arrived: &Actor,
+    taken: &Taken,
+    bytes: Option<Vec<u8>>,
+    file: &UploadedFile,
+) -> laravel::Result<(Item, Media)> {
     // Who is asking, read again inside the transaction that writes.
     let rights = actor::now::<U>(arrived).await?;
     if !rights.uploads {
@@ -286,10 +308,9 @@ async fn add<U: AdminUser>(arrived: &Actor, taken: &Taken, file: &UploadedFile) 
     .await?;
     let owner = ModelRef::new(OWNER, item.id);
     let collection = sizes::collection(&taken.planned);
-    let mut adding = match &taken.bytes {
-        // A picture: the file made of it at the door, without what was written beside it. A
-        // copy is handed over: the change may be run again from its start.
-        Some(bytes) => library.add_media_from_bytes(&owner, taken.named.stored.clone(), bytes.clone()),
+    let mut adding = match bytes {
+        // A picture: the file made of it at the door, without what was written beside it.
+        Some(bytes) => library.add_media_from_bytes(&owner, taken.named.stored.clone(), bytes),
         // Anything else: the upload as it lies on the disk, under the name made for it.
         None => library
             .add_media_from_upload(&owner, file)?
@@ -524,7 +545,7 @@ impl<U: AdminUser> Resource for Library<U> {
             let (file, sent) = (file.clone(), sent.clone());
             laravel::task::spawn_blocking(move || intake::look(file.path(), &sent, &limits)).await
         };
-        let taken = match looked {
+        let mut taken = match looked {
             Ok(Ok(Ok(taken))) => taken,
             Ok(Ok(Err(refused))) => return Ok(Err(Invalid::form(refused.said(&sent, &limits)))),
             Ok(Err(error)) => return Err(error.into()),
@@ -535,6 +556,10 @@ impl<U: AdminUser> Resource for Library<U> {
             }
         };
         let file = file.clone();
+        // A picture's file, as the door made it, is handed to Spatie's library whole, once: no
+        // second copy of it is kept for the case that the change is run again.
+        let is_picture = taken.bytes.is_some();
+        let made = Mutex::new(taken.bytes.take());
         // The upload's place among the uploads on their way, which the admin counts. The task
         // below holds the file after the request is over, when its sender has hung up: it
         // takes the place with it, so the file it still holds is still counted.
@@ -551,7 +576,18 @@ impl<U: AdminUser> Resource for Library<U> {
             // and a deletion of the same person's may hold what the upload writes next to.
             let added = actor::change(async |_| {
                 *written.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                let added = add::<U>(&arrived, &taken, &file).await?;
+                let bytes = if is_picture {
+                    let made = made.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    Some(match made {
+                        Some(bytes) => bytes,
+                        // Run again: the picture's file is made again from the upload, which
+                        // still lies where the framework wrote it.
+                        None => made_again(&file, &sent, limits).await?,
+                    })
+                } else {
+                    None
+                };
+                let added = add::<U>(&arrived, &taken, bytes, &file).await?;
                 *written.lock().unwrap_or_else(PoisonError::into_inner) = Some(added.clone());
 
                 Ok(added)

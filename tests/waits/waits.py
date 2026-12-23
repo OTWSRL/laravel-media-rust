@@ -579,15 +579,23 @@ def changes_at_once_are_each_answered(admin):
                 return None
 
         taken = []
+        # Pictures, and on every other turn a file that is no picture: a picture's file is made
+        # at the door and handed over once, and made again when its change is run again.
+        first = ("a.pdf", PDF) if turn % 2 == 0 else ("a.png", png(60 + turn, 20))
+        second = ("b.png", png(40 + turn, 30))
+        pictures = {}
 
-        def one(kind, request):
+        def one(kind, request, sent=None):
             answer = run(kind, request)
             if kind == "upload" and answer is not None and answer.status == 201:
-                taken.append(int(answer.json()["row"]["id"]))
+                key = int(answer.json()["row"]["id"])
+                taken.append(key)
+                if sent is not None and sent[0].endswith(".png"):
+                    pictures[key] = sent[1]
 
         requests = [
-            ("upload", lambda: upload(arts[0], f"At once {turn} a.pdf", PDF)),
-            ("upload", lambda: upload(arts[1], f"At once {turn} b.png", png(40, 30))),
+            ("upload", lambda: upload(arts[0], f"At once {turn} {first[0]}", first[1]), first),
+            ("upload", lambda: upload(arts[1], f"At once {turn} {second[0]}", second[1]), second),
             ("save", lambda: call(arts[2], "PUT", f"/admin/media/{kept}/edit", [("values[title]", f"Saved {turn} a")])),
             ("save", lambda: call(arts[3], "PUT", f"/admin/media/{kept}/edit", [("values[title]", f"Saved {turn} b")])),
             ("delete", lambda: call(arts[4], "POST", "/admin/media/bulk",
@@ -595,7 +603,7 @@ def changes_at_once_are_each_answered(admin):
             ("delete", lambda: call(arts[5], "POST", "/admin/media/bulk",
                                     [("action", "delete"), ("ids[]", both), ("ids[]", 800000000 + turn)])),
         ]
-        threads = [threading.Thread(target=one, args=(kind, request), daemon=True) for kind, request in requests]
+        threads = [threading.Thread(target=one, args=request, daemon=True) for request in requests]
 
         def manager():
             try:
@@ -611,6 +619,13 @@ def changes_at_once_are_each_answered(admin):
         for thread in threads:
             thread.join(timeout=120)
         holds(scenario, f"turn {turn}: both uploads were taken", len(taken) == 2, str(statuses["upload"]))
+        for key, sent in pictures.items():
+            media = sql(f"select id from media where owner_kind = 'media_item' and owner_id = '{key}'")
+            stored = files_of(media) if media else []
+            check(scenario, f"turn {turn}: the files of a picture that was taken", len(stored), 1)
+            if len(stored) == 1:
+                with open(os.path.join(FOLDER, "storage", "app", "public", media, stored[0]), "rb") as file:
+                    holds(scenario, f"turn {turn}: the picture is stored as it was sent, whole", file.read() == sent)
         check(scenario, f"turn {turn}: the files both deletions named", (item(both), item(newer)), (None, None))
         holds(scenario, f"turn {turn}: the file that was saved twice has one of the two titles",
               item(kept) in (f"Saved {turn} a", f"Saved {turn} b"), str(item(kept)))
