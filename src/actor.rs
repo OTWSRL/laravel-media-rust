@@ -81,23 +81,31 @@ impl Actor {
     }
 }
 
-/// The account a request was let in as: who it is, what it held then, and the password it had.
-#[derive(Clone)]
-pub(crate) struct Entered {
-    pub(crate) actor: Actor,
-    /// The stored hash of the password, for the comparison in [`now`]. The `Debug` below
-    /// leaves it out.
-    password: Option<String>,
+/// An account's stored password hash, kept to be compared with the one stored later.
+#[derive(Clone, PartialEq, Eq)]
+struct StoredHash(Option<String>);
+
+impl StoredHash {
+    /// Whether `hash` is the one that was kept.
+    fn is(&self, hash: Option<&str>) -> bool {
+        self.0.as_deref() == hash
+    }
 }
 
-impl std::fmt::Debug for Entered {
-    /// Who it is. The password's hash is left out, so that a log line can't carry it.
+impl std::fmt::Debug for StoredHash {
+    /// No part of the hash, and not whether there is one: a log line or an error that prints
+    /// what holds it can't carry it.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Entered")
-            .field("actor", &self.actor.id)
-            .finish_non_exhaustive()
+        formatter.write_str("StoredHash(..)")
     }
+}
+
+/// The account a request was let in as: who it is, what it held then, and the password it had.
+#[derive(Debug, Clone)]
+pub(crate) struct Entered {
+    pub(crate) actor: Actor,
+    /// For the comparison in [`now`].
+    password: StoredHash,
 }
 
 /// The account behind this request, as it was when the request arrived.
@@ -109,7 +117,7 @@ pub(crate) async fn entered<U: AdminUser>(request: &Request) -> laravel::Result<
 
     Ok(Entered {
         actor: Actor::of(request)?,
-        password: user.auth_password().map(|hash| hash.as_str().to_owned()),
+        password: StoredHash(user.auth_password().map(|hash| hash.as_str().to_owned())),
     })
 }
 
@@ -127,7 +135,7 @@ pub(crate) async fn now<U: AdminUser>(entered: &Entered) -> laravel::Result<Righ
     let Some(user) = user else {
         laravel::abort!(403);
     };
-    if user.auth_password().map(|hash| hash.as_str()) != entered.password.as_deref() {
+    if !entered.password.is(user.auth_password().map(|hash| hash.as_str())) {
         laravel::abort!(403);
     }
     let actor = Actor {
@@ -182,5 +190,25 @@ where
         Err(stopped) => Err(laravel::Error::msg(format!(
             "a change to the library stopped before its end: {stopped}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kept_password_hash_prints_no_part_of_itself() {
+        let made_up = "made-up-for-this-test-0123456789";
+        for kept in [StoredHash(Some(made_up.to_owned())), StoredHash(None)] {
+            assert_eq!(format!("{kept:?}"), "StoredHash(..)");
+            assert_eq!(format!("{kept:#?}"), "StoredHash(..)");
+        }
+        // It still tells one hash from another, and a hash from none.
+        let kept = StoredHash(Some(made_up.to_owned()));
+        assert!(kept.is(Some(made_up)));
+        assert!(!kept.is(Some("another")));
+        assert!(!kept.is(None));
+        assert!(StoredHash(None).is(None));
     }
 }
