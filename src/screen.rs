@@ -743,8 +743,12 @@ impl<U: AdminUser> Resource for Library<U> {
         // A row that can't be read may be the one that says where new files go: with one such
         // row no file is stored anywhere, least of all where the environment says.
         let unusable = if places.unread().is_empty() {
-            match places.current().filter(|place| place.is_bucket()) {
-                Some(bucket) => place::usable(bucket.id).await?.err(),
+            match places.current() {
+                Some(bucket) if bucket.is_bucket() => place::usable(bucket.id).await?.err(),
+                // This server's disk, which is reached with no key and at no address.
+                Some(disk) if disk.kind == place::DISK => None,
+                // The row that says where new files go is of a kind the program does not know.
+                Some(_) => Some(Unusable::RowUnreadable),
                 None => None,
             }
         } else {

@@ -323,6 +323,9 @@ pub(crate) struct Places {
     /// The keys of the rows that can't be read as a place.
     unread: Vec<i64>,
     built: Mutex<BTreeMap<i64, Disk>>,
+    /// Whether an address can be written for the files of a place, for each place that was
+    /// asked about so far: judged once for a request, however many files of the place it shows.
+    shown: Mutex<BTreeMap<i64, bool>>,
 }
 
 impl Places {
@@ -387,6 +390,18 @@ impl Places {
         }
     }
 
+    /// Whether a page can show the files of the place `id` with an address: the table holds it
+    /// as a bucket, and its address is one the rules take as it is written.
+    fn shows(&self, id: i64) -> bool {
+        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
+        *shown.entry(id).or_insert_with(|| {
+            let rules = Rules::of_application();
+
+            self.find(id)
+                .is_some_and(|place| place.is_bucket() && place.as_bucket().connects_to(&rules).is_ok())
+        })
+    }
+
     /// The disk of the bucket `place`, built once for a request.
     fn disk(&self, place: &Place) -> laravel::Result<Disk> {
         let mut built = self.built.lock().unwrap_or_else(PoisonError::into_inner);
@@ -447,13 +462,9 @@ pub(crate) async fn reachable(name: &str) -> laravel::Result<bool> {
     let Some(key) = pinned_key(name) else {
         return Ok(true);
     };
-    let rules = Rules::of_application();
 
     // A bucket whose address the rules take as it is written: an address is written for no other.
-    Ok(places()
-        .await?
-        .find(key)
-        .is_some_and(|place| place.is_bucket() && place.as_bucket().connects_to(&rules).is_ok()))
+    Ok(places().await?.shows(key))
 }
 
 /// The key of the place a file recorded on the disk named `name` lies in, when it is one of

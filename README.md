@@ -219,9 +219,9 @@ not counted here, since the admin counts them with places of their own.
 `tests/waits/waits.py` asks it on the three servers: an author's deletion of two hundred files is kept on its way,
 and twelve saves of those files arrive from the same author. Eleven are refused at the door, one waits for a row, so
 the author has two connections out; an editor's page, a stranger's sign-in page, another author's save and another
-author's upload are answered meanwhile in 0.01 to 0.02 s on PostgreSQL, as they are alone (the example site built for
-development, on an M2 Max busy with other work). With the count taken out, the same test found ten statements
-waiting and the editor's page answered after 21.9 s, when the deletion had ended. What honest people lose: someone
+author's upload are answered meanwhile in 0.01 to 0.04 s on each of the three, where they take 0.01 to 0.02 s alone
+(the example site built for development, on an M2 Max busy with other work). With the count taken out, the same test found ten statements
+waiting on PostgreSQL and the editor's page answered after 21.9 s, when the deletion had been let go. What honest people lose: someone
 who sends a third change while two of their own are still running, from a second window or by clicking three rows'
 "Delete permanently" in a row, is told to send it again.
 
@@ -927,13 +927,13 @@ that is one query more for each change than before the hold was one for all.
 
 **What a saved place costs each request that uses it.** A disk the environment names is built once and keeps its
 connection; a place of the screen's is built anew by each request and each job that uses it, from the row it read,
-since nothing is kept between two. Measured on the example site built for development, on an M2 Max busy with other
-work (load average 10 to 20), with SQLite and both the environment's disk and the saved place in one MinIO on the
-same machine over plain `http`, ten of each, a page of forty files: the fastest upload took 4 to 7 ms on the
-environment's disk and 6 to 11 ms in a saved place in three runs, the fastest page 2 to 5 ms and 4 to 6 ms. Single
-requests moved by more than that with the machine's other work, and the medians of one run went the other way
-(12 and 9 ms an upload). Against a real service each such request also opens a connection of its own, with a TLS
-handshake: that was not measured, since the tests use no real bucket.
+since nothing is kept between two. Measured on the example site built for development, on an M2 Max with other work
+running beside it (load average about 10), with SQLite and both the environment's disk and the saved place in one
+MinIO on the same machine over plain `http`; the median of ten, in each of three runs: an upload took 5.0 to 5.5 ms
+on the environment's disk and 6.5 to 7.4 ms in a saved place; a page of forty files 3.5 to 3.8 ms where every file
+is on the environment's disk and 3.9 to 4.3 ms where every file is in a saved place. Against a real service each
+such request also opens a connection of its own, with a TLS handshake: that was not measured, since the tests use
+no real bucket.
 
 **What it adds to a build.** Measured on an application with the admin alone, built for release from nothing on an
 M2 Max with three jobs and other work running beside it: the package and what it brings (Spatie's library, the

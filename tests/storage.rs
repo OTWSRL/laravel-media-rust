@@ -1619,6 +1619,23 @@ async fn what_a_page_names_is_what_the_table_says_when_it_is_asked_and_nothing_i
         let policy = answer.header("content-security-policy").unwrap_or_default();
         assert!(!policy.contains("evil") && !policy.contains("script-src *"), "{policy}");
     }
+    // A row of a kind the program does not know that says new files go to it: no file is stored
+    // anywhere, and whoever holds the screen is told that it is the row.
+    db::table("media_storage").delete().await?;
+    let unknown = planted("files", "site", "", Some(true)).await?;
+    db::table("media_storage")
+        .filter(db::col("id").eq(unknown))
+        .update(db::values! { kind: "tape" })
+        .await?;
+    let refused = upload(&app, &adas, "nowhere.png", &files::png(20, 16)).await;
+    assert!(
+        refusal(&refused).contains("holds a row that can't be read"),
+        "{}",
+        refused.text()
+    );
+    assert_eq!(rows("media_items").await, 0);
+    assert_eq!(stored_files().await, Vec::<String>::new());
+    db::table("media_storage").delete().await?;
     // Whatever the table held meanwhile, the sign-in page's headers never changed: the same
     // policy, and the same number of bytes.
     let sign_in_after = app.get("/admin/login").await;
