@@ -202,18 +202,28 @@ that holds nothing, and nobody waits for it (`tests/waits/waits.py` holds the ro
 it refused at once, on the three servers; `tests/queries.rs`: no statement of it holds a row). The right is then asked
 once more behind the rows.
 
-**What waits for a change waits with a connection.** A change that waits for a row another change holds keeps one of
-the copy's connections of the database while it waits (ten a copy, unless the application set another). Nothing slow
-is done while a row is held, so the wait is as long as the other change: at the most a deletion of two hundred files,
-the most one request names, which is a second or a few. One person can send that deletion and, beside it, many saves
-of files it is deleting: those saves wait for it, and when nine of them do, the copy has no connection left and
-everyone else's requests wait until the deletion is done. Measured with such a flood (a deletion of 200 files and 80
-more requests of the same person at once, the example site built for development, on an M2 Max that was busy with
-other work): the deletion took 0.9 to 1.7 s, and meanwhile an editor's page, a stranger's sign-in page and another
-author's upload were answered in 0.5 to 1.2 s, where each took 0.01 or 0.02 s alone; in a run while the machine was
-busier still, 2.1 to 5.2 s and up to 4.5 s (`tests/waits/waits.py`, on the three servers: everyone is answered,
-nothing is left waiting, no deadlock). It is bounded by the longest change, and the library does not bound how many of
-one person's changes wait at once.
+**One person has two changes on their way in a copy; a third is refused at the door.** A change that waits for a
+row another change holds keeps one of the copy's connections of the database while it waits (ten a copy, unless
+the application set another). Nothing slow is done while a row is held, so the wait is as long as the other change:
+at the most a deletion of two hundred files, the most one request names, which is a second or a few. One person
+could send that deletion and, beside it, many saves of the files it deletes: those saves waited for it, nine of them
+took every connection the copy had left, and everyone else's requests waited until the deletion was done. So each
+copy counts the changes each person has on their way: a save, a deletion, and each change on the Media Settings
+screen, counted when it arrives and before anything is asked of the database for it. Two may be on their way at
+once. A third is answered at once, as a form or an action that is refused, with the words "two other changes of
+yours are still on their way", and it holds nothing. The count is given back when a change ends, however it ends:
+done, refused, failed, or with its sender gone. It is kept in the running application and nowhere else, since what
+it protects is that copy's own connections; who can fill a person's two is that person, for themselves; uploads are
+not counted here, since the admin counts them with places of their own.
+
+`tests/waits/waits.py` asks it on the three servers: an author's deletion of two hundred files is kept on its way,
+and twelve saves of those files arrive from the same author. Eleven are refused at the door, one waits for a row, so
+the author has two connections out; an editor's page, a stranger's sign-in page, another author's save and another
+author's upload are answered meanwhile in 0.01 to 0.02 s on PostgreSQL, as they are alone (the example site built for
+development, on an M2 Max busy with other work). With the count taken out, the same test found ten statements
+waiting and the editor's page answered after 21.9 s, when the deletion had ended. What honest people lose: someone
+who sends a third change while two of their own are still running, from a second window or by clicking three rows'
+"Delete permanently" in a row, is told to send it again.
 
 Two changes of the same files wait for each other and meet in no deadlock. Where the database ends a change to
 break one all the same (another program of the application that holds the same rows in another order; the places
@@ -581,8 +591,30 @@ The screen is a list of places:
 - **Each bucket that was added**, with its folder, the address its files are served from, and how many files it holds.
 
 The list says which place new files go to and since when. Under each row: **Store new files here**, **Test
-connection**, and **Remove** for a bucket that holds no file. To go back to what the environment says, choose
-"Store new files here" on the first row.
+connection**, and **Remove**. To go back to what the environment says, choose "Store new files here" on the first
+row.
+
+- **Remove is for a bucket that was added and never used.** A place that ever took new files is not removed in this
+  version: files may lie in it, an upload that read it as the place may still be on its way, and the removal of a
+  deleted file may still wait in the queue, with nothing else that knows the bucket's keys. Whether a place ever took
+  new files is what its row says, written in the change that chose it, and no time undoes it. The action is under
+  every row, since the admin draws a list's actions for all its rows alike: for a place that was used it answers
+  with this reason and removes nothing. Removing a place that was used comes with the tool that copies files to
+  another place ("Not in this version").
+- **This server's disk is chosen on its own screen**, by a box that says what choosing it means: on a site that
+  runs as several copies, or in a container whose disk can't be written or is not kept, a file stored there is not
+  found by the other copies and is lost with the container. "Store new files here" under its row chooses nothing
+  and says where to go. The choice is refused when a small file can't be written to the disk and removed again at
+  that moment.
+- **The library keeps at most twelve places**, and each bucket and folder once: the table has a column that says
+  what a place is (the service's address, the bucket and the folder, in lowercase), and lets no two rows say the
+  same, whatever writes them. Two folders that differ only in capitals are one place.
+- **Every change of the places goes one after the other.** A change holds every place first, in the order of their
+  keys, reads them again behind that hold, and asks again who is asking. Nothing slow is done under the hold: a
+  bucket is tested, and this server's disk tried, before it. `tests/waits/places.py` asks it on the three servers:
+  the same bucket added by two administrators at the same moment is one place, twenty times; a change whose
+  sender lost the right to the screen while it waited is refused, for each change there is; a twelfth place added
+  while another is being added is refused.
 
 **Add Storage** adds a bucket: the service (Amazon S3, or another service that speaks S3), the bucket, the region, the
 service's address for one that isn't Amazon's, whether the bucket is part of the path, a folder inside the bucket,
@@ -591,9 +623,16 @@ network; the folder is added to it), the access key ID and the secret access key
 
 - **A bucket is saved only when a test of exactly what is being saved passes.** A small file is written under the
   folder with the keys, read back with them, read once more with no key at the address browsers will load it from,
-  and deleted. The form says which step failed, in its own words; nothing the service answered is shown. So a
-  bucket whose files not everyone can read is not saved: the library's pictures would not show. "Test connection"
-  runs the same test for a saved bucket, and so does "Store new files here" before it chooses one.
+  and deleted. The form says which step failed, in its own words; nothing the service answered is shown. "Test
+  connection" runs the same test for a saved bucket, and so does "Store new files here" before it chooses one.
+  The steps end within sixteen seconds together, each within five, and the removal of the test's file then has six
+  seconds of its own, also after a step was cut: a service that takes the file and answers nothing more is told
+  "took too long" by the screen, well inside the thirty seconds a request has, and its file is removed
+  (`tests/storage.rs`, against such a service).
+- **The files have to be readable by everyone at the address they are served from**: either everyone may read the
+  bucket, or its folder, or a public address in front of it serves it to everyone. A bucket that nobody may read
+  without a key can't be a place in this version, and the third step says so: the library writes plain addresses
+  into pages. Addresses signed for a private bucket are the next version's ("Not in this version").
 - **The keys are kept encrypted with the application's key** (`APP_KEY`), by the framework's own encryption, bound
   to the bucket they were saved for. The secret is never sent to a browser again: the form shows that a key is
   saved, by the last four characters of its ID, and leaving both boxes empty keeps it. The secret is in no line of
@@ -601,15 +640,48 @@ network; the folder is added to it), the access key ID and the secret access key
   the storage client names it in its own lines at debug level, as it does for a bucket of the environment's.
 - **When `APP_KEY` changes, the saved keys can't be read** (unless the old key is in the framework's
   `APP_PREVIOUS_KEYS`). The screen says so and asks for them again. Until then the files of that bucket are still
-  listed and served, since an address needs no key; an upload to it is refused with that reason, and a deleted
-  file's removal from it fails and stays in `failed_jobs`.
+  listed and served, since an address needs no key. An upload to it is refused. And so is the deletion of a file
+  kept in it, on every queue: a deletion asks first, inside its change and before any row goes, whether the keys
+  of each file's place can be read, and when they can't nothing is deleted. Gone from the library, the file would
+  stay at its address with nothing left that could remove it.
+- **Who is told why.** Someone who may not see the Media Settings screen is told that the library's storage can't
+  be used at the moment and that an administrator has to look. Why (that the application's key was changed, that an
+  address no longer leads to the internet) says something of the server, and is told to whoever holds the screen's
+  capability, and to the log, with who was refused.
+- **A file whose place is no longer in the table**, as after a row deleted by hand or a dump restored in part, is
+  listed with its title and its name and without its file, and says that its storage can't be reached. It takes no
+  page from anyone: the grid, the table, the chooser and the file's own screen answer as ever, with every other
+  file. It can be deleted from the library; nothing here can reach its file, which stays at its address, and both
+  the answer and the log say so. A place whose row the program can't read (a row with no date, a text where a yes
+  or no belongs) is said in the list of places and in the log; until it is put right in the database no file is
+  stored anywhere and no place is changed, since that row may be the one that says where new files go.
 - **Each file stays where it was stored.** Choosing another place changes where new files go and moves nothing.
   Each item records the place that holds its file, and Spatie's library records the file under a disk named for
-  that place (`media-storage-7`), through its own `DiskProvider`: no row of Spatie's is written by hand. A place
-  that holds files can't be removed, and which bucket a place is can't be changed on its form: another bucket is
-  another place. Its keys, its public address and how it is addressed can.
-- **The screen asks for the password again**, as Users and Roles do, and every change is a line in the log: who,
-  which place, and the address its files are served from.
+  that place (`media-storage-7`), through its own `DiskProvider`: no row of Spatie's is written by hand. Which
+  bucket a place is can't be changed on its form: another bucket is another place. Its keys, its public address
+  and how it is addressed can.
+- **The forms and every change ask for the password again**, as Users and Roles do. The list does not: it is shown
+  to an administrator's open session, with each place's service and bucket, its folder, the address its files are
+  served from, how many files it holds and since when, and with no key and no part of one. Typing the password
+  again does not stop someone who has the password: whoever holds an administrator's password can add a bucket of
+  their own and send every new file to it, or put an address of their own in front of a saved one. What is left
+  of it is a line in the log for every change of the places, at the level of a warning, which every log keeps: who
+  made it, which place, and the address its files are served from now. A second step at sign-in is the
+  application's to add, as the admin's README says.
+- **A storage service is trusted like the database.** The storage client is the framework's. It reads what a
+  service answers, an error and a success alike, whole into memory, bounded by time and by no size, and tries a
+  request up to three times (the defaults of Amazon's own library; `AWS_MAX_ATTEMPTS` in the environment of the
+  whole process changes the number for every bucket). A package can't put a limit under it. So a storage service
+  that an administrator adds can make a copy use memory without bound while it answers: a service is added only if
+  it is trusted as the database is, and the container's memory limit is what ends it. The form on which a bucket is
+  added says so. What the package does on its side is a bound on time and nothing more: each step of the
+  connection test ends with the time of one attempt, five seconds, whatever the client would try next (it was
+  three attempts of eight). A service that sends fast fills that time all the same. Measured on the example site
+  built for development, against a stand-in on the same machine that answers a write with an error and a body
+  without end, held to 1 GB an answer: adding such a bucket took the copy from 53 MB to 2,215 MB in 3.9 s (three
+  attempts, which all fit the five seconds), and to 2,143 MB with `AWS_MAX_ATTEMPTS=1` in the environment (one
+  attempt); an author's upload of a file of 2 kB to a saved place whose service had turned so took it from 70 MB to
+  2,435 MB in 5 s (three writes and three removals, 700 MB an answer). The memory was not given back.
 - **Without the framework's `s3` feature** in the application's build, the screen says that buckets are not
   supported, and only the two disks can be chosen.
 - **An application with a `DiskProvider` of its own** for Spatie's library hands it to the package
@@ -630,28 +702,53 @@ behind it, the address a cloud hands a machine its credentials at. So:
   questions), a documentation or relay range, or an IPv4 address written as an IPv6 one. `MEDIA_STORAGE_INSIDE`
   adds networks of your own that lie in public space.
 - It is looked up **when a bucket is tested and saved, before each upload, before a deleted file is removed by the
-  request itself, and in each job of a worker.** The test's read of the public address connects to the very
-  addresses that were judged, follows no redirect, waits eight seconds at most and reads no more than the file is
-  long.
+  request itself, and in each job of a worker** (`tests/storage.rs` moves a saved place's name inside and finds a
+  removal refused by the request and by the worker, with nothing sent). The test's read of the public address
+  connects to the very addresses that were judged, follows no redirect, waits five seconds at most and reads no
+  more than the file is long.
+- **A name that leads inside and a name that stands for nothing are told the same**, to the letter: it can't be
+  used, since it could not be looked up or does not lead to the internet. Which names the server's resolver knows
+  is nobody's to learn from the form. Which of the two it was is in the log, at the level of a warning.
 - **What this does not hold.** The framework's storage client looks a name up itself each time it connects, and
   takes no address from the package. A name that leads outside when the package asks and inside a moment later is
   connected to. What stands in the way then is `https`: the client checks the certificate for the name, and
   something inside that has no certificate for it is sent nothing and read from never. The client reads a
-  service's answer whole, bounded by time (two minutes an attempt) and not by size; a file read back for a
-  picture's sizes is bounded by the largest file. Keep the capability with people you would give the bucket to.
+  service's answer whole, bounded by time (two minutes an attempt for an upload and a worker's job) and not by
+  size: see "A storage service is trusted like the database", above. A file read back for a picture's sizes is
+  bounded by the largest file. Keep the capability with people you would give the bucket to.
 - **A service inside your own network**, such as a MinIO beside the application, is named by whoever runs the
   application, in the environment: `MEDIA_STORAGE_TRUSTED=http://minio:9000`. An administrator can then use
-  exactly that scheme, host and port as a service's address or a public address, and nothing else inside.
+  exactly that scheme, host and port as a service's address or a public address, and nothing else inside. Such a
+  service is used with the bucket as part of the path, and in no other way: a bucket in front of its host's name
+  would be `bucket.minio`, a host nobody named, so the form refuses that with the reason, and a row that says so
+  is used for nothing (`tests/storage.rs`, against a listener: every request names the host that was named).
 
 ### The admin's pages and a bucket added while the application runs
 
-The admin's content security policy names each saved bucket's address for pictures, as it names the environment's
-(see above). It is named when the application starts, from the database, and again by the request that saves or
-first reads a new one, at the cost of a look at a list: a page that shows no file runs no query for it. A page a
-browser has already loaded keeps the policy it was loaded with, so the admin answers the visit that saves a bucket
-with a full load of the next page. **Anyone else who has the admin open loads a page again to see pictures from a
-bucket that was added meanwhile**, and so does someone whose page came from a copy that had not read the new
-bucket yet.
+The admin's content security policy lets pictures load from the application and from the sites it was told. The
+disk the environment names is told to it once, when the application starts (see above). A bucket an administrator
+saved is named by the library's own pages, each for its own answer: when the admin is about to answer with a whole
+document of one of the library's pages (the grid, the table, the upload screen, a file's own screen), or of another
+screen's form that shows the library's files, it asks the library where its pictures come from, and the library
+answers with the address of every saved bucket as the table has them at that moment. Nothing of it is kept in the
+process and nothing is read when the application starts: every copy names what the table says when it is asked, a
+place saved through one copy is named by the next document from any other, and an address no place has any more is
+named by no answer. The dashboard, another screen's list and the sign-in page name nothing of it, and their headers
+are as long as they were with no place at all.
+
+- **What it costs**: the places are read once for a request, so a page that read them to show a file reads nothing
+  more, and a document of a library page that did not reads them for this: one query. A visit inside the open page
+  runs what it ran.
+- **A document that was loaded elsewhere** and then visits the library keeps the policy it was loaded with, and a
+  browser refuses the pictures of a bucket it does not name. The admin's own script then loads the page afresh,
+  once, and never under someone's hands (the admin's README, "Pictures from another site", says when).
+- **A place is saved only when its address fits.** One answer names 1,024 bytes of picture sources at the most,
+  the admin's own bound, so that the header fits what stands in front of the application. Before a bucket is saved
+  or changed, the library asks the admin whether the address its files are served from fits beside every other
+  place's; when it doesn't, the form refuses it and says that the address is too long to be named beside the
+  others. Twelve places with an address of a bucket and a folder fit; of eleven with a public address of some 290
+  characters and a folder of some 190, the third is refused (`tests/storage.rs`). A public address and a folder that
+  each fit their box and are longer than 500 characters together are told that.
 
 ## The editor
 
@@ -800,6 +897,9 @@ The admin's own two queries come first on every page: the signed-in user, and ev
 | A deletion of someone else's file that is refused | 4, none of which holds a row |
 | The Media Settings screen | 4: the saved places, and how many files each holds |
 | A bucket's form there | 3, and 2 for the form of a new one |
+| A bucket added, changed or removed there | 8 |
+| "Store new files here" | 9 for a bucket, 7 for the environment's place, 10 for this server's disk the first time |
+| "Test connection" | 3 |
 
 The three of a grid page are: the counts behind the two filters and the total, grouped by the database and answered
 from one index; the page of items; and their media, from Spatie's table, in one query for the page. The table adds
@@ -817,8 +917,23 @@ deletion, two for an upload.
 
 **The places an administrator saved are one query, and only where files are used.** A page of the library that
 shows a file kept in one of them reads them once, and so does a worker's job on such a file; an upload reads them
-once in any case. A page that shows only files of the environment's disk reads none, and no other page of the admin
-or of the site reads any (`tests/storage.rs` holds each).
+once in any case, and so does a deletion of a file kept in one, to ask whether its keys can be read. A whole
+document of one of the library's pages, or of a form that shows the library's files, reads them once to name where
+the buckets' pictures come from, unless the page read them already: one query more than the same page by a visit
+inside the open page, where it shows no file of a saved place. A visit of a page that shows only files of the
+environment's disk reads none, and no other page of the admin or of the site reads any, by a visit or as a document
+(`tests/storage.rs` holds each). A change of the places holds every place and reads them again behind the hold:
+that is one query more for each change than before the hold was one for all.
+
+**What a saved place costs each request that uses it.** A disk the environment names is built once and keeps its
+connection; a place of the screen's is built anew by each request and each job that uses it, from the row it read,
+since nothing is kept between two. Measured on the example site built for development, on an M2 Max busy with other
+work (load average 10 to 20), with SQLite and both the environment's disk and the saved place in one MinIO on the
+same machine over plain `http`, ten of each, a page of forty files: the fastest upload took 4 to 7 ms on the
+environment's disk and 6 to 11 ms in a saved place in three runs, the fastest page 2 to 5 ms and 4 to 6 ms. Single
+requests moved by more than that with the machine's other work, and the medians of one run went the other way
+(12 and 9 ms an upload). Against a real service each such request also opens a connection of its own, with a TLS
+handshake: that was not measured, since the tests use no real bucket.
 
 **What it adds to a build.** Measured on an application with the admin alone, built for release from nothing on an
 M2 Max with three jobs and other work running beside it: the package and what it brings (Spatie's library, the
@@ -840,7 +955,9 @@ place's number. `tests/white_label.rs` holds it.
 
 A featured image on a post, cropping and rotating, replacing a file, galleries, players for sound and film, and
 attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash. Changing where
-new files are kept moves no file: a tool that copies the library's files to the new place is the next version's.
+new files are kept moves no file: a tool that copies the library's files to the new place is the next version's,
+and with it removing a place that was used. A bucket that not everyone may read can't be a place: addresses signed
+for a private bucket are the next version's too.
 
 ## Developing
 
@@ -849,7 +966,8 @@ lint, the Rust tests on SQLite with the files in a folder, and the crate as it i
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL and MariaDB with the
 tests of the library in a real bucket, the test of changes that wait (`tests/waits/waits.sh`: the example site as
-a program of its own on each of the three servers, with rows held from a second connection), the test of a store
+a program of its own on each of the three servers, with rows held from a second connection), the test of the
+places two administrators change at once (`tests/waits/places.sh`, the same way), the test of a store
 that is slow (`tests/waits/slow.sh`: the same site on each of the four databases, with its files in the bucket
 behind a proxy that hands a megabyte a second on), the largest deletions with half a thread's stack
 (`tests/waits/depth.sh`), the browser tests of the
