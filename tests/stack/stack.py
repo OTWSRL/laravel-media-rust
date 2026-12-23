@@ -1412,6 +1412,8 @@ def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follo
     left = [row["id"] for row in rows_of(art, "?s=settings-")]
     call(ada, "POST", "/admin/media/bulk", {"action": "delete", "ids[]": left})
     until("the worker removes the scenario's files", lambda: files_under("media-stack", folder) == 0)
+    if last_file:
+        until("the worker removes the file stored where the environment says", lambda: fetched(last_file)[0] == 404)
 
 
 def main():
