@@ -606,6 +606,73 @@ mod tests {
         );
     }
 
+    /// A picture of one colour, as the `image` crate writes it.
+    fn png_of(wide: u32, high: u32, sixteen: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let picture = if sixteen {
+            image::DynamicImage::ImageRgb16(image::ImageBuffer::new(wide, high))
+        } else {
+            image::DynamicImage::ImageRgb8(image::ImageBuffer::new(wide, high))
+        };
+        picture
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+
+        bytes
+    }
+
+    #[test]
+    fn what_would_be_stored_is_read_once_more_and_held_to_what_was_sent() {
+        let sent = header(Picture::Png, &png_of(8, 6, false)).unwrap();
+        assert!(is_the_picture_that_was_sent(Picture::Png, &png_of(8, 6, false), sent));
+        // Wider, higher, or as large and twice as much decoded: not the picture that was sent.
+        assert!(!is_the_picture_that_was_sent(Picture::Png, &png_of(9, 6, false), sent));
+        assert!(!is_the_picture_that_was_sent(Picture::Png, &png_of(8, 7, false), sent));
+        assert!(!is_the_picture_that_was_sent(Picture::Png, &png_of(8, 6, true), sent));
+        // Nor is what can't be read as that kind of picture at all.
+        assert!(!is_the_picture_that_was_sent(Picture::Png, b"not a picture", sent));
+        assert!(!is_the_picture_that_was_sent(Picture::Jpeg, &png_of(8, 6, false), sent));
+    }
+
+    #[test]
+    fn a_frame_of_a_moving_webp_says_its_own_size() {
+        // Where it lies (three bytes each way), then its width and its height, each less one.
+        assert_eq!(
+            webp_frame_pixels(&[0, 0, 0, 0, 0, 0, 0x8f, 0x01, 0, 0x2b, 0x01, 0, 9, 9]),
+            400 * 300
+        );
+        assert_eq!(webp_frame_pixels(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]), 1);
+        assert_eq!(
+            webp_frame_pixels(&[0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            (1u64 << 24) * (1u64 << 24)
+        );
+        // Too short to say: counted as the canvas, by whoever asks.
+        assert_eq!(webp_frame_pixels(&[0, 0, 0, 0, 0, 0, 0x8f, 0x01, 0, 0x2b, 0x01]), 0);
+    }
+
+    #[test]
+    fn a_profile_is_one_of_a_size_when_it_inflates_to_no_more_than_the_most() {
+        use std::io::Write;
+
+        let chunk = |profile: &[u8]| {
+            let mut deflater = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            deflater.write_all(profile).unwrap();
+            [&b"a name\0\0"[..], &deflater.finish().unwrap()].concat()
+        };
+        assert!(is_a_profile_of_a_size(&chunk(b"a profile")));
+        assert!(is_a_profile_of_a_size(&chunk(&vec![1; MOST_OF_A_PROFILE as usize])));
+        assert!(!is_a_profile_of_a_size(&chunk(&vec![
+            1;
+            MOST_OF_A_PROFILE as usize + 1
+        ])));
+        // Nothing inflated, nothing that inflates, another method, no end of the name: no profile.
+        assert!(!is_a_profile_of_a_size(&chunk(b"")));
+        assert!(!is_a_profile_of_a_size(b"a name\0\0not deflated"));
+        assert!(!is_a_profile_of_a_size(b"a name\0\x01"));
+        assert!(!is_a_profile_of_a_size(&[b'n'; 200]));
+        assert!(!is_a_profile_of_a_size(b""));
+    }
+
     #[test]
     fn a_picture_is_held_to_what_it_takes_decoded() {
         assert_eq!(most_decoded(40_000_000), 160_000_000);

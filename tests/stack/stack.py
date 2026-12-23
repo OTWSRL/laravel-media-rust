@@ -1257,8 +1257,9 @@ def the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art):
 
 
 def a_deleted_file_does_not_wait_behind_pictures(art):
-    """Sizes wait on a queue of their own, which the worker takes after the removals: a file
-    someone deletes is gone from the store while another person's pictures still wait."""
+    """Sizes wait on a queue of their own, which the worker takes last: a file someone deletes
+    is gone from the store while another person's pictures still wait, and the application's
+    own queued work is run while they still wait."""
     scenario = "a deletion and many pictures"
     eve = sign_in("editor@example.test")
     doomed = upload(eve, "Doomed.pdf", b"%PDF-1.4\n%%EOF\n")
@@ -1285,6 +1286,17 @@ def a_deleted_file_does_not_wait_behind_pictures(art):
     gone = until(f"{scenario}: the deleted file left the store", lambda: fetched(row["file"]["url"])[0] in (403, 404), seconds=45)
     still = int(sql("select count(*) from jobs where queue = 'media-sizes'") or 0)
     holds(scenario, "sizes were still waiting when it had gone", bool(gone) and still >= waiting - 8, f"{still} of {waiting}")
+    # The application's own queued work, its mail and its notices, is on `default`, which the
+    # worker takes before the sizes. A job of the application's own stands in: a copy of the
+    # newest size that waits, put on `default` by the test's own hand.
+    before = int(sql("select count(*) from jobs where queue = 'media-sizes'") or 0)
+    sql("insert into jobs (queue, payload, attempts, available_at, created_at) select 'default', payload, 0, "
+        "available_at, created_at from jobs where queue = 'media-sizes' order by id desc limit 1")
+    ran = until(f"{scenario}: the application's own job was run",
+                lambda: sql("select count(*) from jobs where queue = 'default'") == "0", seconds=45)
+    still = int(sql("select count(*) from jobs where queue = 'media-sizes'") or 0)
+    holds(scenario, "the application's own job was run while sizes still waited",
+          bool(ran) and before >= 8 and still >= before - 6, f"{still} of {before}")
     until(f"{scenario}: the worker then made every size", lambda: sql("select count(*) from jobs") == "0", seconds=600)
     check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
 

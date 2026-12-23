@@ -18,6 +18,7 @@ What is asked:
 - A change that is refused holds nothing: an author's deletion and an author's save of an
   editor's file are refused while the rows they would need are held, and the editor's own save
   of that file is answered meanwhile.
+- Two deletions of one file delete it once, and the second says that it deleted nothing.
 - A save of a picture's title that meets a worker writing a size down waits for it, and is saved.
 - A change the server ends to break a deadlock is run again: the deadlock is made here, with a
   second connection, so that it is met in every run.
@@ -828,6 +829,49 @@ def a_change_that_is_refused_holds_nothing():
     check(scenario, "the editor's file after the author's save", item(key), title)
 
 
+def notice_of(session):
+    """What the last action of this session said, read from the page it sent the person to."""
+    shown = call(session, "GET", "/admin/media?mode=list", inertia=True)
+    said = shown.json()["props"]["admin"].get("notice") if shown.status == 200 else None
+    return json.dumps(said) if said else ""
+
+
+def two_deletions_of_one_file_delete_it_once():
+    """A file, and two people who may delete it. Spatie's row of it is held. The first deletion
+    removes the item's row and waits for Spatie's; the second has read the file as there, and
+    waits for the item's row. Let go, the first deletes the file. The second finds its row gone:
+    it has deleted nothing, says so, and nothing of its own is left half done."""
+    scenario = "two deletions of one file"
+    arts, eves = sign_in("author@example.test"), sign_in("editor@example.test")
+    key = uploaded(arts, f"Twice {uuid.uuid4().hex[:6]}.pdf")
+    held = hold_row("media", media_of(key))
+    before = waiting()
+    answers = {}
+    first = threading.Thread(target=lambda: answers.update(first=call(
+        arts, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", key)])), daemon=True)
+    second = threading.Thread(target=lambda: answers.update(second=call(
+        eves, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", key)])), daemon=True)
+    try:
+        first.start()
+        if until_waiting(before + 1, "a deletion that waits for Spatie's row"):
+            second.start()
+            until_waiting(before + 2, "a second deletion that waits for the item's row")
+    finally:
+        held.release()
+        first.join(timeout=120)
+        if second.is_alive() or "second" in answers:
+            second.join(timeout=120)
+    holds(scenario, "both were answered",
+          all(name in answers and answers[name].status in (302, 303) for name in ("first", "second")),
+          str({name: answer.status for name, answer in answers.items()}))
+    check(scenario, "the file afterwards", item(key), None)
+    holds(scenario, "the first says it deleted the file", "permanently deleted" in notice_of(arts), notice_of(arts))
+    holds(scenario, "the second says it deleted nothing", "No files were deleted" in notice_of(eves), notice_of(eves))
+    rest = worker("--queue=media,default,media-sizes", "--stop-when-empty")
+    rest.wait(timeout=180)
+    check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
+
+
 NAME_OF = {
     "postgres": "select data->>'name' from media where id = {}",
     "mysql": "select json_unquote(json_extract(data, '$.name')) from media where id = {}",
@@ -1059,6 +1103,7 @@ def main():
     changes_at_once_are_each_answered(admin)
     a_size_written_while_its_file_is_deleted_is_not_left_in_the_store()
     a_change_that_is_refused_holds_nothing()
+    two_deletions_of_one_file_delete_it_once()
     a_title_saved_while_a_size_is_written_down_is_saved()
     titles_saved_while_sizes_are_made_are_each_saved()
     a_change_the_server_ends_to_break_a_deadlock_is_run_again()
