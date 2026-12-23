@@ -972,7 +972,10 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
     coming = []
 
     def keep_coming(number):
-        while time.time() < until_then - 1:
+        # None of these is taken while the places are held. Should some be all the same (a
+        # proxy that holds the kept-up uploads back holds no place for them), the senders stop
+        # after a few: the test's store keeps its files in memory.
+        while time.time() < until_then - 1 and coming.count(201) < 8:
             coming.append(told(art, f"Coming {number}.pdf", big))
             time.sleep(0.2)
 
