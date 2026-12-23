@@ -17,12 +17,12 @@ use otwdesign_admin::{
 use spatie_medialibrary::{Media, MediaLibrary, MediaRecord, ModelRef};
 
 use crate::actor::{self, Actor, Rights};
-use crate::capability::UPLOAD_FILES;
+use crate::capability::{MANAGE_MEDIA_SETTINGS, UPLOAD_FILES};
 use crate::config::MediaConfig;
 use crate::intake::{self, Limits, Taken};
 use crate::item::{Item, TABLE};
 use crate::kinds::{self, Kind};
-use crate::place::{self, NEW_FILES, NEW_SIZES};
+use crate::place::{self, NEW_FILES, NEW_SIZES, Removal, Unusable};
 use crate::shown::{self, Facts};
 use crate::sizes::{self, OWNER};
 use crate::when::{Zone, month_from_key, month_key, month_label};
@@ -200,11 +200,19 @@ async fn media_of(library: &MediaLibrary, ids: &[i64]) -> laravel::Result<BTreeM
         .collect())
 }
 
-/// A row of the list, for a person with `rights`.
-fn row(listed: &Listed, file: Option<Attachment>, rights: &Rights) -> Row {
-    let row = Row::new(listed.id)
-        .cell(TITLE, &listed.title)
-        .cell("name", &listed.file_name);
+/// What a list says beside the name of a file whose place is no longer among the library's.
+const CANT_BE_REACHED: &str = "its storage is no longer among the library's storages, and the file can't be reached";
+
+/// A row of the list, for a person with `rights`. `file` is what the row is shown as, or
+/// nothing for a file that can't be reached: such a row is drawn with its title and its name,
+/// and can be deleted as any other.
+fn row(listed: &Listed, file: Option<Attachment>, unreachable: bool, rights: &Rights) -> Row {
+    let name = if unreachable {
+        format!("{} ({CANT_BE_REACHED})", listed.file_name)
+    } else {
+        listed.file_name.clone()
+    };
+    let row = Row::new(listed.id).cell(TITLE, &listed.title).cell("name", name);
     let row = match file {
         Some(file) => row.attachment(file),
         None => row,
@@ -225,6 +233,9 @@ fn row(listed: &Listed, file: Option<Attachment>, rights: &Rights) -> Row {
 struct Opened {
     item: Item,
     file: Option<Attachment>,
+    /// Whether the file lies in a place that is no longer among the library's: it is then shown
+    /// with no address, since none can be written for it.
+    unreachable: bool,
     /// The key of the row Spatie's library keeps for the file, when it keeps one.
     media: Option<i64>,
 }
@@ -238,12 +249,18 @@ async fn opened(id: i64) -> laravel::Result<Option<Arc<Opened>>> {
     let media = media_of(&library, &[id]).await?;
     let media = media.get(&id);
     let file = match media {
-        Some(media) => Some(shown::attachment(&library, &Facts::of(&item), media).await?),
+        Some(media) => shown::attachment_if_reachable(&library, &Facts::of(&item), media).await?,
         None => None,
     };
+    let unreachable = media.is_some() && file.is_none();
     let media = media.map(|media| media.id);
 
-    Ok(Some(Arc::new(Opened { item, file, media })))
+    Ok(Some(Arc::new(Opened {
+        item,
+        file,
+        unreachable,
+        media,
+    })))
 }
 
 /// An id from an address or a form, when it could be an item's key.
@@ -502,6 +519,40 @@ fn owners_as_stored(ids: &[i64]) -> laravel::Result<Vec<String>> {
 struct Deleted {
     items: Vec<i64>,
     media: Vec<Media>,
+    /// The places some of the files lie in that are no longer among the library's: nothing
+    /// here can reach those files, and they are left where they are.
+    left: Vec<i64>,
+}
+
+/// Why a deletion ended with nothing changed: a file lies in a place that can't be used at
+/// this moment. The place's key, and why.
+#[derive(Debug)]
+struct StorageCantBeUsed(i64, Unusable);
+
+impl std::fmt::Display for StorageCantBeUsed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "a file to be deleted lies in the storage {}, which can't be used now: {:?}",
+            self.0, self.1
+        )
+    }
+}
+
+impl std::error::Error for StorageCantBeUsed {}
+
+/// What a person is told when the library's storage can't be used at this moment, after `what
+/// happened`: the reason, when the Media Settings screen is theirs to see, and otherwise only
+/// that an administrator has to look. The reason goes to the log in either case.
+async fn not_now(arrived: &Actor, storage: Option<i64>, why: Unusable, what_happened: &str) -> laravel::Result<String> {
+    tracing::warn!(
+        actor = %arrived.id,
+        storage = ?storage,
+        reason = ?why,
+        "Media: the library's storage can't be used at this moment"
+    );
+
+    Ok(why.said(what_happened, arrived.held(MANAGE_MEDIA_SETTINGS).await?))
 }
 
 impl<U: AdminUser> Resource for Library<U> {
@@ -550,6 +601,23 @@ impl<U: AdminUser> Resource for Library<U> {
 
     fn uploads(&self) -> Option<Uploads> {
         Some(Uploads::new(self.largest).accept(kinds::endings()))
+    }
+
+    /// Where the library's files are served from, when an administrator saved buckets on the
+    /// Media Settings screen: the address of each, as the table has them at this moment. The
+    /// admin asks for a whole document of one of the library's pages, and of a form that shows
+    /// the library's files, and writes what is named into that one answer's policy. The places
+    /// are read once for a request, so a page that read them to show a file reads nothing more
+    /// for this, and a document of a page that did not reads them here: one query.
+    ///
+    /// Nothing is kept of it between two requests and nothing is read when the application
+    /// starts: every copy names what the table says when it is asked. The disk the server's
+    /// environment names is told to the admin once, at start, as before.
+    ///
+    /// It is asked of people who hold a form's capability and not always the library's, and
+    /// names only what the address of any file kept there says too.
+    async fn picture_sources(&self, _: &Request) -> laravel::Result<Vec<String>> {
+        Ok(place::places().await?.served_from().map(str::to_owned).collect())
     }
 
     fn bulk_actions(&self) -> Vec<BulkAction> {
@@ -621,11 +689,13 @@ impl<U: AdminUser> Resource for Library<U> {
         };
         let mut rows = Vec::with_capacity(page.len());
         for listed in &page {
-            let file = match media.get(&listed.id) {
-                Some(media) => Some(shown::attachment(&library, &listed.facts(), media).await?),
+            let stored = media.get(&listed.id);
+            let file = match stored {
+                Some(media) => shown::attachment_if_reachable(&library, &listed.facts(), media).await?,
                 None => None,
             };
-            let mut shown = row(listed, file, &rights);
+            let unreachable = stored.is_some() && file.is_none();
+            let mut shown = row(listed, file, unreachable, &rights);
             if let Some(zone) = &zone {
                 let author = authors.get(&listed.uploader_id).map_or("—", String::as_str);
                 let date = listed.created_at.map(|at| zone.shown(at)).unwrap_or_default();
@@ -670,10 +740,20 @@ impl<U: AdminUser> Resource for Library<U> {
         // is stored.
         let places = place::places().await?;
         let storage = places.current().map(|place| place.id);
-        if let Some(bucket) = places.current().filter(|place| place.is_bucket())
-            && let Err(why) = place::usable(bucket.id).await?
-        {
-            return Ok(Err(Invalid::form(why.said())));
+        // A row that can't be read may be the one that says where new files go: with one such
+        // row no file is stored anywhere, least of all where the environment says.
+        let unusable = if places.unread().is_empty() {
+            match places.current().filter(|place| place.is_bucket()) {
+                Some(bucket) => place::usable(bucket.id).await?.err(),
+                None => None,
+            }
+        } else {
+            Some(Unusable::RowUnreadable)
+        };
+        if let Some(why) = unusable {
+            return Ok(Err(Invalid::form(
+                not_now(&arrived, storage, why, "The file was not stored.").await?,
+            )));
         }
         let file = file.clone();
         // A picture's file, as the door made it, is handed to Spatie's library whole, once: no
@@ -823,7 +903,11 @@ impl<U: AdminUser> Resource for Library<U> {
             ("uploaded_by".to_owned(), uploader.unwrap_or_else(|| "—".to_owned())),
             (
                 "file_url".to_owned(),
-                opened.file.as_ref().map(|file| file.url.clone()).unwrap_or_default(),
+                match &opened.file {
+                    Some(file) => file.url.clone(),
+                    None if opened.unreachable => format!("None: {CANT_BE_REACHED}."),
+                    None => String::new(),
+                },
             ),
             ("file_name".to_owned(), item.file_name.clone()),
             ("file_type".to_owned(), item.mime_type.clone()),
@@ -852,6 +936,10 @@ impl<U: AdminUser> Resource for Library<U> {
             return Ok(None);
         };
         let arrived = Actor::of(request)?;
+        // Counted at the door, before anything is asked of the database: see `actor::turn`.
+        let Some(turn) = actor::turn(&arrived).await? else {
+            return Ok(Some(Err(Invalid::form(actor::ANOTHER_CHANGE))));
+        };
         // Whether the file is this person's to edit is settled before its row is held, by what
         // the request arrived with and by the file as the form read it a moment ago: a save
         // that is refused holds nothing of anyone's, and nobody waits for it.
@@ -867,6 +955,7 @@ impl<U: AdminUser> Resource for Library<U> {
         let media = opened.media;
 
         actor::to_the_end(async move {
+            let _turn = turn;
             let saved = match actor::change(async |_| save::<U>(id, media, &arrived, &values).await).await {
                 Ok(saved) => saved,
                 Err(error) if a_character_the_database_cant_keep(&error) => {
@@ -894,8 +983,13 @@ impl<U: AdminUser> Resource for Library<U> {
             return Ok(Notice::error("No files were deleted."));
         }
         let ids: Vec<i64> = ids.into_iter().collect();
+        // Counted at the door, before anything is asked of the database: see `actor::turn`.
+        let Some(turn) = actor::turn(&arrived).await? else {
+            return Ok(Notice::error(actor::ANOTHER_CHANGE));
+        };
 
         actor::to_the_end(async move {
+            let _turn = turn;
             // What the transaction took away, kept beside its answer: see below.
             let taken = Arc::new(Mutex::new(Deleted::default()));
             let mut tries = 0;
@@ -906,7 +1000,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 // person's to delete refuses the whole action here, before any row is held:
                 // nobody waits for a deletion that is refused.
                 let theirs = match deletable(&arrived, &ids).await {
-                    Ok(theirs) if theirs.files.is_empty() => break Ok(Vec::new()),
+                    Ok(theirs) if theirs.files.is_empty() => break Ok(Deleted::default()),
                     Ok(theirs) => theirs,
                     Err(refused) => break Err(refused),
                 };
@@ -920,7 +1014,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 })
                 .await;
                 match done {
-                    Ok(deleted) => break Ok(deleted.items),
+                    Ok(deleted) => break Ok(deleted),
                     // One of the files went while this deletion was on its way to it: someone
                     // else deleted it. Nothing was changed, and the files are read again.
                     Err(error) if error.downcast_ref::<SomeoneElseDeleted>().is_some() => {
@@ -931,7 +1025,16 @@ impl<U: AdminUser> Resource for Library<U> {
                             ));
                         }
                     }
-                    Err(error) => break Err(error),
+                    // A file's place can't be used at this moment: nothing was deleted, on
+                    // any queue, and the person is told who can look.
+                    Err(error) => match error.downcast_ref::<StorageCantBeUsed>() {
+                        Some(StorageCantBeUsed(storage, why)) => {
+                            return Ok(Notice::error(
+                                not_now(&arrived, Some(*storage), *why, "Nothing was deleted.").await?,
+                            ));
+                        }
+                        None => break Err(error),
+                    },
                 }
             };
             let deleted = match done {
@@ -952,13 +1055,30 @@ impl<U: AdminUser> Resource for Library<U> {
                         reason = %error,
                         "Media: the removal of deleted files could not be queued; the request removes them itself"
                     );
+                    // What can't be removed now stays where it is, with the rows gone for good:
+                    // said to the person as it is, and to the log with what would remove it.
+                    let mut taken = taken;
                     for media in &taken.media {
-                        place::remove_files(media).await?;
+                        if let Err(left) = place::remove_files(media).await {
+                            tracing::error!(
+                                actor = %arrived.id,
+                                media = %media.id,
+                                disk = %media.disk,
+                                reason = %left,
+                                "Media: a file was deleted from the library and could not be removed from its storage: \
+                                 it is left there, at its address"
+                            );
+                            // Nothing, for a disk that is no place of the screen's.
+                            taken.left.push(place::place_of(&media.disk).unwrap_or(0));
+                        }
                     }
-                    taken.items
+                    taken
                 }
                 Err(error) => return Err(error),
             };
+            let Deleted {
+                items: deleted, left, ..
+            } = deleted;
             if !deleted.is_empty() {
                 tracing::info!(
                     actor = %arrived.id,
@@ -966,11 +1086,25 @@ impl<U: AdminUser> Resource for Library<U> {
                     "Media: files were permanently deleted"
                 );
             }
+            if !left.is_empty() {
+                tracing::warn!(
+                    actor = %arrived.id,
+                    storages = ?left,
+                    "Media: files were deleted from the library whose storage is no longer among the library's \
+                     storages, or could not be reached. Those files are left where they are, at their addresses."
+                );
+            }
+            let left_there = if left.is_empty() {
+                ""
+            } else {
+                " The storage of some could not be reached, or is no longer among the library's storages: those files \
+                 themselves could not be removed, and are still at their addresses."
+            };
 
             Ok(match deleted.len() {
                 0 => Notice::error("No files were deleted: they are no longer there."),
-                1 => Notice::success("Media file permanently deleted."),
-                count => Notice::success(format!("{count} media files permanently deleted.")),
+                1 => Notice::success(format!("Media file permanently deleted.{left_there}")),
+                count => Notice::success(format!("{count} media files permanently deleted.{left_there}")),
             })
         })
         .await
@@ -1141,6 +1275,33 @@ async fn delete<U: AdminUser>(
     if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
         laravel::abort!(403);
     }
+    // Each file's place has to be one its files can be removed from: asked before anything is
+    // kept, by the keys' reading and the address as it is written, with no name looked up and
+    // no request to any store. A bucket whose keys can't be read at this moment, or whose
+    // address is not one the rules take, ends the deletion here, and the rows are as they were: gone from
+    // the library, its file would stay at its address with nothing that could ever remove it.
+    // A place the table no longer holds can be reached by nothing, now or later: its files'
+    // items are deleted, and that their files are left is said.
+    //
+    // It is asked here and not earlier in the transaction: the places are a plain reading,
+    // and the first plain reading has to come after the rows are held (see `hold_media`).
+    let stored: BTreeSet<i64> = media
+        .iter()
+        .flat_map(|media| [place::place_of(&media.disk), place::place_of(&media.conversions_disk)])
+        .flatten()
+        .collect();
+    let mut left = Vec::new();
+    if !stored.is_empty() {
+        let places = place::places().await?;
+        let rules = crate::reach::Rules::of_application();
+        for key in stored {
+            match places.removal_from(key, &rules) {
+                Removal::Possible => {}
+                Removal::Gone => left.push(key),
+                Removal::NotNow(why) => return Err(StorageCantBeUsed(key, why).into()),
+            }
+        }
+    }
     // Spatie's library forgets each file's media and queues the removal of its files, in this
     // transaction: a worker deletes the file and its sizes once the row is gone for good.
     let library = laravel::resolve::<MediaLibrary>().await?;
@@ -1155,7 +1316,11 @@ async fn delete<U: AdminUser>(
     })
     .await?;
 
-    Ok(Deleted { items: found, media })
+    Ok(Deleted {
+        items: found,
+        media,
+        left,
+    })
 }
 
 #[cfg(test)]

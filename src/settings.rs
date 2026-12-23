@@ -4,11 +4,15 @@
 //! environment names, this server's disk, and each bucket an administrator added. The list says
 //! where new files go, since when, and how many files each place holds. A bucket is added and
 //! changed on a form, and saved only when a test of exactly what is being saved passes
-//! (`proof`). Under each row: "Store new files here", "Test connection", and "Remove" for a
-//! bucket that holds nothing.
+//! (`proof`). Under each row: "Store new files here", "Test connection", and "Remove", which
+//! removes a bucket that was added and never used.
 //!
 //! Changing where new files go moves no file. A file stays where it was stored and is served
-//! from there, which is why a place that holds files can't be removed.
+//! from there, which is why a place that ever took new files is not removed.
+//!
+//! Every change holds every place first, in the order of their keys, and then asks again who
+//! is asking: two changes go one after the other, and there is one order to hold in. Nothing
+//! slow is done under that hold: a bucket is tested, and this server's disk tried, before it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
@@ -18,13 +22,14 @@ use laravel::model::{create, update};
 use laravel::prelude::Request;
 use laravel::time::Timestamp;
 use otwdesign_admin::{
-    Action, Admin, AdminUser, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Values,
+    Action, Admin, AdminUser, BulkAction, Column, Field, Invalid, ListQuery, Listing, Notice, Resource, Row, Unfit,
+    Values,
 };
 use spatie_medialibrary::MediaLibrary;
 
-use crate::actor::{self, Actor};
+use crate::actor::{self, Actor, Turn};
 use crate::capability::MANAGE_MEDIA_SETTINGS;
-use crate::place::{self, AMAZON, BUCKET, Bucket, DISK, Keys, OTHER, Place, places};
+use crate::place::{self, AMAZON, BUCKET, Bucket, DISK, Keys, OTHER, Place, Places, places};
 use crate::proof;
 use crate::reach::{self, Rules};
 use crate::when::Zone;
@@ -51,13 +56,35 @@ const KEY_ID: &str = "key_id";
 const SECRET: &str = "secret";
 const USE_NOW: &str = "use_now";
 const ABOUT: &str = "about";
+const CONFIRM: &str = "confirm";
 
 /// The region a service that names none is signed for.
 const NO_REGION: &str = "us-east-1";
 
-/// How long a place that took new files until a moment ago is kept, in seconds: longer than an
-/// upload that was on its way to it can still take.
-const KEPT_AFTER_USE: i64 = 15 * 60;
+/// What the form on which a bucket is added says of the service it is on. The storage client
+/// reads what a service answers without a limit of size, and nothing in this package can give
+/// it one: so whoever adds a service is told what adding it means.
+const TRUSTED_LIKE_THE_DATABASE: &str = "A storage service you add here is trusted as the site's database is. While \
+                                         it answers, it can make the site use memory without bound, and only the \
+                                         memory limit of the site's container ends that: add a service only if you \
+                                         trust it so.";
+
+/// What choosing this server's disk means, asked on the disk's own screen before it is chosen.
+const ON_THIS_SERVERS_DISK: &str = "Tick this to keep new files in a folder of the machine this copy of the site runs \
+                                    on. On a site that runs as several copies, or in a container whose disk can't \
+                                    be written or is not kept, a file stored here is not found by the other copies \
+                                    and is lost with the container. Files already in the library stay where they are.";
+
+/// What a change is told when a row of the table can't be read: nothing is changed beside it.
+const A_ROW_CANT_BE_READ: &str = "Nothing was changed: the table of storages holds a row that can't be read. Whoever \
+                                  runs the site has to put it right in the database first.";
+
+/// What a change is told when the table refused it because another change was saved at the
+/// same moment: the same place added twice, or two places chosen for new files.
+const AT_THE_SAME_MOMENT: &str = "Nothing was saved: another change to the storages was saved at the same moment. \
+                                  Look at the list, and try again if this storage is not there.";
+
+const NO_LONGER_THERE: &str = "That storage is no longer there.";
 
 /// The Media Settings screen, for an application whose users are `U`.
 pub(crate) struct Storage<U>(PhantomData<fn() -> U>);
@@ -226,7 +253,7 @@ fn described(values: &Values, rules: &Rules) -> Result<Bucket, Invalid> {
         ));
     };
 
-    Ok(Bucket {
+    let described = Bucket {
         service: service.to_owned(),
         bucket: bucket.to_owned(),
         region: region.to_owned(),
@@ -234,7 +261,21 @@ fn described(values: &Values, rules: &Rules) -> Result<Bucket, Invalid> {
         path_style,
         folder,
         public_url: public_address(value(values, PUBLIC_URL), rules)?,
-    })
+    };
+    in_the_path_where_it_has_to_be(&described, rules)?;
+
+    Ok(described)
+}
+
+/// A service whoever runs the site named as their own is reached at the address they named:
+/// a bucket in front of its host's name would be another host, so there the bucket is part of
+/// the path, and the form says so at the box that decides it.
+fn in_the_path_where_it_has_to_be(bucket: &Bucket, rules: &Rules) -> Result<(), Invalid> {
+    match bucket.connects_to(rules) {
+        Err(why @ reach::Refused::BucketInFront) => Err(Invalid::field(PATH_STYLE, why.said())),
+        // Anything else that is wrong with the address is said by the test, which reads it too.
+        _ => Ok(()),
+    }
 }
 
 /// A bucket as the list names it: `photos at storage.example.com`.
@@ -277,18 +318,72 @@ fn new_files_say(current: bool, since: Option<Timestamp>, zone: &Zone) -> String
     }
 }
 
-/// The address the files of a new or changed bucket will be served under, told to the admin
-/// so that its pages may load pictures from it.
-async fn name_to_the_admin(served_from: &str) -> laravel::Result<()> {
-    if let Err(why) = laravel::resolve::<Admin>().await?.pictures_also_from(served_from) {
-        tracing::warn!(reason = %why, "Media: a storage was saved whose pictures the admin's pages can't load");
+/// Whether one answer of the admin can name the address `this` beside the addresses of
+/// `others`, the places that are there already: asked of the admin itself, which writes them
+/// into one header of a page and knows how long that header may be.
+///
+/// An address among `others` that the admin can't name at all, as one written into the table
+/// from outside may be, is left out of every page by the admin and is left out here.
+async fn fits(others: Vec<&str>, this: &str) -> laravel::Result<Result<(), Invalid>> {
+    let admin = laravel::resolve::<Admin>().await?;
+    let mut all: Vec<&str> = others
+        .into_iter()
+        .filter(|other| !matches!(admin.pictures_fit([*other]), Err(Unfit::Unnamed { .. })))
+        .collect();
+    all.push(this);
+
+    Ok(match admin.pictures_fit(all.iter().copied()) {
+        Ok(()) => Ok(()),
+        Err(Unfit::TooLong) => Err(Invalid::form(
+            "The address this storage's files would be served from is too long to be named beside the other \
+             storages' addresses in the admin's pages: pictures from it would not show there. Shorten its public \
+             address or its folder, or remove a storage that was never used.",
+        )),
+        Err(Unfit::Unnamed { why, .. }) => Err(Invalid::form(format!(
+            "The address this storage's files would be served from can't be named in the admin's pages: {why}."
+        ))),
+    })
+}
+
+/// The addresses the files of every bucket but `except` are served from.
+fn others(places: &Places, except: Option<i64>) -> Vec<&str> {
+    places
+        .rows()
+        .iter()
+        .filter(|place| place.is_bucket() && Some(place.id) != except && !place.served_from.is_empty())
+        .map(|place| place.served_from.as_str())
+        .collect()
+}
+
+/// Whether `bucket` may be added beside `places`: there is room for it, and it is not one of
+/// them already.
+fn may_be_added(places: &Places, bucket: &Bucket) -> Result<(), Invalid> {
+    if !places.unread().is_empty() {
+        return Err(Invalid::form(A_ROW_CANT_BE_READ));
+    }
+    if places.rows().len() >= place::MOST {
+        return Err(Invalid::form(format!(
+            "The library keeps at most {} storages. Remove one that was never used, and add this one then.",
+            place::MOST
+        )));
+    }
+    let what = bucket.what();
+    if places
+        .rows()
+        .iter()
+        .any(|place| place.what == what || (place.is_bucket() && place.as_bucket().what() == what))
+    {
+        return Err(Invalid::form(
+            "This bucket and folder are already among the storages. Open it there to change its keys or its \
+             public address.",
+        ));
     }
 
     Ok(())
 }
 
 /// Whether the person who sent the request holds the screen's capability at this moment, read
-/// again inside the change's transaction.
+/// again inside the change's transaction, behind its hold.
 async fn still_allowed<U: AdminUser>(arrived: &Actor) -> laravel::Result<()> {
     if !actor::holds_now::<U>(arrived, MANAGE_MEDIA_SETTINGS).await? {
         laravel::abort!(403);
@@ -298,15 +393,22 @@ async fn still_allowed<U: AdminUser>(arrived: &Actor) -> laravel::Result<()> {
 }
 
 /// Makes `chosen` the place new files go to, or, with `None`, hands the choice back to the
-/// environment. Inside a transaction, with every place held first: two people who choose at
-/// once go one after the other, and no moment has two places that say so. The table itself
-/// lets no second row say so either.
-async fn store_new_files_in(chosen: Option<i64>) -> laravel::Result<()> {
+/// environment. Inside a transaction in which every place is held (`held`): two people who
+/// choose at once go one after the other, and no moment has two places that say so. The table
+/// itself lets no second row say so either. A place that is chosen is marked as used in the
+/// same statement, for good. The answer says whether anything was changed.
+async fn store_new_files_in(held: &Places, chosen: Option<i64>) -> laravel::Result<bool> {
     let now = laravel::now().timestamp();
-    let held: Vec<Place> = Place::query().order_by(Place::id.asc()).lock_for_update().get().await?;
     // Chosen again, the place that takes new files goes on taking them since when it did.
-    if chosen.is_some_and(|id| held.iter().any(|place| place.id == id && place.takes_new_files())) {
-        return Ok(());
+    let chosen_already = match chosen {
+        Some(id) => held
+            .rows()
+            .iter()
+            .any(|place| place.id == id && place.takes_new_files()),
+        None => held.current().is_none(),
+    };
+    if chosen_already {
+        return Ok(false);
     }
     let others = Place::query().filter(Place::current.eq(true));
     update!(others {
@@ -319,12 +421,26 @@ async fn store_new_files_in(chosen: Option<i64>) -> laravel::Result<()> {
         update!(chosen {
             current: Some(true),
             since: Some(now),
+            used: true,
             updated_at: now,
         })
         .await?;
     }
 
-    Ok(())
+    Ok(true)
+}
+
+/// Whether a small file can be written to this server's disk and removed again at this moment.
+async fn this_servers_disk_takes_a_file() -> bool {
+    let Ok(disk) = laravel::storage::disk(place::THIS_SERVER) else {
+        return false;
+    };
+    let file = format!("storage-test-{}.txt", laravel::str::random(32).to_lowercase());
+    let written = disk.put(&file, "a test of this server's disk").await.is_ok();
+    // Tried whatever became of the write: a write that failed halfway may have left the file.
+    let removed = disk.delete(&file).await.is_ok();
+
+    written && removed
 }
 
 impl<U: AdminUser> Resource for Storage<U> {
@@ -346,8 +462,11 @@ impl<U: AdminUser> Resource for Storage<U> {
         MANAGE_MEDIA_SETTINGS
     }
 
-    /// The screen decides where every new file goes and holds a bucket's keys: an open session
-    /// alone is not enough for it.
+    /// The screen decides where every new file goes and holds a bucket's keys. Its forms and
+    /// every change ask for the password again. The list does not: it is shown to an
+    /// administrator's open session, with each storage's service and bucket, its folder, the
+    /// address its files are served from, how many files it holds and since when, and with no
+    /// key and no part of one.
     fn confirms_password(&self) -> bool {
         true
     }
@@ -376,8 +495,8 @@ impl<U: AdminUser> Resource for Storage<U> {
             BulkAction::new(TEST, "Test connection").on_row(),
             BulkAction::new(REMOVE, "Remove")
                 .confirm(
-                    "You are about to remove this storage's settings from your site.\n'Cancel' to stop, 'OK' to \
-                     remove.",
+                    "You are about to remove this storage's settings from your site. Only a storage that never \
+                     took new files can be removed.\n'Cancel' to stop, 'OK' to remove.",
                 )
                 .on_row(),
         ]
@@ -429,19 +548,46 @@ impl<U: AdminUser> Resource for Storage<U> {
                     .cell("new", new_files_say(place.takes_new_files(), place.since, &zone)),
             );
         }
+        // A row the program can't read is said, so that someone looks: it is no place to anyone
+        // until it is put right, and nothing here can change it.
+        for key in places.unread() {
+            rows.push(
+                Row::new(format!("unreadable-{key}"))
+                    .cell(
+                        "place",
+                        "A row of the table of storages that can't be read. Whoever runs the site has to put it \
+                         right in the database: until then no file is stored anywhere.",
+                    )
+                    .cell("folder", "")
+                    .cell("served", "")
+                    .cell("files", files(Some(*key)))
+                    .cell("new", "—")
+                    .locked(),
+            );
+        }
         let total = rows.len() as u64;
 
         Ok(Listing { rows, total })
     }
 
     async fn fields(&self, _: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
-        // The two places that are no bucket have nothing to fill in: their screen says what
-        // they are, and carries "Store new files here" beside its button.
-        if matches!(id, Some(ENVIRONMENT | THIS_SERVER)) {
-            return Ok(vec![Field::text(ABOUT, "Storage").disabled().max(255).help(
-                "Nothing is set here. Choose \"Store new files here\" to keep new files in this place. Files \
-                 already in the library stay where they are.",
-            )]);
+        // The two places that are no bucket have nothing to fill in. The environment's screen
+        // says what it is. This server's disk is chosen on its own screen, by a box that says
+        // what choosing it means.
+        match id {
+            Some(ENVIRONMENT) => {
+                return Ok(vec![Field::text(ABOUT, "Storage").disabled().max(255).help(
+                    "Nothing is set here. Choose \"Store new files here\" to keep new files in this place. Files \
+                     already in the library stay where they are.",
+                )]);
+            }
+            Some(THIS_SERVER) => {
+                return Ok(vec![
+                    Field::text(ABOUT, "Storage").disabled().max(255),
+                    Field::checkbox(CONFIRM, "Store new files on this server's disk").help(ON_THIS_SERVERS_DISK),
+                ]);
+            }
+            _ => {}
         }
         let saved = match id.and_then(key) {
             Some(id) => places().await?.find(id).filter(|place| place.is_bucket()).cloned(),
@@ -461,6 +607,8 @@ impl<U: AdminUser> Resource for Storage<U> {
                            saved. Type the access key ID and its secret again."
                 .to_owned(),
         };
+        let address_help = "For a service that isn't Amazon's: where it is reached, such as \
+                            https://storage.example.com. Leave it empty for Amazon S3.";
         let mut fields = vec![
             fixed(
                 Field::select(
@@ -476,10 +624,12 @@ impl<U: AdminUser> Resource for Storage<U> {
                     .max(40)
                     .help("Such as eu-west-1. Amazon S3 needs it. Leave it empty for a service that names none."),
             ),
-            fixed(Field::text(ENDPOINT, "Address").max(255).help(
-                "For a service that isn't Amazon's: where it is reached, such as https://storage.example.com. Leave \
-                 it empty for Amazon S3.",
-            )),
+            // Said where a service is added, and on no other page.
+            fixed(Field::text(ENDPOINT, "Address").max(255).help(if adding {
+                format!("{address_help} {TRUSTED_LIKE_THE_DATABASE}")
+            } else {
+                address_help.to_owned()
+            })),
             Field::checkbox(PATH_STYLE, "The bucket is part of the path").help(
                 "Tick it for a service that is reached at its own address with the bucket after it, as in \
                  https://storage.example.com/bucket.",
@@ -490,7 +640,7 @@ impl<U: AdminUser> Resource for Storage<U> {
             Field::text(PUBLIC_URL, "Public address").max(500).help(
                 "The address browsers load the bucket from, when it isn't the bucket's own, such as a content \
                  delivery network in front of it: https://cdn.example.com. The folder is added to it. Empty means \
-                 the bucket's own address.",
+                 the bucket's own address. Everyone has to be able to read the files there.",
             ),
             Field::password(KEY_ID, "Access key ID").max(128).help(keys_help),
             Field::password(SECRET, "Secret access key")
@@ -509,14 +659,23 @@ impl<U: AdminUser> Resource for Storage<U> {
     }
 
     async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
-        let about = |about: String| Ok(Some(Values::from([(ABOUT.to_owned(), about)])));
         match id {
             ENVIRONMENT => {
                 let library = laravel::resolve::<MediaLibrary>().await?;
 
-                return about(format!("As the server is set up (the disk `{}`)", library.config.disk));
+                return Ok(Some(Values::from([(
+                    ABOUT.to_owned(),
+                    format!("As the server is set up (the disk `{}`)", library.config.disk),
+                )])));
             }
-            THIS_SERVER => return about("This server's disk".to_owned()),
+            THIS_SERVER => {
+                let chosen = places().await?.current().is_some_and(|place| place.kind == DISK);
+
+                return Ok(Some(Values::from([
+                    (ABOUT.to_owned(), "This server's disk".to_owned()),
+                    (CONFIRM.to_owned(), if chosen { "1" } else { "" }.to_owned()),
+                ])));
+            }
             _ => {}
         }
         let Some(id) = key(id) else {
@@ -543,6 +702,10 @@ impl<U: AdminUser> Resource for Storage<U> {
 
     async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
         let arrived = Actor::of(request)?;
+        // Counted at the door: see `actor::turn`.
+        let Some(turn) = actor::turn(&arrived).await? else {
+            return Ok(Err(Invalid::form(actor::ANOTHER_CHANGE)));
+        };
         let rules = Rules::of_application();
         let bucket = match described(values, &rules) {
             Ok(bucket) => bucket,
@@ -553,28 +716,18 @@ impl<U: AdminUser> Resource for Storage<U> {
             Ok(None) => return Ok(Err(Invalid::field(KEY_ID, "Access key ID is required."))),
             Err(invalid) => return Ok(Err(invalid)),
         };
+        // Looked at first as the request read the places, so that what can't be saved is not
+        // tested either. Each is asked again where it is written.
         let places = places().await?;
-        if places.rows().len() >= place::MOST {
-            return Ok(Err(Invalid::form(format!(
-                "The library keeps at most {} storages. Remove one that holds no files, and add this one then.",
-                place::MOST
-            ))));
+        if let Err(invalid) = may_be_added(&places, &bucket) {
+            return Ok(Err(invalid));
         }
-        let same = |place: &&Place| {
-            place.is_bucket()
-                && (place.service.as_str(), place.endpoint.as_str(), place.region.as_str())
-                    == (
-                        bucket.service.as_str(),
-                        bucket.endpoint.as_str(),
-                        bucket.region.as_str(),
-                    )
-                && (place.bucket.as_str(), place.folder.as_str()) == (bucket.bucket.as_str(), bucket.folder.as_str())
+        let served_from = match proof::serves(&bucket, &keys, &rules).await {
+            Ok(served) => served.from(),
+            Err(failed) => return Ok(Err(Invalid::form(failed.said()))),
         };
-        if places.rows().iter().any(|place| same(&place)) {
-            return Ok(Err(Invalid::form(
-                "This bucket and folder are already among the storages. Open it there to change its keys or its \
-                 public address.",
-            )));
+        if let Err(invalid) = fits(others(&places, None), &served_from).await? {
+            return Ok(Err(invalid));
         }
         // Tested with exactly what is saved below.
         let proven = match proof::test(bucket.clone(), keys.clone()).await? {
@@ -583,14 +736,19 @@ impl<U: AdminUser> Resource for Storage<U> {
         };
         let use_now = value(values, USE_NOW) == "1";
         let sealed = keys.sealed()?;
-        let served_from = proven.served_from.clone();
 
         actor::to_the_end(async move {
+            let _turn = turn;
             let saved = actor::change(async |_| {
+                let held = place::held().await?;
                 still_allowed::<U>(&arrived).await?;
-                // Counted again where it is written: two administrators may be adding at once.
-                if Place::query().count().await? >= place::MOST as u64 {
-                    return Ok(None);
+                // Asked again where it is written, behind the hold: two administrators may be
+                // adding at once, and each saw the places as they were before the other's.
+                if let Err(invalid) = may_be_added(&held, &bucket) {
+                    return Ok(Err(invalid));
+                }
+                if let Err(invalid) = fits(others(&held, None), &proven.served_from).await? {
+                    return Ok(Err(invalid));
                 }
                 let place = create!(Place {
                     kind: BUCKET,
@@ -604,29 +762,32 @@ impl<U: AdminUser> Resource for Storage<U> {
                     served_from: proven.served_from.clone(),
                     keys: sealed.clone(),
                     current: None::<bool>,
+                    used: false,
+                    what: bucket.what(),
                 })
                 .await?;
                 if use_now {
-                    store_new_files_in(Some(place.id)).await?;
+                    store_new_files_in(&held, Some(place.id)).await?;
                 }
 
-                Ok(Some(place.id))
+                Ok(Ok(place.id))
             })
-            .await?;
-            let Some(id) = saved else {
-                return Ok(Err(Invalid::form(format!(
-                    "The library keeps at most {} storages. Remove one that holds no files, and add this one then.",
-                    place::MOST
-                ))));
+            .await;
+            let id = match saved {
+                Ok(Ok(id)) => id,
+                Ok(Err(invalid)) => return Ok(Err(invalid)),
+                // The table refused it: where nothing could be held (an empty table), two
+                // changes at once are told apart by the table's own unique columns.
+                Err(error) if actor::said_twice(&error) => return Ok(Err(Invalid::form(AT_THE_SAME_MOMENT))),
+                Err(error) => return Err(error),
             };
-            tracing::info!(
+            tracing::warn!(
                 actor = %arrived.id,
                 storage = %id,
-                served_from = %served_from,
+                served_from = %proven.served_from,
                 takes_new_files = use_now,
                 "Media: a storage was added"
             );
-            name_to_the_admin(&served_from).await?;
 
             Ok(Ok(id.to_string()))
         })
@@ -639,14 +800,36 @@ impl<U: AdminUser> Resource for Storage<U> {
         id: &str,
         values: &Values,
     ) -> laravel::Result<Option<Result<(), Invalid>>> {
-        // Nothing of the two places that are no bucket can be saved: their form has no box.
-        if matches!(id, ENVIRONMENT | THIS_SERVER) {
-            return Ok(Some(Ok(())));
+        let arrived = Actor::of(request)?;
+        match id {
+            // Nothing of the environment's place can be saved: its form has no box.
+            ENVIRONMENT => return Ok(Some(Ok(()))),
+            // This server's disk is chosen here, by the box that says what that means.
+            THIS_SERVER => {
+                if value(values, CONFIRM) != "1" {
+                    return Ok(Some(Err(Invalid::field(
+                        CONFIRM,
+                        "Tick the box to store new files on this server's disk, or leave this screen without saving.",
+                    ))));
+                }
+                let Some(turn) = actor::turn(&arrived).await? else {
+                    return Ok(Some(Err(Invalid::form(actor::ANOTHER_CHANGE))));
+                };
+
+                return Ok(Some(
+                    choose::<U>(arrived, turn, Chosen::ThisServer)
+                        .await?
+                        .map_err(Invalid::form),
+                ));
+            }
+            _ => {}
         }
         let Some(id) = key(id) else {
             return Ok(None);
         };
-        let arrived = Actor::of(request)?;
+        let Some(turn) = actor::turn(&arrived).await? else {
+            return Ok(Some(Err(Invalid::form(actor::ANOTHER_CHANGE))));
+        };
         let rules = Rules::of_application();
         let places = places().await?;
         let Some(place) = places.find(id).filter(|place| place.is_bucket()).cloned() else {
@@ -666,6 +849,9 @@ impl<U: AdminUser> Resource for Storage<U> {
                 "This bucket's name has a dot in it, so it is reached only as part of the path.",
             ))));
         }
+        if let Err(invalid) = in_the_path_where_it_has_to_be(&bucket, &rules) {
+            return Ok(Some(Err(invalid)));
+        }
         let keys = match typed_keys(values, &bucket) {
             Ok(Some(keys)) => keys,
             // Kept as they are saved, when they can still be read.
@@ -681,28 +867,36 @@ impl<U: AdminUser> Resource for Storage<U> {
             },
             Err(invalid) => return Ok(Some(Err(invalid))),
         };
+        let served_from = match proof::serves(&bucket, &keys, &rules).await {
+            Ok(served) => served.from(),
+            Err(failed) => return Ok(Some(Err(Invalid::form(failed.said())))),
+        };
+        if let Err(invalid) = fits(others(&places, Some(id)), &served_from).await? {
+            return Ok(Some(Err(invalid)));
+        }
         let proven = match proof::test(bucket.clone(), keys.clone()).await? {
             Ok(proven) => proven,
             Err(failed) => return Ok(Some(Err(Invalid::form(failed.said())))),
         };
         let sealed = keys.sealed()?;
-        let served_from = proven.served_from.clone();
 
         actor::to_the_end(async move {
+            let _turn = turn;
             let saved = actor::change(async |_| {
-                let held: Vec<Place> = Place::query()
-                    .filter(Place::id.eq(id))
-                    .order_by(Place::id.asc())
-                    .lock_for_update()
-                    .get()
-                    .await?;
-                let Some(now) = held.into_iter().next() else {
+                let held = place::held().await?;
+                still_allowed::<U>(&arrived).await?;
+                if !held.unread().is_empty() {
+                    return Ok(Some(Err(Invalid::form(A_ROW_CANT_BE_READ))));
+                }
+                let Some(now) = held.find(id).filter(|place| place.is_bucket()) else {
                     return Ok(None);
                 };
-                still_allowed::<U>(&arrived).await?;
                 // Someone else saved it while this was being tested: nothing is written over theirs.
                 if now.updated_at != place.updated_at {
-                    return Ok(Some(false));
+                    return Ok(Some(Err(Invalid::stale())));
+                }
+                if let Err(invalid) = fits(others(&held, Some(id)), &proven.served_from).await? {
+                    return Ok(Some(Err(invalid)));
                 }
                 let row = Place::query().filter(Place::id.eq(id));
                 update!(row {
@@ -714,24 +908,20 @@ impl<U: AdminUser> Resource for Storage<U> {
                 })
                 .await?;
 
-                Ok(Some(true))
+                Ok(Some(Ok(())))
             })
             .await?;
-            match saved {
-                None => Ok(None),
-                Some(false) => Ok(Some(Err(Invalid::stale()))),
-                Some(true) => {
-                    tracing::info!(
-                        actor = %arrived.id,
-                        storage = %id,
-                        served_from = %served_from,
-                        "Media: a storage's settings were saved"
-                    );
-                    name_to_the_admin(&served_from).await?;
-
-                    Ok(Some(Ok(())))
-                }
+            if matches!(saved, Some(Ok(()))) {
+                tracing::warn!(
+                    actor = %arrived.id,
+                    storage = %id,
+                    served_from = %proven.served_from,
+                    served_from_before = %place.served_from,
+                    "Media: a storage's settings were saved"
+                );
             }
+
+            Ok(saved)
         })
         .await
     }
@@ -745,11 +935,31 @@ impl<U: AdminUser> Resource for Storage<U> {
                 let (Some(id), None) = (ids.next(), ids.next()) else {
                     return Ok(Notice::error("Choose one storage for this."));
                 };
-                if action == USE {
-                    choose::<U>(arrived, id.to_owned()).await
-                } else {
-                    test(id).await
+                if action == TEST {
+                    return test(id).await;
                 }
+                let chosen = match (key(id), id) {
+                    (Some(key), _) => Chosen::Bucket(key),
+                    (None, ENVIRONMENT) => Chosen::Environment,
+                    // Asked on the disk's own screen, where what it means is said first.
+                    (None, THIS_SERVER) => {
+                        return Ok(Notice::error(
+                            "This server's disk is chosen on its own screen: open it, read what choosing it means, \
+                             and tick the box there. Nothing was changed.",
+                        ));
+                    }
+                    (None, _) => return Ok(Notice::error(NO_LONGER_THERE)),
+                };
+                let Some(turn) = actor::turn(&arrived).await? else {
+                    return Ok(Notice::error(actor::ANOTHER_CHANGE));
+                };
+
+                Ok(match choose::<U>(arrived, turn, chosen).await? {
+                    Ok(()) => Notice::success(
+                        "New files are stored there from now on. Files already in the library stay where they are.",
+                    ),
+                    Err(why) => Notice::error(why),
+                })
             }
             REMOVE => {
                 let keys: Vec<i64> = ids.iter().filter_map(|id| key(id)).collect();
@@ -758,8 +968,11 @@ impl<U: AdminUser> Resource for Storage<U> {
                         "Only a bucket that was added here can be removed. Nothing was removed.",
                     ));
                 }
+                let Some(turn) = actor::turn(&arrived).await? else {
+                    return Ok(Notice::error(actor::ANOTHER_CHANGE));
+                };
 
-                remove::<U>(arrived, keys).await
+                remove::<U>(arrived, turn, keys).await
             }
             // The three actions there are, by their names: nothing else is ever run.
             _ => laravel::abort!(403),
@@ -768,21 +981,22 @@ impl<U: AdminUser> Resource for Storage<U> {
 }
 
 /// The saved bucket `id` with its keys, tested as it is saved.
-async fn tested(id: i64) -> laravel::Result<Result<Place, Notice>> {
+async fn tested(id: i64) -> laravel::Result<Result<Place, String>> {
     let places = places().await?;
     let Some(place) = places.find(id).filter(|place| place.is_bucket()).cloned() else {
-        return Ok(Err(Notice::error("That storage is no longer there.")));
+        return Ok(Err(NO_LONGER_THERE.to_owned()));
     };
     let Some(keys) = place.opened() else {
-        return Ok(Err(Notice::error(
+        return Ok(Err(
             "This storage's keys can't be read: the application's key (APP_KEY) was changed after they were saved. \
-             Open the storage and type its keys again.",
-        )));
+             Open the storage and type its keys again."
+                .to_owned(),
+        ));
     };
 
     Ok(match proof::test(place.as_bucket(), keys).await? {
         Ok(_) => Ok(place),
-        Err(failed) => Err(Notice::error(failed.said())),
+        Err(failed) => Err(failed.said()),
     })
 }
 
@@ -798,37 +1012,62 @@ async fn test(id: &str) -> laravel::Result<Notice> {
         Ok(_) => Notice::success(
             "The connection works: a test file was written, read back, loaded from the public address and deleted.",
         ),
-        Err(notice) => notice,
+        Err(why) => Notice::error(why),
     })
 }
 
-/// "Store new files here", for one row.
-async fn choose<U: AdminUser>(arrived: Actor, id: String) -> laravel::Result<Notice> {
-    // A bucket takes new files only when it can be reached with its keys as they are saved.
-    let bucket = match key(&id) {
-        Some(key) => match tested(key).await? {
-            Ok(place) => Some(place.id),
-            Err(notice) => return Ok(notice),
-        },
-        None if id == ENVIRONMENT || id == THIS_SERVER => None,
-        None => return Ok(Notice::error("That storage is no longer there.")),
-    };
+/// What "Store new files here" was asked of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Chosen {
+    /// The place the server's environment names: no row says that new files go to it.
+    Environment,
+    /// This server's disk.
+    ThisServer,
+    /// The bucket with this key.
+    Bucket(i64),
+}
+
+/// "Store new files here". `Err` says why nothing was changed.
+///
+/// What may take long comes first, with nothing held: a bucket takes new files only when it can
+/// be reached with its keys as they are saved, and this server's disk only when a small file can
+/// be written to it and removed again at this moment.
+async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> laravel::Result<Result<(), String>> {
+    match chosen {
+        Chosen::Bucket(key) => {
+            if let Err(why) = tested(key).await? {
+                return Ok(Err(why));
+            }
+        }
+        Chosen::ThisServer => {
+            if !this_servers_disk_takes_a_file().await {
+                return Ok(Err(
+                    "Nothing was changed: a small test file could not be written to this server's disk and \
+                     removed again at this moment. A disk that can't be written keeps no file."
+                        .to_owned(),
+                ));
+            }
+        }
+        Chosen::Environment => {}
+    }
 
     actor::to_the_end(async move {
-        let chosen = actor::change(async |_| {
+        let _turn = turn;
+        let changed = actor::change(async |_| {
+            let held = place::held().await?;
             still_allowed::<U>(&arrived).await?;
-            let chosen = match (bucket, id.as_str()) {
-                (Some(bucket), _) => Some(bucket),
-                (None, ENVIRONMENT) => None,
+            if !held.unread().is_empty() {
+                return Ok(Err(A_ROW_CANT_BE_READ.to_owned()));
+            }
+            let place = match chosen {
+                Chosen::Environment => None,
+                Chosen::Bucket(key) => match held.find(key).filter(|place| place.is_bucket()) {
+                    Some(place) => Some((place.id, place.served_from.clone())),
+                    None => return Ok(Err(NO_LONGER_THERE.to_owned())),
+                },
                 // This server's disk has a row from the first time it is chosen.
-                (None, _) => {
-                    let rows: Vec<Place> = Place::query()
-                        .filter(Place::kind.eq(DISK))
-                        .order_by(Place::id.asc())
-                        .lock_for_update()
-                        .get()
-                        .await?;
-                    Some(match rows.into_iter().next() {
+                Chosen::ThisServer => Some((
+                    match held.rows().iter().find(|place| place.kind == DISK) {
                         Some(row) => row.id,
                         None => {
                             create!(Place {
@@ -843,57 +1082,79 @@ async fn choose<U: AdminUser>(arrived: Actor, id: String) -> laravel::Result<Not
                                 served_from: "",
                                 keys: "",
                                 current: None::<bool>,
+                                used: false,
+                                what: place::WHAT_THE_DISK_IS,
                             })
                             .await?
                             .id
                         }
-                    })
-                }
+                    },
+                    "this site".to_owned(),
+                )),
             };
-            store_new_files_in(chosen).await?;
+            let changed = store_new_files_in(&held, place.as_ref().map(|(id, _)| *id)).await?;
 
-            Ok(chosen)
+            Ok(Ok((place, changed)))
         })
-        .await?;
-        tracing::info!(
-            actor = %arrived.id,
-            storage = %chosen.map_or_else(|| ENVIRONMENT.to_owned(), |id| id.to_string()),
-            "Media: where new files are stored was changed"
-        );
+        .await;
+        let (place, changed) = match changed {
+            Ok(Ok(done)) => done,
+            Ok(Err(why)) => return Ok(Err(why)),
+            Err(error) if actor::said_twice(&error) => return Ok(Err(AT_THE_SAME_MOMENT.to_owned())),
+            Err(error) => return Err(error),
+        };
+        // Said when it was changed, and not when what was chosen took new files already.
+        if changed {
+            let (storage, served_from) = match place {
+                Some((id, served_from)) => (id.to_string(), served_from),
+                None => (ENVIRONMENT.to_owned(), "as the server is set up".to_owned()),
+            };
+            tracing::warn!(
+                actor = %arrived.id,
+                storage = %storage,
+                served_from = %served_from,
+                "Media: where new files are stored was changed"
+            );
+        }
 
-        Ok(Notice::success(
-            "New files are stored there from now on. Files already in the library stay where they are.",
-        ))
+        Ok(Ok(()))
     })
     .await
 }
 
-/// "Remove", for buckets that hold no file and take none.
-async fn remove<U: AdminUser>(arrived: Actor, ids: Vec<i64>) -> laravel::Result<Notice> {
+/// "Remove", for buckets that were added and never used.
+///
+/// A place that ever took new files is not removed: files may lie in it, an upload that read
+/// it as the place may still be on its way, and the removal of a deleted file may still wait
+/// in the queue with nothing else that knows the bucket's keys. Whether it ever took new files
+/// is what its row says (`used`), written in the change that made it take them.
+async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> laravel::Result<Notice> {
     actor::to_the_end(async move {
+        let _turn = turn;
         let removed = actor::change(async |_| {
-            let held: Vec<Place> = Place::query()
-                .filter(Place::id.is_in(ids.clone()))
-                .order_by(Place::id.asc())
-                .lock_for_update()
-                .get()
-                .await?;
+            let held = place::held().await?;
             still_allowed::<U>(&arrived).await?;
-            let found: Vec<i64> = held.iter().map(|place| place.id).collect();
-            if found.is_empty() {
-                return Ok(Err("That storage is no longer there."));
+            if !held.unread().is_empty() {
+                return Ok(Err(A_ROW_CANT_BE_READ));
             }
-            let lately = laravel::now().timestamp().as_second() - KEPT_AFTER_USE;
-            if held
-                .iter()
-                .any(|place| place.takes_new_files() || place.updated_at.as_second() > lately)
-            {
+            let found: Vec<&Place> = held.rows().iter().filter(|place| ids.contains(&place.id)).collect();
+            if found.is_empty() {
+                return Ok(Err(NO_LONGER_THERE));
+            }
+            if found.iter().any(|place| !place.is_bucket()) {
                 return Ok(Err(
-                    "A storage that takes new files, or took them until a moment ago, can't be removed: an upload may \
-                     still be on its way to it. Choose another storage for new files, and remove this one in a quarter \
-                     of an hour.",
+                    "Only a bucket that was added here can be removed. Nothing was removed.",
                 ));
             }
+            if found.iter().any(|place| place.used || place.takes_new_files()) {
+                return Ok(Err(
+                    "A storage that takes new files, or ever took them, is not removed in this version: files may \
+                     lie in it, and a deleted file's removal may still be waiting for it. Removing a storage that \
+                     was used comes with the tool that copies files to another storage. Nothing was removed.",
+                ));
+            }
+            let found: Vec<i64> = found.iter().map(|place| place.id).collect();
+            // Whatever wrote the rows: a storage that a file names is kept.
             let holding = db::table(crate::item::TABLE)
                 .filter(crate::item::Item::storage.is_in(found.clone()))
                 .count()
@@ -911,7 +1172,7 @@ async fn remove<U: AdminUser>(arrived: Actor, ids: Vec<i64>) -> laravel::Result<
 
         Ok(match removed {
             Ok(removed) => {
-                tracing::info!(actor = %arrived.id, storages = ?removed, "Media: storages were removed");
+                tracing::warn!(actor = %arrived.id, storages = ?removed, "Media: storages were removed");
                 Notice::success("Storage removed.")
             }
             Err(why) => Notice::error(why),

@@ -139,6 +139,14 @@ async fn act(app: &Application, session: &TestResponse, action: &str, ids: &[&st
         .await
 }
 
+/// "Store new files on this server's disk", ticked and saved on the disk's own screen.
+async fn choose_the_disk(app: &Application, session: &TestResponse) -> TestResponse {
+    app.put("/admin/media-settings/disk/edit")
+        .with_cookies_from(session)
+        .form(sent(&[("confirm", "1".to_owned())]))
+        .await
+}
+
 /// What the page at `path` says after `after`, as text: what a refused form was told, what an
 /// action said, what a list's rows show and what a form's fields explain.
 async fn told(app: &Application, after: &TestResponse, path: &str) -> String {
@@ -255,7 +263,8 @@ async fn empty(bucket: &str, folder: &str) {
     }
 }
 
-/// Every line the package and the admin logged, at every level, as `field=value` pairs.
+/// Every line the package and the admin logged, at every level: the level, where it was
+/// written, and its `field=value` pairs.
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct KeepsTheLog;
@@ -282,7 +291,7 @@ impl Subscriber for KeepsTheLog {
     fn record_follows_from(&self, _: &Id, _: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        let mut line = format!("{} ", event.metadata().target());
+        let mut line = format!("{} {} ", event.metadata().level(), event.metadata().target());
         event.record(&mut Line(&mut line));
         LOGGED.lock().unwrap_or_else(PoisonError::into_inner).push(line);
     }
@@ -427,7 +436,8 @@ async fn an_address_that_leads_inside_or_is_not_plain_https_is_refused_and_nothi
     let adas = enter(&app, "Ada").await;
     let queries = Queries::listen();
 
-    let inside = "leads to this server's own machine or network";
+    // A name that leads inside and a name that stands for nothing are told the same.
+    let inside = "could not be looked up, or it does not lead to the internet";
     for (address, said) in [
         ("http://storage.example.com", "has to begin with https://"),
         ("ftp://storage.example.com", "has to begin with https://"),
@@ -452,7 +462,7 @@ async fn an_address_that_leads_inside_or_is_not_plain_https_is_refused_and_nothi
         // A name that every resolver this was run on answers with this machine's own address.
         ("https://storage.localhost", inside),
         // Not a name anyone registered: it stands for no address.
-        ("https://no-such-host.invalid", "could not be looked up"),
+        ("https://no-such-host.invalid", inside),
     ] {
         let mut form = bucket_form("some-bucket", "", "AKIAEXAMPLEKEY", "a-secret-nobody-has");
         form[3].1 = address.to_owned();
@@ -462,6 +472,35 @@ async fn an_address_that_leads_inside_or_is_not_plain_https_is_refused_and_nothi
         assert!(told.contains(said), "{address}: {told}");
         assert!(!told.contains("a-secret-nobody-has"), "{address}: {told}");
     }
+    // A name that leads inside and a name that stands for nothing are answered with the same
+    // bytes: which names the server's resolver knows is nobody's to learn from this form.
+    keep_the_log();
+    let mut answers = Vec::new();
+    for address in ["https://storage.localhost", "https://no-such-host.invalid"] {
+        let mut form = bucket_form("some-bucket", "", "AKIAEXAMPLEKEY", "a-secret-nobody-has");
+        form[3].1 = address.to_owned();
+        let refused = add(&app, &adas, &form).await;
+        let shown = page(&app, &refused, "/admin/media-settings/new").await;
+        answers.push((refused.status(), shown["errors"].to_string()));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert!(answers[0].1.contains(inside), "{}", answers[0].1);
+    // Which of the two it was is in the log, for whoever runs the site.
+    let log = logged();
+    for (host, which) in [
+        (
+            "storage.localhost",
+            "its name leads to this server's own machine or network",
+        ),
+        ("no-such-host.invalid", "its name could not be looked up"),
+    ] {
+        assert!(
+            log.iter().any(|line| line.starts_with("WARN ")
+                && line.contains(&format!("host={host} "))
+                && line.contains(which)),
+            "{host}: no line says `{which}`"
+        );
+    }
     // The bucket is put in front of the host's name before the name is looked up: a bucket
     // can't make another host of an address.
     let mut form = bucket_form("storage", "", "AKIAEXAMPLEKEY", "a-secret-nobody-has");
@@ -469,10 +508,7 @@ async fn an_address_that_leads_inside_or_is_not_plain_https_is_refused_and_nothi
     form[4].1 = String::new();
     let refused = add(&app, &adas, &form).await;
     let said = told(&app, &refused, "/admin/media-settings/new").await;
-    assert!(
-        said.contains("could not be looked up") || said.contains(inside),
-        "{said}"
-    );
+    assert!(said.contains(inside), "{said}");
 
     // The public address is held to the same rules, and to being a plain host and path.
     for (address, said) in [
@@ -568,6 +604,12 @@ async fn a_bucket_is_saved_only_when_the_test_of_exactly_what_is_saved_passes(ap
     let refused = add(&app, &adas, &elsewhere).await;
     let said = told(&app, &refused, "/admin/media-settings/new").await;
     assert!(said.contains("failed at its third step"), "{said}");
+    // It says what is needed, in words that fit whatever the cause: everyone has to be able to
+    // read the files at the address they are served from.
+    assert!(
+        said.contains("readable by everyone at that address") && said.contains("can't be used in this version"),
+        "{said}"
+    );
     // One key without the other.
     let refused = add(&app, &adas, &bucket_form(FIRST, &folder, &key, "")).await;
     assert!(
@@ -694,6 +736,9 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
     .await;
     keep("a refused change", &refused);
     keep("the form after a refused change", &visit(&app, &refused, &edit).await);
+    // New files go where the environment says for a moment, so that choosing the bucket below
+    // is a change.
+    act(&app, &adas, "use", &["environment"]).await.assert_redirect();
     for action in ["test", "use"] {
         let done = act(&app, &adas, action, &[&id.to_string()]).await;
         keep(action, &done);
@@ -728,13 +773,27 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
     assert!(saved[0].keys.len() > 40);
     // No line of the log holds either, and the log did say what was done.
     let log = logged();
-    assert!(log.iter().any(|line| line.contains("a storage was added")), "{log:?}");
+    // Each change of the places leaves a line at a level every log keeps, which names who made
+    // it, what was changed and where files are now served from.
+    let person: i64 = db::table("accounts").value("id").await?.expect("Ada");
+    let served = format!("served_from={}/{FIRST}/{folder}/", store());
+    for change in ["a storage was added", "where new files are stored was changed"] {
+        assert!(
+            log.iter().any(|line| line.starts_with("WARN ")
+                && line.contains(change)
+                && line.contains(&format!("actor={person} "))
+                && line.contains(&format!("storage={id} "))
+                && line.contains(&served)),
+            "no line of a warning says `{change}` with who, what and where: {:?}",
+            log.iter().filter(|line| line.contains(change)).collect::<Vec<_>>()
+        );
+    }
     assert!(
         log.iter().any(|line| line.contains("connection test failed")),
         "a failed test is in the log"
     );
     assert!(
-        log.iter().any(|line| line.starts_with("aws_")),
+        log.iter().any(|line| line.contains(" aws_")),
         "the storage client's own lines are among those looked at"
     );
     for line in &log {
@@ -747,7 +806,7 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
         // client's own lines name it when the log is kept at debug level, as they do for a
         // bucket of the environment's: that is said in the README.
         assert!(
-            !line.starts_with("otwdesign_") || !line.contains(&key),
+            !line.contains(" otwdesign_") || !line.contains(&key),
             "the package's log holds the access key: {}",
             &line[..line.len().min(200)]
         );
@@ -796,14 +855,31 @@ async fn keys_saved_under_another_application_key_are_said_to_be_unreadable_and_
     let form = told(&app, &adas, &format!("/admin/media-settings/{id}/edit")).await;
     assert!(form.contains("The saved keys can't be read"), "{form}");
     assert!(form.contains("APP_KEY"), "{form}");
-    // An upload is refused in words an administrator can act on, and nothing of it is kept.
+    // An upload is refused, and nothing of it is kept. Someone who may not see the screen is
+    // told that an administrator has to look, and nothing of why: that the application's key
+    // was changed is the server's own business.
+    keep_the_log();
     let refused = upload(&app, &arts, "after.png", &files::png(40, 30)).await;
+    assert_eq!(
+        refusal(&refused),
+        "The file was not stored. The library's storage can't be used at the moment. An administrator has to look at \
+         Media Settings."
+    );
+    // Whoever holds the screen is told the reason, in words they can act on.
+    let refused = upload(&app, &adas, "after.png", &files::png(40, 30)).await;
     let said = refusal(&refused);
     assert!(
-        said.contains("the keys of the library's storage can't be read"),
+        said.contains("The keys of the library's storage can't be read") && said.contains("APP_KEY"),
         "{said}"
     );
     assert!(said.contains("Media Settings"), "{said}");
+    // And the log has it, for whoever runs the site, with who was refused.
+    assert!(
+        logged().iter().any(|line| line.starts_with("WARN ")
+            && line.contains("the library's storage can't be used at this moment")
+            && line.contains("KeysUnreadable")),
+        "the reason is in no line of the log"
+    );
     assert_eq!(rows("media_items").await, 1);
     assert_eq!(rows("media").await, 1);
     // What was stored before is still listed with its address, and still served.
@@ -923,8 +999,21 @@ async fn a_file_stays_where_it_was_stored_when_new_files_go_elsewhere(app: Appli
     // The file of the disk is still served by this site, as a path of it.
     assert!(address_of(&list, "environment").starts_with("/storage/"));
 
-    // This server's disk, chosen on the screen.
-    act(&app, &adas, "use", &["disk"]).await.assert_redirect();
+    // This server's disk is not chosen by a click in the list: that says where it is chosen.
+    let pointed = act(&app, &adas, "use", &["disk"]).await;
+    let said = notice(&app, &pointed, "/admin/media-settings").await.to_string();
+    assert!(said.contains("chosen on its own screen"), "{said}");
+    assert_eq!(kept().await.iter().filter(|place| place.kind == "disk").count(), 0);
+    assert_eq!(
+        kept()
+            .await
+            .iter()
+            .find(|place| place.current == Some(true))
+            .map(|place| place.id),
+        Some(second)
+    );
+    // On its own screen, with the box ticked.
+    choose_the_disk(&app, &adas).await.assert_redirect();
     let chosen = uploaded(&app, &arts, "chosen-disk.png", &files::png(200, 160)).await;
     let disk_place = kept()
         .await
@@ -934,7 +1023,7 @@ async fn a_file_stays_where_it_was_stored_when_new_files_go_elsewhere(app: Appli
     assert_eq!(item(chosen).await.unwrap().storage, Some(disk_place.id));
     assert_eq!(media_of(chosen).await.unwrap().disk, "public");
     // Chosen a second time, it is the same row.
-    act(&app, &adas, "use", &["disk"]).await.assert_redirect();
+    choose_the_disk(&app, &adas).await.assert_redirect();
     assert_eq!(kept().await.iter().filter(|place| place.kind == "disk").count(), 1);
 
     // The list says where new files go and how many files each place holds.
@@ -983,32 +1072,50 @@ async fn a_file_stays_where_it_was_stored_when_new_files_go_elsewhere(app: Appli
     assert_eq!(in_the_bucket(FIRST, &first_folder).await, Vec::<String>::new());
     assert_eq!(in_the_bucket(SECOND, &second_folder).await.len(), 2);
 
-    // A storage that holds files, takes new ones, or took them a moment ago is not removed.
+    // A storage that takes new files, or ever took them, is not removed: not the one that
+    // holds a file, and not the one whose files were all deleted, whose removals may still wait.
     act(&app, &adas, "use", &[&second.to_string()]).await.assert_redirect();
-    for (id, why) in [(second, "takes new files"), (first, "took them until a moment ago")] {
+    for id in [second, first] {
         let refused = act(&app, &adas, "remove", &[&id.to_string()]).await;
         let said = notice(&app, &refused, "/admin/media-settings").await.to_string();
-        assert!(said.contains(why), "{id}: {said}");
+        assert!(said.contains("or ever took them, is not removed"), "{id}: {said}");
     }
     assert_eq!(kept().await.len(), 3);
-    // A quarter of an hour on, the one that holds nothing is removed, and the one that holds
-    // a file is kept.
-    let long_ago = laravel::now().timestamp().as_second() - 3600;
-    db::table("media_storage")
-        .update(db::values! { updated_at: laravel::time::Timestamp::from_second(long_ago)? })
-        .await?;
+    // However long ago that was: no time makes a used storage one that was never used.
     act(&app, &adas, "use", &["environment"]).await.assert_redirect();
+    let long_ago = laravel::now().timestamp().as_second() - 30 * 24 * 3600;
     db::table("media_storage")
         .update(db::values! { updated_at: laravel::time::Timestamp::from_second(long_ago)? })
         .await?;
-    let refused = act(&app, &adas, "remove", &[&second.to_string()]).await;
+    let refused = act(&app, &adas, "remove", &[&first.to_string()]).await;
+    let said = notice(&app, &refused, "/admin/media-settings").await.to_string();
+    assert!(said.contains("or ever took them, is not removed"), "{said}");
+    assert_eq!(kept().await.len(), 3);
+    // A bucket that was added and never took a file is removed.
+    let (key, secret) = key_and_secret().expect("the store's key");
+    let third_folder = folder();
+    let mut unused = bucket_form(FIRST, &third_folder, &key, &secret);
+    unused[9].1 = String::new();
+    add(&app, &adas, &unused).await.assert_redirect();
+    let third = kept().await.last().expect("the third bucket").id;
+    assert_eq!(kept().await.len(), 4);
+    // Not while a file names it, whatever wrote that: the row of a file is what counts.
+    db::table("media_items")
+        .filter(db::col("id").eq(in_second))
+        .update(db::values! { storage: third })
+        .await?;
+    let refused = act(&app, &adas, "remove", &[&third.to_string()]).await;
     let said = notice(&app, &refused, "/admin/media-settings").await.to_string();
     assert!(said.contains("still holds files"), "{said}");
-    let removed = act(&app, &adas, "remove", &[&first.to_string()]).await;
+    db::table("media_items")
+        .filter(db::col("id").eq(in_second))
+        .update(db::values! { storage: second })
+        .await?;
+    let removed = act(&app, &adas, "remove", &[&third.to_string()]).await;
     let said = notice(&app, &removed, "/admin/media-settings").await.to_string();
     assert!(said.contains("Storage removed"), "{said}");
     let left: Vec<i64> = kept().await.iter().map(|place| place.id).collect();
-    assert_eq!(left, [second, disk_place.id]);
+    assert_eq!(left, [first, second, disk_place.id]);
     // The two rows that are no bucket's can't be removed at all.
     let refused = act(&app, &adas, "remove", &["environment"]).await;
     assert!(
@@ -1060,16 +1167,23 @@ async fn a_worker_makes_the_sizes_in_the_place_the_picture_was_stored_in_and_rea
     // Each of the two jobs read the places once, however often it asked for the disk.
     assert_eq!(of_the_places(&ran), 2, "{ran:#?}");
 
-    // The picture is deleted: the worker removes its files from the first bucket.
+    // The picture is deleted: its removal waits for a worker. The bucket holds no item any
+    // more and takes no new files, and is not removed all the same: removed now, the worker
+    // would find no keys to remove the files with, and they would stay at their addresses.
     let item: i64 = db::table("media_items").value("id").await?.expect("the item");
     bulk(&app, &adas, "delete", &[item]).await.assert_redirect();
+    assert_eq!(rows("jobs").await, 1, "the removal waits");
+    let refused = act(&app, &adas, "remove", &[&first.to_string()]).await;
+    let said = notice(&app, &refused, "/admin/media-settings").await.to_string();
+    assert!(said.contains("or ever took them, is not removed"), "{said}");
+    assert!(kept().await.iter().any(|place| place.id == first));
     queries.take();
     app.command(&format!("{WORKER} --stop-when-empty --sleep=0"))
         .await
         .assert_successful();
     assert_eq!(of_the_places(&queries.take()), 1);
     assert_eq!(in_the_bucket(FIRST, &first_folder).await, Vec::<String>::new());
-    assert!(first > 0);
+    assert_eq!(rows("failed_jobs").await, 0);
 
     Ok(())
 }
@@ -1096,10 +1210,45 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
             queries.take()
         }
     };
+    // The same page as a browser loads it anew: a whole document.
+    let count_document = |path: String| {
+        let (app, adas, queries) = (&app, &adas, &queries);
+        async move {
+            queries.take();
+            document(app, adas, &path).await.assert_ok();
+
+            queries.take()
+        }
+    };
     let others = ["/admin", "/admin/users", "/admin/profile", "/admin/media/new"];
     let mut before = Vec::new();
     for path in others {
         before.push(count(path.to_owned()).await.len());
+    }
+    // A document of one of the library's pages asks where the buckets' pictures come from, to
+    // name them in its policy: the places, read once, also where none is saved. It is the one
+    // query a document runs that a visit of the same page does not.
+    let library_pages = [
+        "/admin/media".to_owned(),
+        "/admin/media?mode=list".to_owned(),
+        "/admin/media/new".to_owned(),
+        format!("/admin/media/{on_the_disk}/edit"),
+    ];
+    for path in &library_pages {
+        let visited = count(path.clone()).await;
+        let loaded = count_document(path.clone()).await;
+        assert_eq!(of_the_places(&visited), 0, "{path}: {visited:#?}");
+        assert_eq!(of_the_places(&loaded), 1, "{path}: {loaded:#?}");
+        assert_eq!(loaded.len(), visited.len() + 1, "{path}: {loaded:#?}");
+    }
+    // A document of a page that shows nothing of the library reads no place.
+    for path in ["/admin", "/admin/users", "/admin/profile", "/admin/media-settings/new"] {
+        let visited = count(path.to_owned()).await;
+        let loaded = count_document(path.to_owned()).await;
+        assert_eq!(loaded.len(), visited.len(), "{path}: {loaded:#?}");
+        if !path.contains("media-settings") {
+            assert_eq!(of_the_places(&loaded), 0, "{path}");
+        }
     }
     // With nothing saved, a page of the library reads no place: every file is on a disk the
     // environment names. An upload reads the places once, to learn that none was chosen.
@@ -1134,6 +1283,33 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
         of_the_places(&count(format!("/admin/media/{on_the_disk}/edit")).await),
         0
     );
+    // A document of a page that read the places to show a file reads them no second time to
+    // name them: the same number of queries as its visit, and one reading of the places.
+    for path in [
+        "/admin/media".to_owned(),
+        "/admin/media?mode=list".to_owned(),
+        format!("/admin/media/{in_the_bucket}/edit"),
+    ] {
+        let visited = count(path.clone()).await;
+        let loaded = count_document(path.clone()).await;
+        assert_eq!(of_the_places(&loaded), 1, "{path}: {loaded:#?}");
+        assert_eq!(loaded.len(), visited.len(), "{path}: {loaded:#?}");
+    }
+    // A deletion of a file kept in a bucket asks whether the bucket's keys can be read before
+    // any row goes: the places, once. A deletion of a file on the environment's disk reads none.
+    let in_the_bucket_too = uploaded(&app, &adas, "bucket-2.png", &files::png(40, 30)).await;
+    let on_the_disk_too = db::table("media_items")
+        .filter(db::col("id").eq(on_the_disk))
+        .value::<i64>("id")
+        .await?
+        .expect("the file on the disk");
+    queries.take();
+    bulk(&app, &adas, "delete", &[in_the_bucket_too])
+        .await
+        .assert_redirect();
+    assert_eq!(of_the_places(&queries.take()), 1);
+    bulk(&app, &adas, "delete", &[on_the_disk_too]).await.assert_redirect();
+    assert_eq!(of_the_places(&queries.take()), 0);
     // The screen itself: the places, and how many files each holds. Its form: the places.
     let list = count("/admin/media-settings".to_owned()).await;
     assert_eq!(list.len(), 4, "{list:#?}");
@@ -1145,13 +1321,78 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
         assert_eq!(ran.len(), before, "{path}: {ran:#?}");
         assert_eq!(of_the_places(&ran), 0, "{path}");
     }
+    // What a change of the places runs. The admin's own two; the places as the request reads
+    // them, where the change looks at them before its test; then, in the change: every place
+    // held, the places read again behind the hold, who is asking (their row and their grants),
+    // and what is written. MySQL can't hand back a row it wrote, and reads it after it.
+    let written_back = usize::from(driver() == "mysql");
+    let (key, secret) = key_and_secret().expect("the store's key");
+    let second_folder = self::folder();
+    let mut unused = bucket_form(FIRST, &second_folder, &key, &secret);
+    unused[9].1 = String::new();
+    let changed = |what: &'static str, answer: TestResponse, budget: usize| {
+        answer.assert_redirect();
+        let ran = queries.take();
+        assert_eq!(ran.len(), budget, "{what} ran:\n  {}", ran.join("\n  "));
+    };
+    queries.take();
+    changed("a bucket added", add(&app, &adas, &unused).await, 8 + written_back);
+    let second: i64 = db::table("media_storage")
+        .filter(db::col("folder").eq(second_folder.clone()))
+        .value("id")
+        .await?
+        .expect("the second bucket");
+    queries.take();
+    changed(
+        "a bucket changed",
+        change(&app, &adas, second, &bucket_form(FIRST, &second_folder, "", "")).await,
+        8,
+    );
+    changed(
+        "the environment chosen",
+        act(&app, &adas, "use", &["environment"]).await,
+        7,
+    );
+    changed("a bucket chosen", act(&app, &adas, "use", &[&id.to_string()]).await, 9);
+    changed(
+        "a bucket removed",
+        act(&app, &adas, "remove", &[&second.to_string()]).await,
+        8,
+    );
+    changed(
+        "this server's disk chosen for the first time",
+        choose_the_disk(&app, &adas).await,
+        10 + written_back,
+    );
+    changed("a bucket tested", act(&app, &adas, "test", &[&id.to_string()]).await, 3);
     empty(FIRST, &folder).await;
 
     Ok(())
 }
 
+/// The picture sources an answer's content security policy names beside the application's own.
+fn sources(answer: &TestResponse) -> Vec<String> {
+    let policy = answer.header("content-security-policy").unwrap_or_default();
+    let pictures = policy
+        .split(';')
+        .map(str::trim)
+        .find(|directive| directive.starts_with("img-src"))
+        .unwrap_or_default();
+
+    pictures
+        .split_whitespace()
+        .filter(|source| source.starts_with("http"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A page as a browser loads it anew: a whole document, with the policy it comes with.
+async fn document(app: &Application, session: &TestResponse, path: &str) -> TestResponse {
+    app.get(path).with_cookies_from(session).await
+}
+
 #[laravel::test(app = with_the_store)]
-async fn the_admins_pages_may_load_pictures_from_a_bucket_from_the_answer_that_saved_it(
+async fn a_saved_buckets_address_is_named_by_a_document_of_the_librarys_pages_and_by_no_other_answer(
     app: Application,
 ) -> laravel::Result<()> {
     if !stored() {
@@ -1160,16 +1401,17 @@ async fn the_admins_pages_may_load_pictures_from_a_bucket_from_the_answer_that_s
     let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
-    let (key, secret) = key_and_secret().expect("the store's key");
     let folder = folder();
-    let policy = |answer: &TestResponse| answer.header("content-security-policy").unwrap_or_default().to_owned();
     let source = format!("{}/{FIRST}/{folder}/", store());
+    let sign_in_before = app.get("/admin/login").await;
+    assert_eq!(
+        sources(&document(&app, &adas, "/admin/media").await),
+        Vec::<String>::new()
+    );
 
-    let before = visit(&app, &adas, "/admin").await;
-    assert!(!policy(&before).contains(&store()), "{}", policy(&before));
-
-    // Saved by the admin's own page: the answer names the source, and tells the browser to
-    // load the page it leads to afresh, since the page it has was loaded without it.
+    // Saved through the screen. The answer that saved it is an answer like any other: nothing
+    // is learnt from it, and nothing turns it into a fresh load.
+    let (key, secret) = key_and_secret().expect("the store's key");
     let version = admin_version(&app).await;
     let saved = app
         .post("/admin/media-settings")
@@ -1178,35 +1420,173 @@ async fn the_admins_pages_may_load_pictures_from_a_bucket_from_the_answer_that_s
         .with_cookies_from(&adas)
         .form(sent(&bucket_form(FIRST, &folder, &key, &secret)))
         .await;
-    assert_eq!(saved.status().as_u16(), 409, "{}", saved.text());
-    let afresh = saved.header("x-inertia-location").unwrap_or_default().to_owned();
-    assert!(afresh.starts_with("/admin/media-settings"), "{afresh}");
-    assert!(saved.header("location").is_none());
-    assert!(
-        policy(&saved).contains(&format!("img-src 'self' data: {source};")),
-        "{}",
-        policy(&saved)
-    );
-    // The page says the bucket was added, once it is loaded afresh.
+    saved.assert_redirect();
+    assert!(saved.header("x-inertia-location").is_none());
+    assert_eq!(sources(&saved), Vec::<String>::new());
     assert!(
         notice(&app, &saved, "/admin/media-settings")
             .await
             .to_string()
             .contains("Storage added")
     );
-    // Every answer from then on names it, for pictures and for nothing else, and no answer
-    // after the first is turned into a fresh load.
-    for path in ["/admin", "/admin/media", "/admin/media-settings"] {
-        let answer = visit(&app, &adas, path).await;
+    let item = uploaded(&app, &adas, "named.png", &files::png(40, 30)).await;
+
+    // A document of each of the library's own pages names it, for pictures and nothing else.
+    for path in [
+        "/admin/media".to_owned(),
+        "/admin/media?mode=list".to_owned(),
+        "/admin/media/new".to_owned(),
+        format!("/admin/media/{item}/edit"),
+    ] {
+        let answer = document(&app, &adas, &path).await;
         answer.assert_ok();
-        let policy = policy(&answer);
-        assert!(
-            policy.contains(&format!("img-src 'self' data: {source};")),
-            "{path}: {policy}"
-        );
+        assert_eq!(sources(&answer), std::slice::from_ref(&source), "{path}");
+        let policy = answer.header("content-security-policy").unwrap_or_default();
         assert_eq!(policy.matches(&store()).count(), 1, "{path}: {policy}");
     }
-    assert_eq!(in_the_bucket(FIRST, &folder).await, Vec::<String>::new());
+    // No other answer does: a visit inside the open page, the chooser's rows, the screen that
+    // saved it, the dashboard, the sign-in page.
+    for path in ["/admin/media", "/admin/media/pick", "/admin/media-settings", "/admin"] {
+        let answer = visit(&app, &adas, path).await;
+        answer.assert_ok();
+        assert_eq!(sources(&answer), Vec::<String>::new(), "a visit of {path}");
+    }
+    for path in ["/admin", "/admin/media-settings", "/admin/users", "/admin/profile"] {
+        let answer = document(&app, &adas, path).await;
+        assert_eq!(sources(&answer), Vec::<String>::new(), "a document of {path}");
+    }
+    // The sign-in page's headers are what they were with no place at all, to the byte.
+    let sign_in_after = app.get("/admin/login").await;
+    assert_eq!(
+        sign_in_after.header("content-security-policy"),
+        sign_in_before.header("content-security-policy")
+    );
+    assert_eq!(
+        in_the_bucket(FIRST, &folder).await.len(),
+        1,
+        "the picture, too small for a size"
+    );
+    empty(FIRST, &folder).await;
+
+    Ok(())
+}
+
+/// A bucket as another copy of the application saved it: a row this process never wrote.
+async fn planted(bucket: &str, folder: &str, served_from: &str, current: Option<bool>) -> laravel::Result<i64> {
+    let now = laravel::now().timestamp();
+    db::table("media_storage")
+        .insert(db::values! {
+            kind: "bucket",
+            service: "other",
+            bucket: bucket,
+            region: "us-east-1",
+            endpoint: "https://storage.example.com",
+            path_style: true,
+            folder: folder,
+            public_url: "",
+            served_from: served_from,
+            keys: "written by another copy",
+            current: current,
+            what: format!("https://storage.example.com {bucket} {folder}"),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+    let id: Option<i64> = db::table("media_storage")
+        .filter(db::col("bucket").eq(bucket))
+        .filter(db::col("folder").eq(folder))
+        .value("id")
+        .await?;
+
+    Ok(id.expect("the planted place"))
+}
+
+#[laravel::test(app = create)]
+async fn what_a_page_names_is_what_the_table_says_when_it_is_asked_and_nothing_is_kept_of_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let sign_in_before = app.get("/admin/login").await;
+    let head = |answer: &TestResponse| -> usize {
+        answer
+            .headers()
+            .iter()
+            .filter(|(name, _)| *name != "set-cookie" && *name != "date")
+            .map(|(name, value)| name.as_str().len() + value.len() + 4)
+            .sum()
+    };
+
+    // A place saved through another copy: this process is told nothing, and a document of a
+    // library page loaded through it names the place at once, with no request in between.
+    let id = planted("files", "site", "https://cdn.example.com/c0/site/", None).await?;
+    assert_eq!(
+        sources(&document(&app, &adas, "/admin/media").await),
+        ["https://cdn.example.com/c0/site/"]
+    );
+    // Its public address changed eighteen times, each time through another copy: every change
+    // is named by the next document, and an address no place has any more is named by none.
+    for change in 1..=18 {
+        let address = format!("https://cdn.example.com/c{change}/site/");
+        db::table("media_storage")
+            .filter(db::col("id").eq(id))
+            .update(db::values! { served_from: address.clone() })
+            .await?;
+        assert_eq!(
+            sources(&document(&app, &adas, "/admin/media").await),
+            std::slice::from_ref(&address),
+            "change {change}"
+        );
+        assert_eq!(
+            sources(&document(&app, &adas, "/admin/media/new").await),
+            [address],
+            "change {change}, the upload screen"
+        );
+    }
+    // Twelve places, the most there are, each with an address of a bucket and a folder: all named.
+    for number in 1..12 {
+        planted(
+            "files",
+            &format!("f{number:02}"),
+            &format!("https://storage.example.com/files/f{number:02}/"),
+            None,
+        )
+        .await?;
+    }
+    assert_eq!(sources(&document(&app, &adas, "/admin/media").await).len(), 12);
+    // The place gone from the table: gone from the next document.
+    db::table("media_storage").delete().await?;
+    assert_eq!(
+        sources(&document(&app, &adas, "/admin/media").await),
+        Vec::<String>::new()
+    );
+    // An address written into the table from outside that a policy can't name is named nowhere,
+    // and takes no page with it.
+    for hostile in [
+        "https://cdn.example.com/a; script-src *",
+        "https://cdn.example.com/ https://evil.example",
+        "https://cdn.example.com/\r\nx-evil: 1",
+        "javascript:alert(1)",
+        "",
+    ] {
+        db::table("media_storage").delete().await?;
+        planted("files", "site", hostile, None).await?;
+        let answer = document(&app, &adas, "/admin/media").await;
+        answer.assert_ok();
+        assert_eq!(sources(&answer), Vec::<String>::new(), "{hostile:?}");
+        assert!(answer.header("x-evil").is_none());
+        let policy = answer.header("content-security-policy").unwrap_or_default();
+        assert!(!policy.contains("evil") && !policy.contains("script-src *"), "{policy}");
+    }
+    // Whatever the table held meanwhile, the sign-in page's headers never changed: the same
+    // policy, and the same number of bytes.
+    let sign_in_after = app.get("/admin/login").await;
+    assert_eq!(
+        sign_in_after.header("content-security-policy"),
+        sign_in_before.header("content-security-policy")
+    );
+    assert_eq!(head(&sign_in_after), head(&sign_in_before));
 
     Ok(())
 }
@@ -1344,57 +1724,12 @@ async fn an_answer_longer_than_the_test_file_is_not_read_to_its_end(app: Applica
 }
 
 #[laravel::test(app = create)]
-async fn a_copy_that_did_not_save_a_bucket_names_it_when_it_first_reads_the_places(
+async fn no_two_places_take_new_files_and_no_two_rows_are_one_place_whatever_writes_the_table(
     app: Application,
 ) -> laravel::Result<()> {
-    account_as("Ada", "administrator").await?;
-    let adas = enter(&app, "Ada").await;
-    let policy = |answer: &TestResponse| answer.header("content-security-policy").unwrap_or_default().to_owned();
-    let before = visit(&app, &adas, "/admin/media-settings").await;
-    before.assert_ok();
-    assert!(!policy(&before).contains("cdn.example.com"), "{}", policy(&before));
-
-    // A bucket as another copy of the application saved it: a row this process never wrote.
-    let now = laravel::now().timestamp();
-    db::table("media_storage")
-        .insert(db::values! {
-            kind: "bucket",
-            service: "other",
-            bucket: "files",
-            region: "us-east-1",
-            endpoint: "https://storage.example.com",
-            path_style: true,
-            folder: "site",
-            public_url: "https://cdn.example.com",
-            served_from: "https://cdn.example.com/site/",
-            keys: "written by another copy",
-            created_at: now,
-            updated_at: now,
-        })
-        .await?;
-    // A page that reads no place says nothing of it, and costs nothing for it.
-    let elsewhere = visit(&app, &adas, "/admin").await;
-    assert!(!policy(&elsewhere).contains("cdn.example.com"));
-    // The first page that reads the places names it, and is loaded afresh; every answer after
-    // that names it.
-    let first = visit(&app, &adas, "/admin/media-settings").await;
-    assert_eq!(first.status().as_u16(), 409);
-    assert_eq!(first.header("x-inertia-location"), Some("/admin/media-settings"));
-    let named = "img-src 'self' data: https://cdn.example.com/site/;";
-    assert!(policy(&first).contains(named), "{}", policy(&first));
-    let again = visit(&app, &adas, "/admin/media-settings").await;
-    again.assert_ok();
-    assert!(policy(&again).contains(named));
-    assert!(policy(&visit(&app, &adas, "/admin").await).contains(named));
-
-    Ok(())
-}
-
-#[laravel::test(app = create)]
-async fn no_two_places_take_new_files_whatever_writes_the_table(app: Application) -> laravel::Result<()> {
     let _ = &app;
     let now = laravel::now().timestamp();
-    let place = |bucket: &'static str, current: Option<bool>| {
+    let place = |bucket: &'static str, what: &'static str, current: Option<bool>| {
         db::table("media_storage").insert(db::values! {
             kind: "bucket",
             service: "other",
@@ -1407,17 +1742,31 @@ async fn no_two_places_take_new_files_whatever_writes_the_table(app: Application
             served_from: "",
             keys: "",
             current: current,
+            what: what,
             created_at: now,
             updated_at: now,
         })
     };
     // Any number of places take none, and one takes them.
-    place("first", None).await?;
-    place("second", None).await?;
-    place("third", Some(true)).await?;
+    place("first", "https://storage.example.com first ", None).await?;
+    place("second", "https://storage.example.com second ", None).await?;
+    place("third", "https://storage.example.com third ", Some(true)).await?;
     // A second one is refused by the table itself, on every database.
-    assert!(place("fourth", Some(true)).await.is_err());
+    assert!(
+        place("fourth", "https://storage.example.com fourth ", Some(true))
+            .await
+            .is_err()
+    );
+    // And so is a second row that says it is a place there already is.
+    assert!(
+        place("first", "https://storage.example.com first ", None)
+            .await
+            .is_err()
+    );
     assert_eq!(rows("media_storage").await, 3);
+    // A row says that it was never used until a change says otherwise.
+    let used: Vec<bool> = db::table("media_storage").pluck("used").await?;
+    assert_eq!(used, [false, false, false]);
 
     Ok(())
 }
@@ -1434,7 +1783,8 @@ async fn an_open_session_alone_changes_nothing_of_where_files_are_kept(app: Appl
     for (what, answer) in [
         ("a new bucket", add(&app, &adas, &form).await),
         ("a changed bucket", change(&app, &adas, 1, &form).await),
-        ("this server's disk, chosen", act(&app, &adas, "use", &["disk"]).await),
+        ("a storage, chosen", act(&app, &adas, "use", &["environment"]).await),
+        ("this server's disk, chosen", choose_the_disk(&app, &adas).await),
         ("a test", act(&app, &adas, "test", &["disk"]).await),
         ("a removal", act(&app, &adas, "remove", &["1"]).await),
         (
@@ -1451,6 +1801,863 @@ async fn an_open_session_alone_changes_nothing_of_where_files_are_kept(app: Appl
         assert_eq!(answer.header("location"), Some("/admin/confirm"), "{what}");
     }
     assert_eq!(rows("media_storage").await, 0);
+
+    Ok(())
+}
+
+/// What a stand-in of this file does with a request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plays {
+    /// A storage service that refuses whatever it is asked.
+    Refuses,
+    /// A storage service that takes a file, and then answers no reading of it: a deletion it
+    /// does.
+    TakesThenStalls,
+    /// A public address in front of the test store's first bucket, as a content delivery
+    /// network is one: whatever path it is asked at, it hands on the file of this test's folder.
+    HandsOn,
+}
+
+/// One request a stand-in was sent: its method, its path and the host it was sent to.
+#[derive(Debug, Clone)]
+struct Asked {
+    method: String,
+    path: String,
+    host: String,
+}
+
+/// A stand-in on a port of this machine, with every request it was sent and the files it holds.
+struct Listens {
+    port: u16,
+    asked: Arc<Mutex<Vec<Asked>>>,
+    holds: Arc<Mutex<std::collections::BTreeSet<String>>>,
+}
+
+impl Listens {
+    fn asked(&self) -> Vec<Asked> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn holds(&self) -> Vec<String> {
+        self.holds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+}
+
+/// The file the test store holds at `path`, asked for with no key, as an answer to hand on.
+fn from_the_store(path: &str) -> Vec<u8> {
+    use std::io::{Read, Write};
+
+    let at = store().replace("http://", "");
+    let mut answer = Vec::new();
+    if let Ok(mut stream) = std::net::TcpStream::connect(&at) {
+        let _ = stream.write_all(format!("GET {path} HTTP/1.0\r\nHost: {at}\r\n\r\n").as_bytes());
+        let _ = stream.read_to_end(&mut answer);
+    }
+
+    answer
+}
+
+fn listens(plays: Plays) -> Listens {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port of this machine");
+    let port = listener.local_addr().expect("the port").port();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let holds = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let (all, held) = (Arc::clone(&asked), Arc::clone(&holds));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let (all, held) = (Arc::clone(&all), Arc::clone(&held));
+            std::thread::spawn(move || {
+                // One request for each connection: its head, and as much body as it declares.
+                let mut read = Vec::new();
+                let mut buffer = [0_u8; 8192];
+                let head_ends = loop {
+                    if let Some(at) = read.windows(4).position(|window| window == b"\r\n\r\n") {
+                        break at;
+                    }
+                    match stream.read(&mut buffer) {
+                        Ok(count) if count > 0 && read.len() < 64 * 1024 => read.extend_from_slice(&buffer[..count]),
+                        _ => return,
+                    }
+                };
+                let head = String::from_utf8_lossy(&read[..head_ends]).into_owned();
+                let mut lines = head.lines();
+                let mut first = lines.next().unwrap_or_default().split_whitespace();
+                let (method, target) = (
+                    first.next().unwrap_or_default().to_owned(),
+                    first.next().unwrap_or("/").to_owned(),
+                );
+                let header = |name: &str| {
+                    head.lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.trim().to_owned())
+                };
+                let length: usize = header("content-length")
+                    .and_then(|length| length.parse().ok())
+                    .unwrap_or(0);
+                while read.len() < head_ends + 4 + length.min(1024 * 1024) {
+                    match stream.read(&mut buffer) {
+                        Ok(count) if count > 0 => read.extend_from_slice(&buffer[..count]),
+                        _ => break,
+                    }
+                }
+                let path = target.split('?').next().unwrap_or("/").to_owned();
+                all.lock().unwrap_or_else(PoisonError::into_inner).push(Asked {
+                    method: method.clone(),
+                    path: path.clone(),
+                    host: header("host").unwrap_or_default(),
+                });
+                let empty =
+                    |status: &str| format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                match (plays, method.as_str()) {
+                    (Plays::Refuses, _) => {
+                        let _ = stream.write_all(empty("500 Internal Server Error").as_bytes());
+                    }
+                    (Plays::TakesThenStalls, "PUT") => {
+                        held.lock().unwrap_or_else(PoisonError::into_inner).insert(path);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\netag: \"taken\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        );
+                    }
+                    (Plays::TakesThenStalls, "DELETE") => {
+                        held.lock().unwrap_or_else(PoisonError::into_inner).remove(&path);
+                        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n");
+                    }
+                    // A reading is never answered: the connection stays open until its sender leaves.
+                    (Plays::TakesThenStalls, _) => {
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+                        while matches!(stream.read(&mut buffer), Ok(count) if count > 0) {}
+                    }
+                    (Plays::HandsOn, "GET") => {
+                        // The folders of this file's tests begin with `s<this process>-`.
+                        let mark = format!("/s{}-", std::process::id());
+                        let answer = match path.find(&mark) {
+                            Some(at) => from_the_store(&format!("/{FIRST}{}", &path[at..])),
+                            None => empty("404 Not Found").into_bytes(),
+                        };
+                        let _ = stream.write_all(&answer);
+                    }
+                    (Plays::HandsOn, _) => {
+                        let _ = stream.write_all(empty("405 Method Not Allowed").as_bytes());
+                    }
+                }
+            });
+        }
+    });
+
+    Listens { port, asked, holds }
+}
+
+static HANDS_ON: std::sync::OnceLock<Listens> = std::sync::OnceLock::new();
+static REFUSES: std::sync::OnceLock<Listens> = std::sync::OnceLock::new();
+static STALLS: std::sync::OnceLock<Listens> = std::sync::OnceLock::new();
+
+fn with_a_public_address_in_front() -> Application {
+    let hands_on = HANDS_ON.get_or_init(|| listens(Plays::HandsOn));
+
+    bare()
+        .with_env(
+            "MEDIA_STORAGE_TRUSTED",
+            format!("{}, http://127.0.0.1:{}", store(), hands_on.port),
+        )
+        .create()
+}
+
+/// What the form for a new bucket says of a storage service that is added.
+const TRUSTED_LIKE_THE_DATABASE: &str = "trusted as the site's database is";
+
+#[laravel::test(app = with_a_public_address_in_front)]
+async fn a_place_is_saved_only_when_its_address_fits_beside_the_others_in_one_answer(
+    app: Application,
+) -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let (key, secret) = key_and_secret().expect("the store's key");
+    let hands_on = HANDS_ON.get().expect("the stand-in");
+    let base = folder();
+    let sign_in_before = app.get("/admin/login").await;
+    // Eleven places, each with a public address of some 290 characters and a folder of some
+    // 190, as someone would save them who wants the header of every page too long for the
+    // proxy in front: each passes its test, since the address does serve the folder.
+    let long = |number: usize| {
+        let step = format!("p{number:02}{}", "x".repeat(60));
+        let public = format!("http://127.0.0.1:{}/{}", hands_on.port, [step.as_str(); 4].join("/"));
+        let folder = format!("{base}/f{number:02}{}", "y".repeat(150));
+        let mut form = bucket_form(FIRST, &folder, &key, &secret);
+        form[6].1 = public;
+        form[9].1 = String::new();
+
+        form
+    };
+    let mut saved = 0;
+    let mut refused_with = String::new();
+    for number in 0..11 {
+        let answer = add(&app, &adas, &long(number)).await;
+        if rows("media_storage").await == saved + 1 {
+            saved += 1;
+        } else {
+            refused_with = told(&app, &answer, "/admin/media-settings/new").await;
+            break;
+        }
+    }
+    // Not all eleven fit what one answer names: the first that does not is refused at the
+    // form, with the reason, and nothing of it is saved.
+    assert_eq!(saved, 2, "of eleven, two fit what one answer names");
+    assert!(
+        refused_with.contains("too long to be named beside the other storages' addresses"),
+        "{refused_with}"
+    );
+    assert_eq!(rows("media_storage").await, saved);
+    // Every place that was saved is named by a document of a library page: none is left out.
+    let named = sources(&document(&app, &adas, "/admin/media").await);
+    assert_eq!(named.len() as u64, saved, "{named:?}");
+    // The sign-in page's headers are what they were with no place at all.
+    let sign_in_after = app.get("/admin/login").await;
+    assert_eq!(
+        sign_in_after.header("content-security-policy"),
+        sign_in_before.header("content-security-policy")
+    );
+    // A short one still fits beside them, and a saved one can't be changed to one that does not.
+    let short_folder = format!("{base}/short");
+    let mut short = bucket_form(FIRST, &short_folder, &key, &secret);
+    short[9].1 = String::new();
+    add(&app, &adas, &short).await.assert_redirect();
+    assert_eq!(rows("media_storage").await, saved + 1);
+    let id = kept().await.last().expect("the short one").id;
+    let mut longer = bucket_form(FIRST, &short_folder, "", "");
+    longer[6].1 = long(11)[6].1.clone();
+    let refused = change(&app, &adas, id, &longer).await;
+    let said = told(&app, &refused, &format!("/admin/media-settings/{id}/edit")).await;
+    assert!(said.contains("too long to be named beside the other"), "{said}");
+    assert_eq!(kept().await.last().expect("the short one").public_url, "");
+
+    // A public address and a folder that each fit their box, and are too long together, are
+    // told that, and not that the address can't be read.
+    let mut together = bucket_form(FIRST, &format!("{base}/{}", "z".repeat(150)), &key, &secret);
+    together[6].1 = format!(
+        "http://127.0.0.1:{}/{}",
+        hands_on.port,
+        vec!["q".repeat(60); 7].join("/")
+    );
+    assert!(together[6].1.len() < 500 && together[5].1.len() < 200);
+    let refused = add(&app, &adas, &together).await;
+    let said = told(&app, &refused, "/admin/media-settings/new").await;
+    assert!(
+        said.contains("too long") && said.contains("characters together") && !said.contains("can't be read"),
+        "{said}"
+    );
+    assert_eq!(rows("media_storage").await, saved + 1);
+    assert_eq!(in_the_bucket(FIRST, &base).await, Vec::<String>::new());
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn what_adding_a_service_means_is_said_on_the_form_that_adds_one_and_on_no_other_page(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let id = planted("files", "site", "https://cdn.example.com/site/", None).await?;
+    let data = |path: String| {
+        let (app, adas) = (&app, &adas);
+        async move { page(app, adas, &path).await.to_string() }
+    };
+
+    let form = data("/admin/media-settings/new".to_owned()).await;
+    assert!(form.contains(TRUSTED_LIKE_THE_DATABASE), "{form}");
+    assert!(form.contains("use memory without bound"), "{form}");
+    for path in [
+        "/admin/media-settings".to_owned(),
+        format!("/admin/media-settings/{id}/edit"),
+        "/admin/media-settings/disk/edit".to_owned(),
+        "/admin/media-settings/environment/edit".to_owned(),
+        "/admin/media".to_owned(),
+        "/admin/media/new".to_owned(),
+        "/admin".to_owned(),
+    ] {
+        assert!(!data(path.clone()).await.contains(TRUSTED_LIKE_THE_DATABASE), "{path}");
+    }
+
+    Ok(())
+}
+
+/// What the disk's own screen says of choosing this server's disk.
+const LOST_WITH_THE_CONTAINER: &str = "is not found by the other copies and is lost with the container";
+
+#[laravel::test(app = create)]
+async fn this_servers_disk_is_chosen_on_its_own_screen_and_only_while_it_can_be_written(
+    app: Application,
+) -> laravel::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    account_as("Art", "author").await?;
+    let adas = enter(&app, "Ada").await;
+    let arts = enter(&app, "Art").await;
+    let data = |path: &'static str| {
+        let (app, adas) = (&app, &adas);
+        async move { page(app, adas, path).await.to_string() }
+    };
+
+    // What choosing it means is asked on its own screen, and on no other page.
+    let screen = data("/admin/media-settings/disk/edit").await;
+    assert!(screen.contains(LOST_WITH_THE_CONTAINER), "{screen}");
+    for path in [
+        "/admin/media-settings",
+        "/admin/media-settings/new",
+        "/admin/media-settings/environment/edit",
+        "/admin/media",
+    ] {
+        assert!(!data(path).await.contains(LOST_WITH_THE_CONTAINER), "{path}");
+    }
+    // A click in the list chooses nothing, and neither does the screen saved with its box empty.
+    let pointed = act(&app, &adas, "use", &["disk"]).await;
+    let said = notice(&app, &pointed, "/admin/media-settings").await.to_string();
+    assert!(said.contains("chosen on its own screen"), "{said}");
+    let unticked = app
+        .put("/admin/media-settings/disk/edit")
+        .with_cookies_from(&adas)
+        .form(sent(&[("confirm", String::new())]))
+        .await;
+    let said = told(&app, &unticked, "/admin/media-settings/disk/edit").await;
+    assert!(said.contains("Tick the box"), "{said}");
+    assert_eq!(rows("media_storage").await, 0);
+
+    // A disk that can't be written at this moment is not chosen, and where new files go stays
+    // as it was: with the environment.
+    let root = disk
+        .path("probe")?
+        .and_then(|file| file.parent().map(std::path::Path::to_path_buf))
+        .expect("the fake disk's folder");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555))?;
+    let refused = choose_the_disk(&app, &adas).await;
+    let said = told(&app, &refused, "/admin/media-settings/disk/edit").await;
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))?;
+    assert!(said.contains("could not be written to this server's disk"), "{said}");
+    assert_eq!(
+        kept().await.iter().filter(|place| place.current == Some(true)).count(),
+        0
+    );
+    let before = uploaded(&app, &arts, "before.png", &files::png(20, 16)).await;
+    assert_eq!(item(before).await.expect("the item").storage, None);
+
+    // Written again, it is chosen, and the test's own file is not left on it.
+    choose_the_disk(&app, &adas).await.assert_redirect();
+    let chosen = kept().await;
+    assert_eq!(
+        chosen
+            .iter()
+            .map(|place| (place.kind.as_str(), place.current))
+            .collect::<Vec<_>>(),
+        [("disk", Some(true))]
+    );
+    assert!(
+        !stored_files().await.iter().any(|file| file.contains("storage-test-")),
+        "{:?}",
+        stored_files().await
+    );
+    let after = uploaded(&app, &arts, "after.png", &files::png(20, 16)).await;
+    assert_eq!(item(after).await.expect("the item").storage, Some(chosen[0].id));
+    // Its screen then shows the box ticked.
+    assert_eq!(
+        page(&app, &adas, "/admin/media-settings/disk/edit").await["values"]["confirm"],
+        "1"
+    );
+
+    Ok(())
+}
+
+fn with_a_service_that_refuses() -> Application {
+    let refuses = REFUSES.get_or_init(|| listens(Plays::Refuses));
+
+    bare()
+        .with_env("MEDIA_STORAGE_TRUSTED", format!("http://127.0.0.1:{}", refuses.port))
+        .create()
+}
+
+#[laravel::test(app = with_a_service_that_refuses)]
+async fn a_service_of_the_operators_own_is_reached_at_the_address_they_named_and_at_no_other_host(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    account_as("Art", "author").await?;
+    let adas = enter(&app, "Ada").await;
+    let arts = enter(&app, "Art").await;
+    let refuses = REFUSES.get().expect("the stand-in");
+    let origin = format!("http://127.0.0.1:{}", refuses.port);
+    let form = |in_the_path: bool| {
+        let mut form = bucket_form("other-service", "h", "AKIAEXAMPLEKEY", "a-secret-nobody-has");
+        form[3].1 = origin.clone();
+        form[4].1 = if in_the_path { "1" } else { "" }.to_owned();
+        form[6].1 = format!("{origin}/x");
+
+        form
+    };
+
+    // The bucket in front of the host would be `other-service.127.0.0.1`: a host whoever runs
+    // the site did not name. Refused at the form, with the reason, and nothing is sent anywhere.
+    let refused = add(&app, &adas, &form(false)).await;
+    let said = told(&app, &refused, "/admin/media-settings/new").await;
+    assert!(said.contains("tick \\\"The bucket is part of the path\\\""), "{said}");
+    assert_eq!(refuses.asked().len(), 0, "{:?}", refuses.asked());
+    assert_eq!(rows("media_storage").await, 0);
+
+    // With the bucket in the path the service is asked, at the address that was named, to the
+    // letter: every request names that host, and the bucket is the first step of its path.
+    let refused = add(&app, &adas, &form(true)).await;
+    let said = told(&app, &refused, "/admin/media-settings/new").await;
+    assert!(said.contains("failed at its first step"), "{said}");
+    let asked = refuses.asked();
+    assert!(!asked.is_empty(), "the service was never asked");
+    for request in &asked {
+        assert_eq!(request.host, format!("127.0.0.1:{}", refuses.port), "{request:?}");
+        assert!(request.path.starts_with("/other-service/h/"), "{request:?}");
+    }
+
+    // A row that says otherwise, written from outside the screen, is used for nothing: an
+    // upload is refused before anything is sent, and a saved bucket can't be changed to it.
+    let id = planted("other-service", "h", "", Some(true)).await?;
+    db::table("media_storage")
+        .filter(db::col("id").eq(id))
+        .update(db::values! { endpoint: origin.clone(), path_style: false })
+        .await?;
+    let before = refuses.asked().len();
+    let refused = upload(&app, &arts, "photo.png", &files::png(20, 16)).await;
+    assert!(refusal(&refused).contains("can't be used at the moment"));
+    let unticked = change(&app, &adas, id, &form(false)).await;
+    let said = told(&app, &unticked, &format!("/admin/media-settings/{id}/edit")).await;
+    assert!(said.contains("tick \\\"The bucket is part of the path\\\""), "{said}");
+    assert_eq!(refuses.asked().len(), before, "{:?}", refuses.asked());
+
+    Ok(())
+}
+
+fn with_a_service_that_stalls() -> Application {
+    let stalls = STALLS.get_or_init(|| listens(Plays::TakesThenStalls));
+
+    bare()
+        .with_env("MEDIA_STORAGE_TRUSTED", format!("http://127.0.0.1:{}", stalls.port))
+        .create()
+}
+
+#[laravel::test(app = with_a_service_that_stalls)]
+async fn a_test_that_is_cut_says_that_it_took_too_long_and_still_removes_its_file(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let stalls = STALLS.get().expect("the stand-in");
+    let origin = format!("http://127.0.0.1:{}", stalls.port);
+    let mut form = bucket_form("takes-then-stalls", "h", "AKIAEXAMPLEKEY", "a-secret-nobody-has");
+    form[3].1 = origin.clone();
+    form[6].1 = String::new();
+
+    // The service takes the test's file and then answers no reading of it.
+    let began = std::time::Instant::now();
+    let refused = add(&app, &adas, &form).await;
+    let took = began.elapsed();
+    // The person is answered by the screen, in its own words, well inside the thirty seconds a
+    // request has: not by the framework's bare refusal.
+    refused.assert_redirect();
+    let said = told(&app, &refused, "/admin/media-settings/new").await;
+    assert!(said.contains("took too long and was stopped"), "{said}");
+    assert!(took < std::time::Duration::from_secs(24), "{took:?}");
+    // The file was written, the reading was sent once and cut, and the file was removed.
+    let asked: Vec<String> = stalls.asked().iter().map(|asked| asked.method.clone()).collect();
+    assert_eq!(asked.iter().filter(|method| *method == "PUT").count(), 1, "{asked:?}");
+    assert!(asked.contains(&"DELETE".to_owned()), "{asked:?}");
+    assert_eq!(stalls.holds(), Vec::<String>::new(), "the test's file was left");
+    assert_eq!(rows("media_storage").await, 0);
+
+    Ok(())
+}
+
+/// A file uploaded into a new place of the test store's first bucket, as `session`: the
+/// place's key and the item's.
+async fn a_file_in_a_place_of_its_own(app: &Application, adas: &TestResponse, name: &str, folder: &str) -> (i64, i64) {
+    let place = bucket_added(app, adas, FIRST, folder).await;
+    let item = uploaded(app, adas, name, &files::png(200, 160)).await;
+
+    (place, item)
+}
+
+/// The keys of a place as they are after the application's key was changed: encrypted with
+/// another key.
+async fn keys_made_unreadable(place: i64) -> laravel::Result<()> {
+    let other = laravel::crypt::Encrypter::new([7; 32], laravel::crypt::Cipher::Aes256Cbc)?;
+    db::table("media_storage")
+        .filter(db::col("id").eq(place))
+        .update(db::values! { keys: other.encrypt_string("{\"id\":\"a\",\"secret\":\"b\",\"opens\":\"c\"}")? })
+        .await?;
+
+    Ok(())
+}
+
+#[laravel::test(app = with_the_store)]
+async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from_nobody(
+    app: Application,
+) -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    keep_the_log();
+    account_as("Ada", "administrator").await?;
+    account_as("Eve", "editor").await?;
+    let adas = enter(&app, "Ada").await;
+    let eves = enter(&app, "Eve").await;
+    let base = folder();
+    let on_the_disk = uploaded(&app, &adas, "on-the-disk.png", &files::png(200, 160)).await;
+    let (gone_place, gone) = a_file_in_a_place_of_its_own(&app, &adas, "gone.png", &format!("{base}/gone")).await;
+    let (unknown_place, unknown) =
+        a_file_in_a_place_of_its_own(&app, &adas, "unknown.png", &format!("{base}/unknown")).await;
+    let (no_keys_place, no_keys) =
+        a_file_in_a_place_of_its_own(&app, &adas, "no-keys.png", &format!("{base}/no-keys")).await;
+    let (unread_place, unread) =
+        a_file_in_a_place_of_its_own(&app, &adas, "unread.png", &format!("{base}/unread")).await;
+    let (_, fine) = a_file_in_a_place_of_its_own(&app, &adas, "fine.png", &format!("{base}/fine")).await;
+    act(&app, &adas, "use", &["environment"]).await.assert_redirect();
+    let address = |list: &Value, title: &str| -> Option<String> {
+        list["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|row| row["cells"]["title"] == title)
+            .unwrap_or_else(|| panic!("{title} is not listed"))["file"]["url"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    let gone_at = address(&page(&app, &eves, "/admin/media").await, "gone").expect("an address");
+
+    // Each of the four, as a table written from outside the screen or a restored dump leaves it:
+    // the place's row deleted, its kind one the program doesn't know, its keys unreadable, and a
+    // row the program can't read at all (it has no date).
+    db::table("media_storage")
+        .filter(db::col("id").eq(gone_place))
+        .delete()
+        .await?;
+    db::table("media_storage")
+        .filter(db::col("id").eq(unknown_place))
+        .update(db::values! { kind: "tape" })
+        .await?;
+    keys_made_unreadable(no_keys_place).await?;
+    db::table("media_storage")
+        .filter(db::col("id").eq(unread_place))
+        .update(db::values! { updated_at: None::<laravel::time::Timestamp> })
+        .await?;
+
+    // Every page of the library answers an editor, with every file on it. A file that can't be
+    // reached is drawn with its title and its name, and says so; the others are drawn as ever.
+    for path in ["/admin/media", "/admin/media?mode=list", "/admin/media/pick"] {
+        let answer = visit(&app, &eves, path).await;
+        assert_eq!(answer.status().as_u16(), 200, "{path}: {}", answer.text());
+        let list = if path.ends_with("pick") {
+            answer.json()
+        } else {
+            answer.json()["props"].clone()
+        };
+        assert_eq!(list["rows"].as_array().expect("rows").len(), 6, "{path}");
+        for title in ["on-the-disk", "fine", "no-keys"] {
+            assert!(address(&list, title).is_some(), "{path}: {title} has no address");
+        }
+        for title in ["gone", "unknown", "unread"] {
+            assert_eq!(address(&list, title), None, "{path}: {title}");
+            let row = list["rows"]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .find(|row| row["cells"]["title"] == title)
+                .expect("the row");
+            assert!(
+                row["cells"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("the file can't be reached"),
+                "{path}: {row}"
+            );
+        }
+    }
+    for item in [on_the_disk, gone, unknown, no_keys, unread, fine] {
+        for load in [true, false] {
+            let path = format!("/admin/media/{item}/edit");
+            let answer = if load {
+                document(&app, &eves, &path).await
+            } else {
+                visit(&app, &eves, &path).await
+            };
+            assert_eq!(answer.status().as_u16(), 200, "{path}");
+        }
+    }
+    let screen = page(&app, &eves, &format!("/admin/media/{gone}/edit")).await;
+    assert!(
+        screen["values"]["file_url"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("can't be reached"),
+        "{screen}"
+    );
+    // So do the screen of the places and an application's own reading of a file.
+    visit(&app, &adas, "/admin/media-settings").await.assert_ok();
+    assert!(otwdesign_media::attachment(gone).await?.is_none());
+    assert!(otwdesign_media::attachment(fine).await?.is_some());
+
+    // While a row can't be read, no file is stored anywhere: the row may be the one that says
+    // where new files go.
+    let refused = upload(&app, &eves, "meanwhile.png", &files::png(20, 16)).await;
+    assert_eq!(
+        refusal(&refused),
+        "The file was not stored. The library's storage can't be used at the moment. An administrator has to look at \
+         Media Settings."
+    );
+    // And nothing of the places is changed beside it.
+    let unchanged = act(&app, &adas, "use", &[&no_keys_place.to_string()]).await;
+    assert!(
+        notice(&app, &unchanged, "/admin/media-settings")
+            .await
+            .to_string()
+            .contains("can't be read")
+    );
+
+    // A file whose place can be used again some day is not deleted while it can't be: its keys
+    // unreadable, or its row. Nothing is deleted, the answer is no error, and the person is
+    // told who can look, and nothing of why.
+    for (item, place) in [(no_keys, no_keys_place), (unread, unread_place)] {
+        let refused = bulk(&app, &eves, "delete", &[item, fine]).await;
+        refused.assert_redirect();
+        assert_eq!(
+            notice(&app, &refused, "/admin/media").await["message"],
+            "Nothing was deleted. The library's storage can't be used at the moment. An administrator has to look at \
+             Media Settings."
+        );
+        assert!(self::item(item).await.is_some() && self::item(fine).await.is_some());
+        assert!(media_of(item).await.is_some() && media_of(fine).await.is_some());
+        assert!(
+            logged().iter().any(|line| line.starts_with("WARN ")
+                && line.contains("the library's storage can't be used at this moment")
+                && line.contains(&format!("storage=Some({place})"))),
+            "the log does not say which storage"
+        );
+    }
+    // Whoever holds the screen is told why.
+    let refused = bulk(&app, &adas, "delete", &[no_keys]).await;
+    let said = notice(&app, &refused, "/admin/media").await.to_string();
+    assert!(
+        said.contains("Nothing was deleted.") && said.contains("APP_KEY"),
+        "{said}"
+    );
+    assert_eq!(rows("media_items").await, 6);
+
+    // A file whose place nothing can ever reach again can be deleted from the library, by the
+    // action every row has: it is gone from the lists, the answer says that the file itself is
+    // left, and so does the log.
+    for item in [gone, unknown] {
+        let deleted = bulk(&app, &eves, "delete", &[item]).await;
+        deleted.assert_redirect();
+        let said = notice(&app, &deleted, "/admin/media").await.to_string();
+        assert!(
+            said.contains("permanently deleted") && said.contains("are still at their addresses"),
+            "{said}"
+        );
+        assert!(self::item(item).await.is_none() && media_of(item).await.is_none());
+    }
+    assert_eq!(fetched(&gone_at).await.0, 200, "the file of the place that is gone");
+    assert!(
+        logged().iter().any(|line| line.starts_with("WARN ")
+            && line.contains("whose storage is no longer among the library's")
+            && line.contains(&format!("storages=[{gone_place}]"))),
+        "the log does not say that a file was left"
+    );
+    assert_eq!(rows("media_items").await, 4);
+    empty(FIRST, &base).await;
+
+    Ok(())
+}
+
+#[laravel::test(app = with_the_store_and_a_queue)]
+async fn a_deletion_asks_first_whether_the_files_place_can_be_used_where_a_worker_removes_files_too(
+    app: Application,
+) -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    account_as("Art", "author").await?;
+    let adas = enter(&app, "Ada").await;
+    let arts = enter(&app, "Art").await;
+    let folder = folder();
+    let place = bucket_added(&app, &adas, FIRST, &folder).await;
+    let item = uploaded(&app, &arts, "kept.pdf", &files::pdf()).await;
+    let address = page(&app, &arts, "/admin/media").await["rows"][0]["file"]["url"]
+        .as_str()
+        .expect("the file's address")
+        .to_owned();
+    keys_made_unreadable(place).await?;
+    let waiting = rows("jobs").await;
+
+    // The author deletes the file. With a worker's queue the rows would go and the removal
+    // would fail in the queue, the file left at its address for good: so nothing is deleted.
+    let refused = bulk(&app, &arts, "delete", &[item]).await;
+    refused.assert_redirect();
+    assert!(
+        notice(&app, &refused, "/admin/media")
+            .await
+            .to_string()
+            .contains("Nothing was deleted.")
+    );
+    assert!(self::item(item).await.is_some() && media_of(item).await.is_some());
+    assert_eq!(rows("jobs").await, waiting, "a removal was queued");
+    assert_eq!(rows("failed_jobs").await, 0);
+    assert_eq!(fetched(&address).await.0, 200);
+
+    // The keys typed again: the file is deleted, and the worker removes it from the bucket.
+    let (key, secret) = key_and_secret().expect("the store's key");
+    change(&app, &adas, place, &bucket_form(FIRST, &folder, &key, &secret))
+        .await
+        .assert_redirect();
+    bulk(&app, &arts, "delete", &[item]).await.assert_redirect();
+    assert!(self::item(item).await.is_none());
+    app.command(&format!("{WORKER} --stop-when-empty --sleep=0"))
+        .await
+        .assert_successful();
+    assert_eq!(in_the_bucket(FIRST, &folder).await, Vec::<String>::new());
+    assert_eq!(rows("failed_jobs").await, 0);
+
+    Ok(())
+}
+
+/// Makes the place `id` one whose address no longer leads to the internet, as a name does that
+/// was public when the bucket was saved and stands for an address inside afterwards: the row
+/// names a host that every resolver this was run on answers with this machine's own address,
+/// with keys that are this row's own.
+async fn led_inside(id: i64, bucket: &str) -> laravel::Result<()> {
+    let endpoint = "https://storage.localhost";
+    let keys = laravel::crypt::encrypt(serde_json::json!({
+        "id": "AKIAEXAMPLEKEY",
+        "secret": "a-secret-nobody-has",
+        "opens": format!("other|{endpoint}|us-east-1|{bucket}"),
+    }))?;
+    db::table("media_storage")
+        .filter(db::col("id").eq(id))
+        .update(db::values! { endpoint: endpoint, keys: keys })
+        .await?;
+
+    Ok(())
+}
+
+/// Whether a line of the storage client's own, or of what it connects with, names `host`: it
+/// does when the client was handed a request for that host.
+fn the_storage_client_was_sent_to(host: &str, since: usize) -> Vec<String> {
+    logged()
+        .into_iter()
+        .skip(since)
+        .filter(|line| !line.contains(" otwdesign_") && !line.contains(" laravel::queue") && line.contains(host))
+        .map(|line| line.chars().take(200).collect())
+        .collect()
+}
+
+#[laravel::test(app = with_the_store)]
+async fn a_removal_inside_a_request_is_sent_to_no_place_whose_address_leads_inside(
+    app: Application,
+) -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    keep_the_log();
+    account_as("Ada", "administrator").await?;
+    account_as("Art", "author").await?;
+    let adas = enter(&app, "Ada").await;
+    let arts = enter(&app, "Art").await;
+    let folder = folder();
+    let place = bucket_added(&app, &adas, FIRST, &folder).await;
+    let item = uploaded(&app, &arts, "kept.pdf", &files::pdf()).await;
+    led_inside(place, FIRST).await?;
+    let before = logged().len();
+
+    // Here queued work is run where it is queued: the removal runs inside the request, once
+    // the rows are gone for good. It asks first whether the place may be connected to at this
+    // moment, and so does the request when it then removes the files itself. Neither sends
+    // anything to the address.
+    let deleted = bulk(&app, &arts, "delete", &[item]).await;
+    // The rows are gone and can't be brought back: the person is answered, and told what is so.
+    deleted.assert_redirect();
+    let said = notice(&app, &deleted, "/admin/media").await.to_string();
+    assert!(
+        said.contains("permanently deleted") && said.contains("are still at their addresses"),
+        "{said}"
+    );
+    assert!(self::item(item).await.is_none());
+    let log: Vec<String> = logged().into_iter().skip(before).collect();
+    assert!(
+        log.iter().any(|line| line.starts_with("ERROR ")
+            && line.contains("could not be removed from its storage")
+            && line.contains("is not connected to: Address(Inside)")
+            && line.contains(&format!("disk=media-storage-{place} "))),
+        "{log:#?}"
+    );
+    assert_eq!(
+        the_storage_client_was_sent_to("storage.localhost", before),
+        Vec::<String>::new()
+    );
+    empty(FIRST, &folder).await;
+
+    Ok(())
+}
+
+#[laravel::test(app = with_the_store_and_a_queue)]
+async fn a_workers_removal_is_sent_to_no_place_whose_address_leads_inside(app: Application) -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    keep_the_log();
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let folder = folder();
+    let place = bucket_added(&app, &adas, FIRST, &folder).await;
+    let item = uploaded(&app, &adas, "kept.pdf", &files::pdf()).await;
+    bulk(&app, &adas, "delete", &[item]).await.assert_redirect();
+    assert_eq!(rows("jobs").await, 1, "the removal waits for a worker");
+    // The name led to the internet when the file was deleted, and leads inside when the worker
+    // gets to the removal.
+    led_inside(place, FIRST).await?;
+    let before = logged().len();
+    let _ = app.command(&format!("{WORKER} --stop-when-empty --sleep=0")).await;
+
+    // The job asked whether the place may be connected to, was told no, and failed with that:
+    // it is kept to be tried again, and nothing was sent to the address.
+    let log: Vec<String> = logged().into_iter().skip(before).collect();
+    assert!(
+        log.iter().any(|line| line.contains("The job failed")
+            && line.contains(&format!(
+                "the storage `media-storage-{place}` is not connected to: Address(Inside)"
+            ))),
+        "{log:#?}"
+    );
+    assert_eq!(rows("jobs").await + rows("failed_jobs").await, 1, "the removal is kept");
+    assert_eq!(
+        the_storage_client_was_sent_to("storage.localhost", before),
+        Vec::<String>::new()
+    );
+    empty(FIRST, &folder).await;
 
     Ok(())
 }

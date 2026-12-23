@@ -108,6 +108,21 @@ pub(crate) async fn attachment(library: &MediaLibrary, item: &Facts<'_>, media: 
     Ok(shown)
 }
 
+/// The same, or nothing for a file that lies in a place which is no longer among the
+/// library's: no address can be written for such a file, and asking Spatie's library for one
+/// would fail the whole page. The page shows the item without its file.
+pub(crate) async fn attachment_if_reachable(
+    library: &MediaLibrary,
+    item: &Facts<'_>,
+    media: &Media,
+) -> laravel::Result<Option<Attachment>> {
+    if !crate::place::reachable(&media.disk).await? || !crate::place::reachable(&media.conversions_disk).await? {
+        return Ok(None);
+    }
+
+    Ok(Some(attachment(library, item, media).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::path_of;

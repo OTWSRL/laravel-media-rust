@@ -177,6 +177,8 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         admin.resource(Library::<U>::new(largest)).icon("media").order(10);
         admin.library(screen::SLUG);
         admin.resource(settings::Storage::<U>::new()).icon("settings").order(11);
+        // How many changes each person has on their way in this copy: see `actor::OnTheirWay`.
+        app.singleton(|_| async { Ok(actor::OnTheirWay::default()) });
         app.migrations().add(migrations());
         // An item goes with its media, whoever deletes the media: see `gone`.
         app.events().listen_at_dispatch(gone::the_item_goes_too);
@@ -229,9 +231,9 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
             }
         }
 
-        // The buckets an administrator saved, too: a page answered before any request read
-        // them already names where their pictures come from.
-        place::name_saved_picture_sources().await;
+        // The buckets an administrator saved on the Media Settings screen are not named here,
+        // and nothing of them is read when the application starts: the library's own pages name
+        // them, each for its own answer (`Library::picture_sources`).
 
         Ok(())
     }
@@ -250,7 +252,8 @@ fn said_without_a_password<'a>(address: &str, why: &'a str) -> &'a str {
 
 /// The file an item of the library stands for, as a page shows it: its address, its type, its
 /// title and alternative text, and for a picture its width, its height and the smaller sizes
-/// that are made of it. `None` when there is no such item.
+/// that are made of it. `None` when there is no such item, and for an item whose file lies in a
+/// storage that is no longer among the library's.
 ///
 /// It is how an application's own pages read the library: a post's featured image, a download
 /// link. Everything in it is text to escape where it is printed.
@@ -268,7 +271,5 @@ pub async fn attachment(id: i64) -> laravel::Result<Option<Attachment>> {
         return Ok(None);
     };
 
-    Ok(Some(
-        shown::attachment(&library, &shown::Facts::of(&item), media).await?,
-    ))
+    shown::attachment_if_reachable(&library, &shown::Facts::of(&item), media).await
 }

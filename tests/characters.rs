@@ -144,7 +144,7 @@ async fn in_a_database_of_three_bytes(app: &Application) -> laravel::Result<()> 
         laravel::db::values! {
             kind: "bucket", service: "other", bucket: bucket, region: "", endpoint: "https://storage.example.com",
             path_style: true, folder: "a 😀 folder", public_url: "", served_from: "", keys: "", current: true,
-            created_at: now, updated_at: now,
+            what: bucket, created_at: now, updated_at: now,
         }
     };
     laravel::db::table("media_storage").insert(place("one")).await?;

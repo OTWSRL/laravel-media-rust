@@ -18,10 +18,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::future::BoxFuture;
 use laravel::config::filesystems::S3Disk;
 use laravel::context::Context;
+use laravel::db;
 use laravel::model::model;
 use laravel::storage::Disk;
 use laravel::time::{Timestamp, ToSpan};
-use otwdesign_admin::Admin;
 use serde::{Deserialize, Serialize};
 use spatie_medialibrary::{DiskProvider, Error, Media, ResolvedDisk};
 
@@ -48,9 +48,15 @@ pub(crate) const BUCKET: &str = "bucket";
 pub(crate) const AMAZON: &str = "amazon";
 pub(crate) const OTHER: &str = "other";
 
-/// How many places are kept at most. Each bucket's address is named in the admin's content
-/// security policy, which is a header of every page.
+/// How many places are kept at most. Every upload reads them all, and so does every page that
+/// shows a file kept in one.
 pub(crate) const MOST: usize = 12;
+
+/// The table the places are kept in.
+pub(crate) const TABLE: &str = "media_storage";
+
+/// What the row of this server's disk says it is, in the column that says each place once.
+pub(crate) const WHAT_THE_DISK_IS: &str = "disk";
 
 /// One place files are kept in.
 #[model(table = "media_storage")]
@@ -71,6 +77,11 @@ pub(crate) struct Place {
     /// Whether new files go here: `Some(true)`, or nothing. The table lets one row say so.
     pub(crate) current: Option<bool>,
     pub(crate) since: Option<Timestamp>,
+    /// Whether new files ever went here. Such a place may hold files, and is never removed.
+    pub(crate) used: bool,
+    /// What the place is, said once: [`Bucket::what`], or [`WHAT_THE_DISK_IS`]. The table
+    /// keeps it unique.
+    pub(crate) what: String,
     pub(crate) created_at: Timestamp,
     pub(crate) updated_at: Timestamp,
 }
@@ -95,8 +106,25 @@ impl Bucket {
         format!("{}|{}|{}|{}", self.service, self.endpoint, self.region, self.bucket)
     }
 
+    /// What this bucket is, said once, as the table keeps it unique: the service's address, the
+    /// bucket and the folder, with a space between them, which none of the three can hold. In
+    /// lowercase, so that every database compares it alike: two folders that differ only in
+    /// capitals are one place here.
+    pub(crate) fn what(&self) -> String {
+        let service = if self.service == AMAZON {
+            AMAZON
+        } else {
+            self.endpoint.as_str()
+        };
+
+        format!("{service} {} {}", self.bucket, self.folder).to_lowercase()
+    }
+
     /// The address the storage client connects to for this bucket, as the client itself puts
     /// it together: with the bucket in front of the host's name unless it is in the path.
+    ///
+    /// A service whoever runs the application named as their own is connected to at the address
+    /// they named and at no other: there the bucket is in the path, or the bucket is refused.
     pub(crate) fn connects_to(&self, rules: &Rules) -> Result<reach::Address, Refused> {
         if self.service == AMAZON {
             let host = if self.path_style {
@@ -108,8 +136,11 @@ impl Bucket {
             return reach::service(&host, rules);
         }
         let service = reach::service(&self.endpoint, rules)?;
-        if self.path_style || service.trusted {
+        if self.path_style {
             return Ok(service);
+        }
+        if service.trusted {
+            return Err(Refused::BucketInFront);
         }
         let scheme = service.origin.split("://").next().unwrap_or("https");
 
@@ -259,16 +290,68 @@ pub(crate) fn takes_buckets() -> bool {
     laravel::storage::build(S3Disk::new("bucket", "us-east-1").credentials("none", "none")).is_ok()
 }
 
+/// One row of the table as it was read: the place, or the key of a row that can't be read as
+/// one. A row written from outside the screen may hold what the program can't read: an empty
+/// date, a text where a yes or no belongs. Such a row is told apart here, and never takes the
+/// whole reading with it: one row must not take the library from everyone.
+struct Read(Result<Place, i64>);
+
+impl db::FromRow for Read {
+    fn from_row(row: &db::Row) -> laravel::Result<Self> {
+        Ok(Self(
+            Place::from_row(row).map_err(|_| row.try_get("id").unwrap_or_default()),
+        ))
+    }
+}
+
+/// What can be said of the place a file is recorded in, when the file is to be removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// A bucket whose keys can be read: its files can be removed.
+    Possible,
+    /// The table holds no such bucket: nothing here can reach the file, now or later.
+    Gone,
+    /// The bucket is there, and can't be used at this moment: its keys can't be read, or its
+    /// row can't.
+    NotNow(Unusable),
+}
+
 /// Every place, as the database holds them now, with the disks built of them so far.
 #[derive(Debug, Default)]
 pub(crate) struct Places {
     rows: Vec<Place>,
+    /// The keys of the rows that can't be read as a place.
+    unread: Vec<i64>,
     built: Mutex<BTreeMap<i64, Disk>>,
 }
 
 impl Places {
+    fn of(read: Vec<Read>) -> Self {
+        let mut places = Self::default();
+        for row in read {
+            match row.0 {
+                Ok(place) => places.rows.push(place),
+                Err(key) => places.unread.push(key),
+            }
+        }
+        if !places.unread.is_empty() {
+            tracing::error!(
+                rows = ?places.unread,
+                "Media: the table of storages holds rows that can't be read. Files in them can't be reached, and no \
+                 file is stored anywhere until the rows are put right or removed."
+            );
+        }
+
+        places
+    }
+
     pub(crate) fn rows(&self) -> &[Place] {
         &self.rows
+    }
+
+    /// The keys of the rows the table holds that can't be read as a place.
+    pub(crate) fn unread(&self) -> &[i64] {
+        &self.unread
     }
 
     pub(crate) fn find(&self, id: i64) -> Option<&Place> {
@@ -278,6 +361,30 @@ impl Places {
     /// The place new files go to, or `None` where the environment decides.
     pub(crate) fn current(&self) -> Option<&Place> {
         self.rows.iter().find(|place| place.takes_new_files())
+    }
+
+    /// The addresses the files of the saved buckets are served from.
+    pub(crate) fn served_from(&self) -> impl Iterator<Item = &str> {
+        self.rows
+            .iter()
+            .filter(|place| place.is_bucket() && !place.served_from.is_empty())
+            .map(|place| place.served_from.as_str())
+    }
+
+    /// Whether the files recorded in the place `id` can be removed from it: see [`Removal`].
+    /// The keys' reading and the address as it is written, and nothing more: no name is looked
+    /// up and no request is sent anywhere.
+    pub(crate) fn removal_from(&self, id: i64, rules: &Rules) -> Removal {
+        match self.find(id) {
+            Some(place) if place.is_bucket() => match (place.opened(), place.as_bucket().connects_to(rules)) {
+                (Some(_), Ok(_)) => Removal::Possible,
+                (None, _) => Removal::NotNow(Unusable::KeysUnreadable),
+                (_, Err(why)) => Removal::NotNow(Unusable::Address(why)),
+            },
+            Some(_) => Removal::Gone,
+            None if self.unread.contains(&id) => Removal::NotNow(Unusable::RowUnreadable),
+            None => Removal::Gone,
+        }
     }
 
     /// The disk of the bucket `place`, built once for a request.
@@ -293,82 +400,108 @@ impl Places {
     }
 }
 
-/// Tells the admin where the pictures of each bucket come from, so that its pages may load
-/// them. The admin keeps what it was told for as long as the process runs, and telling it
-/// again costs a look at a list. `starting` is whether the application is still starting:
-/// what is named then is part of the policy from the first page on.
-async fn name_picture_sources(rows: &[Place], starting: bool) -> laravel::Result<()> {
-    if !rows.iter().any(Place::is_bucket) {
-        return Ok(());
-    }
-    let admin = laravel::resolve::<Admin>().await?;
-    for place in rows
-        .iter()
-        .filter(|place| place.is_bucket() && !place.served_from.is_empty())
-    {
-        let named = if starting {
-            admin.pictures_from(&place.served_from)
-        } else {
-            admin.pictures_also_from(&place.served_from)
-        };
-        if let Err(why) = named {
-            tracing::debug!(place = %place.id, reason = %why, "Media: a storage's address can't be named to the admin");
-        }
-    }
-
-    Ok(())
-}
-
 /// The places, read once for a request or a job however many of its parts ask: one query.
+/// Nothing of them is kept from one request to the next, and nothing is read when the
+/// application starts.
 #[laravel::once]
 pub(crate) async fn places() -> laravel::Result<Arc<Places>> {
-    let rows: Vec<Place> = Place::query().order_by(Place::id.asc()).get().await?;
-    name_picture_sources(&rows, false).await?;
+    let read: Vec<Read> = db::table(TABLE).order_by("id").get().await?;
 
-    Ok(Arc::new(Places {
-        rows,
-        built: Mutex::default(),
-    }))
+    Ok(Arc::new(Places::of(read)))
 }
 
-/// Names the picture sources of the places saved so far, when the application starts: a page
-/// answered before any request read the places then already names them. A database that can't
-/// be read yet, as before its first migration, stops nothing.
-pub(crate) async fn name_saved_picture_sources() {
-    let read = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let rows: Vec<Place> = Place::query().get().await?;
-
-        name_picture_sources(&rows, true).await
-    })
-    .await;
-    match read {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::debug!(reason = %error, "Media: the saved storage could not be read at start"),
-        Err(_) => tracing::debug!("Media: the saved storage was not read at start: the database took too long"),
-    }
+/// The key of a place.
+#[derive(Debug, Clone, Copy, db::FromRow)]
+struct Key {
+    #[allow(dead_code)]
+    id: i64,
 }
 
-/// Why a file can't be stored in the place new files go to, as an administrator is told.
+/// Every place, held until the transaction ends, in the order of their keys: the one hold of
+/// every change to the places. Two changes go one after the other, whatever they change, and
+/// there is one order to hold in. Nothing but an administrator's change holds a row of this
+/// table, and nothing slow is done under the hold: a bucket is tested before it.
+///
+/// The places are read once more behind the hold, and that second reading is what is handed
+/// back. A statement that waited for a row answers with the rows that were there when it
+/// began, on PostgreSQL: a place another change added while this one waited is not among
+/// them. The reading that follows sees it, and from then on nothing is added or changed, since
+/// whoever would has to hold these rows first.
+pub(crate) async fn held() -> laravel::Result<Places> {
+    let _held: Vec<Key> = db::table(TABLE)
+        .select(["id"])
+        .order_by("id")
+        .lock_for_update()
+        .get()
+        .await?;
+    let read: Vec<Read> = db::table(TABLE).order_by("id").get().await?;
+
+    Ok(Places::of(read))
+}
+
+/// Whether a file recorded on the disk named `name` has an address a page can show: always,
+/// for a disk that is no place of the screen's; for a place, when the table holds it as a
+/// bucket. A file whose place is gone is shown without its file, and takes no page with it.
+pub(crate) async fn reachable(name: &str) -> laravel::Result<bool> {
+    let Some(key) = pinned_key(name) else {
+        return Ok(true);
+    };
+
+    Ok(places().await?.find(key).is_some_and(Place::is_bucket))
+}
+
+/// The key of the place a file recorded on the disk named `name` lies in, when it is one of
+/// the screen's.
+pub(crate) fn place_of(name: &str) -> Option<i64> {
+    pinned_key(name)
+}
+
+/// Why a place can't be used at this moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unusable {
     /// The keys can't be read with the application's key as it is now.
     KeysUnreadable,
     /// The bucket's address now leads somewhere it may not.
     Address(Refused),
+    /// The table holds a row that can't be read as a place.
+    RowUnreadable,
+    /// The table holds no such place.
+    Gone,
 }
 
+/// What someone is told who may not see the Media Settings screen: that it is so, and who can
+/// look. Why it is so says something of the server (that its key was changed, where an address
+/// leads), and is for the screen's own people and the log.
+pub(crate) const NOT_NOW: &str =
+    "The library's storage can't be used at the moment. An administrator has to look at Media Settings.";
+
 impl Unusable {
-    pub(crate) const fn said(self) -> &'static str {
+    /// The reason, for someone who holds the screen's capability.
+    pub(crate) const fn reason(self) -> &'static str {
         match self {
             Self::KeysUnreadable => {
-                "The file was not stored: the keys of the library's storage can't be read. The application's key \
-                 (APP_KEY) was changed after they were saved. An administrator can type the keys again under Media \
-                 Settings."
+                "The keys of the library's storage can't be read: the application's key (APP_KEY) was changed after \
+                 they were saved. Type the keys again under Media Settings."
             }
             Self::Address(_) => {
-                "The file was not stored: the address of the library's storage no longer leads to the internet. An \
-                 administrator can look at it under Media Settings."
+                "The address of the library's storage can't be used now: its name could not be looked up, or it no \
+                 longer leads to the internet. Look at it under Media Settings."
             }
+            Self::RowUnreadable => {
+                "The table of storages holds a row that can't be read. Whoever runs the site has to put it right in \
+                 the database."
+            }
+            Self::Gone => "The storage is no longer among the library's storages.",
+        }
+    }
+
+    /// What `what happened` is said as, to someone who `sees_the_screen` or does not: the
+    /// reason, or only that an administrator has to look.
+    pub(crate) fn said(self, what_happened: &str, sees_the_screen: bool) -> String {
+        if sees_the_screen {
+            format!("{what_happened} {}", self.reason())
+        } else {
+            format!("{what_happened} {NOT_NOW}")
         }
     }
 }
@@ -378,8 +511,12 @@ impl Unusable {
 #[laravel::once]
 pub(crate) async fn usable(id: i64) -> laravel::Result<Result<(), Unusable>> {
     let places = places().await?;
-    let Some(place) = places.find(id).filter(|place| place.is_bucket()) else {
-        return Ok(Ok(()));
+    let place = match places.find(id) {
+        Some(place) if place.is_bucket() => place,
+        // This server's disk is reached with no key and at no address.
+        Some(_) => return Ok(Ok(())),
+        None if places.unread().contains(&id) => return Ok(Err(Unusable::RowUnreadable)),
+        None => return Ok(Err(Unusable::Gone)),
     };
     if place.opened().is_none() {
         return Ok(Err(Unusable::KeysUnreadable));
@@ -492,12 +629,17 @@ pub(crate) async fn remove_files(media: &Media) -> laravel::Result<()> {
     files.sort();
     files.dedup();
     for (disk, path) in files {
-        if let Some(key) = pinned_key(disk)
-            && let Err(why) = usable(key).await?
-        {
-            return Err(laravel::Error::msg(format!(
-                "the files of a deleted item are left in the storage `{disk}`, which is not connected to: {why:?}"
-            )));
+        if let Some(key) = pinned_key(disk) {
+            // A place the table no longer holds: nothing here can reach the file. The deletion
+            // that found it so has said it, to the person and in the log.
+            if places().await?.removal_from(key, &Rules::of_application()) == Removal::Gone {
+                continue;
+            }
+            if let Err(why) = usable(key).await? {
+                return Err(laravel::Error::msg(format!(
+                    "the files of a deleted item are left in the storage `{disk}`, which is not connected to: {why:?}"
+                )));
+            }
         }
         let resolved = resolved(disk, &theirs).await?;
         let path = match &resolved.prefix {
@@ -569,14 +711,38 @@ mod tests {
     }
 
     #[test]
-    fn a_service_of_the_operators_own_is_connected_to_as_it_was_named() {
+    fn a_service_of_the_operators_own_is_connected_to_as_it_was_named_and_at_no_other_host() {
         let rules = Rules::read("http://minio:9000", "").unwrap();
         let mut bucket = bucket();
         bucket.endpoint = "http://minio:9000".to_owned();
+        // The bucket in front of the host would be `files.minio`, a host nobody named.
+        assert_eq!(bucket.connects_to(&rules), Err(Refused::BucketInFront));
+        bucket.path_style = true;
         let address = bucket.connects_to(&rules).unwrap();
 
         assert!(address.trusted);
         assert_eq!(address.origin, "http://minio:9000");
+        assert_eq!(address.written(), "http://minio:9000");
+    }
+
+    #[test]
+    fn a_place_is_said_once_whatever_capitals_its_folder_has() {
+        let mut bucket = bucket();
+        assert_eq!(bucket.what(), "https://storage.example.com files site");
+        bucket.folder = "Site".to_owned();
+        bucket.region = "eu-west-1".to_owned();
+        bucket.path_style = true;
+        assert_eq!(bucket.what(), "https://storage.example.com files site");
+        bucket.service = AMAZON.to_owned();
+        bucket.endpoint = String::new();
+        assert_eq!(bucket.what(), "amazon files site");
+        // The longest of each part fits the column.
+        bucket.service = OTHER.to_owned();
+        bucket.endpoint = "h".repeat(255);
+        bucket.bucket = "b".repeat(63);
+        bucket.folder = "f".repeat(200);
+        assert!(bucket.what().len() <= 520, "{}", bucket.what().len());
+        assert_ne!(bucket.what(), WHAT_THE_DISK_IS);
     }
 
     #[test]

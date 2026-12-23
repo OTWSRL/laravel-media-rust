@@ -19,8 +19,9 @@ use ipnet::IpNet;
 
 use crate::config::MediaConfig;
 
-/// The longest address taken, in bytes.
-const LONGEST: usize = 500;
+/// The longest address taken, in bytes: one that is typed, and one that is put together of a
+/// public address and a folder.
+pub(crate) const LONGEST: usize = 500;
 
 /// How long a name's addresses are waited for.
 const LOOKUP: Duration = Duration::from_secs(3);
@@ -50,11 +51,16 @@ pub(crate) enum Refused {
     /// Its name stands for an address of this machine or of a network that isn't the public
     /// internet.
     Inside,
+    /// The service is one whoever runs the application named as their own, and the bucket is to
+    /// be put in front of its host's name: that would be another host than the one they named.
+    BucketInFront,
 }
 
 impl Refused {
     /// What a person is told. It names the rule and never the address a name stood for:
-    /// which names lead where inside is nobody's to learn from this screen.
+    /// which names lead where inside is nobody's to learn from this screen. So a name that
+    /// leads inside and a name that stands for nothing are told the same, to the letter, and
+    /// which of the two it was is in the log ([`addresses`]).
     pub(crate) const fn said(self) -> &'static str {
         match self {
             Self::Unreadable => {
@@ -72,10 +78,14 @@ impl Refused {
                 "After the host's name it may hold letters, digits, dots, hyphens, underscores and ~ between single \
                  slashes, and nothing else."
             }
-            Self::NoAddress => "Its name could not be looked up. Check the spelling, and that the name exists.",
-            Self::Inside => {
-                "Its name leads to this server's own machine or network, and not to the internet. Whoever runs the \
-                 site can allow a service of their own in its settings (MEDIA_STORAGE_TRUSTED)."
+            Self::NoAddress | Self::Inside => {
+                "It can't be used: its name could not be looked up, or it does not lead to the internet. Check the \
+                 spelling. A service inside the site's own network is used only when whoever runs the site has \
+                 allowed it in the site's settings (MEDIA_STORAGE_TRUSTED)."
+            }
+            Self::BucketInFront => {
+                "This service is one whoever runs the site named as their own, and it is reached at exactly the \
+                 address they named: tick \"The bucket is part of the path\"."
             }
         }
     }
@@ -322,11 +332,25 @@ pub(crate) async fn addresses(address: &Address, rules: &Rules) -> Result<Vec<So
         return Ok(Vec::new());
     }
     let looked_up = tokio::time::timeout(LOOKUP, tokio::net::lookup_host((address.host.as_str(), address.port))).await;
-    let Ok(Ok(found)) = looked_up else {
-        return Err(Refused::NoAddress);
+    let judged = match looked_up {
+        Ok(Ok(found)) => judged(found.take(MOST_ADDRESSES + 1).collect(), rules),
+        _ => Err(Refused::NoAddress),
     };
+    // Which of the two it was is for whoever runs the site, and for nobody at the screen. The
+    // host is one the rules took: letters, digits, hyphens and dots.
+    match judged {
+        Err(Refused::Inside) => tracing::warn!(
+            host = %address.host,
+            "Media: a storage's address was refused: its name leads to this server's own machine or network"
+        ),
+        Err(Refused::NoAddress) => tracing::warn!(
+            host = %address.host,
+            "Media: a storage's address was refused: its name could not be looked up, or stands for too many addresses"
+        ),
+        _ => {}
+    }
 
-    judged(found.take(MOST_ADDRESSES + 1).collect(), rules)
+    judged
 }
 
 /// What a name's addresses say of it: every one of them has to be public. A name that stands

@@ -1,6 +1,7 @@
 //! Who is asking, and what they hold.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::db::{self, Transaction};
 use laravel::prelude::Request;
@@ -126,6 +127,90 @@ pub(crate) async fn names<U: AdminUser>(ids: &[i64]) -> laravel::Result<BTreeMap
         .collect())
 }
 
+impl Actor {
+    /// Whether the person held `capability` when the request arrived: asked of what the admin
+    /// read then, with no query more.
+    pub(crate) async fn held(&self, capability: &str) -> laravel::Result<bool> {
+        self.access.can(capability).await
+    }
+}
+
+/// How many changes of one person may be on their way in one copy of the application at once.
+const CHANGES_AT_ONCE: usize = 2;
+
+/// What a person is told whose change finds two of their own still on their way.
+pub(crate) const ANOTHER_CHANGE: &str = "Nothing was changed: two other changes of yours are still on their way. Wait \
+                                         for them to end, and send this one again.";
+
+/// How many changes each person has on their way in this copy of the application, by the
+/// person's key. A person is in it only while a change of theirs is on its way.
+///
+/// It is kept in the running application, one for each, because what it protects is the
+/// application's own: the copy's connections to the database. A change that waits for a row
+/// another change holds waits with one of them, so one person's changes that wait for each other
+/// (a deletion of many files, and saves of those files beside it) would take them all, and
+/// everyone else's request would wait for a connection. Counted at the door, before anything is
+/// asked of the database, a third change of the same person is refused at once and holds
+/// nothing. Who can fill a person's two: that person alone, and for themselves alone. Uploads
+/// are not counted here: the admin counts them, with places of their own.
+#[derive(Debug, Default)]
+pub(crate) struct OnTheirWay(Arc<Mutex<BTreeMap<i64, usize>>>);
+
+impl OnTheirWay {
+    /// A turn for a change of `person`, or `None` when two of theirs are on their way.
+    fn turn(&self, person: i64) -> Option<Turn> {
+        let mut on_their_way = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = on_their_way.entry(person).or_insert(0);
+        if *count >= CHANGES_AT_ONCE {
+            return None;
+        }
+        *count += 1;
+
+        Some(Turn {
+            among: Arc::clone(&self.0),
+            person,
+        })
+    }
+}
+
+/// One change of one person on its way: taken at the door ([`turn`]), and given back when it
+/// is dropped, however the change ends: done, refused, failed, or cut because its request was.
+/// A change that runs on as a task of its own ([`to_the_end`]) takes it along.
+#[derive(Debug)]
+pub(crate) struct Turn {
+    among: Arc<Mutex<BTreeMap<i64, usize>>>,
+    person: i64,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let mut on_their_way = self.among.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = on_their_way.get_mut(&self.person) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                on_their_way.remove(&self.person);
+            }
+        }
+    }
+}
+
+/// A turn for a change of the person `arrived`, or `None` when two of theirs are on their way.
+/// It asks the database nothing.
+pub(crate) async fn turn(arrived: &Actor) -> laravel::Result<Option<Turn>> {
+    Ok(laravel::resolve::<OnTheirWay>().await?.turn(arrived.id))
+}
+
+/// Whether what went wrong is the table refusing a row because one of its unique columns
+/// already says the same: two changes at once that nothing else held apart.
+pub(crate) fn said_twice(error: &laravel::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<db::DatabaseError>(),
+            Some(db::DatabaseError::Database(refused)) if matches!(refused.kind, db::ErrorKind::UniqueViolation)
+        )
+    })
+}
+
 /// How many times a change is tried before the database's refusal to go on is the answer.
 const ATTEMPTS: u32 = 5;
 
@@ -209,6 +294,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_person_has_two_changes_on_their_way_and_gets_each_back_however_it_ends() {
+        let changes = OnTheirWay::default();
+        let first = changes.turn(7).expect("a first");
+        let second = changes.turn(7).expect("a second");
+        assert!(changes.turn(7).is_none(), "a third change was let in");
+        // Someone else is not counted with them.
+        let theirs = changes.turn(8).expect("another person's first");
+        assert!(changes.turn(7).is_none());
+        // Given back when it is dropped, and the person is then in the count no more.
+        drop(first);
+        let third = changes.turn(7).expect("a place was given back");
+        assert!(changes.turn(7).is_none());
+        drop((second, third, theirs));
+        assert!(changes.0.lock().unwrap().is_empty(), "someone is still counted");
+    }
 
     /// What ends a change for good. That a deadlock is run again, one met inside Spatie's
     /// library too, is asked of the three servers (`tests/waits/waits.py`): the framework lets
