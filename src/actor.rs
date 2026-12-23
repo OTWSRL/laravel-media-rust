@@ -193,23 +193,16 @@ where
 /// task of its own, with the line it leaves in the log, and the handler waits for the task: a
 /// client that hangs up takes the wait away and nothing else. So an upload that was read whole
 /// is stored and recorded, or neither.
-///
-/// The change is put on the heap here, before the task is made: the task then starts from a
-/// pointer, and none of the layers the framework wraps a task in carries the change itself.
-pub(crate) fn to_the_end<T, F>(change: F) -> impl Future<Output = laravel::Result<T>>
+pub(crate) async fn to_the_end<T, F>(change: F) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
     T: Send + 'static,
 {
-    let change: std::pin::Pin<Box<dyn Future<Output = laravel::Result<T>> + Send>> = Box::pin(change);
-
-    async move {
-        match laravel::task::spawn(change).await {
-            Ok(done) => done,
-            Err(stopped) => Err(laravel::Error::msg(format!(
-                "a change to the library stopped before its end: {stopped}"
-            ))),
-        }
+    match laravel::task::spawn(change).await {
+        Ok(done) => done,
+        Err(stopped) => Err(laravel::Error::msg(format!(
+            "a change to the library stopped before its end: {stopped}"
+        ))),
     }
 }
 

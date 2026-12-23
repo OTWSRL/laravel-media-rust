@@ -7,8 +7,9 @@ the program's first, whose stack is the limit the program was started under.
 
 Each time:
 
-- the library holds two hundred files, the most one request may name, and all of them are deleted
-  in one request: answered as done, no item left, and the site still answers;
+- the library holds two hundred files, the most one request may name: one of them is saved, and
+  all of them are deleted in one request: answered as done, no item left, and the site still
+  answers;
 - the library holds three hundred files, and Spatie's command for clearing media is run as a
   program of the site, under the same stack: it ends well, and no item and no record is left.
 
@@ -130,11 +131,18 @@ def a_deletion_of_the_most_files_and_spaties_command(stack, part, said):
     try:
         try:
             admin = w.sign_in("admin@example.test")
+            # A save first, of a caption and of a title: its task is made on top of everything
+            # the admin's own handling of the request has on the stack by then.
+            saved = [w.call(admin, "PUT", f"/admin/media/{keys[0]}/edit", form, timeout=60).status
+                     for form in ([("values[title]", w.item(keys[0])), ("values[caption]", "A caption")],
+                                  [("values[title]", "Renamed")])]
             answer = w.call(admin, "POST", "/admin/media/bulk",
                             [("action", "delete")] + [("ids[]", key) for key in keys], timeout=300)
             status = answer.status
         except (OSError, RuntimeError) as error:
-            status = type(error).__name__
+            saved, status = locals().get("saved", type(error).__name__), type(error).__name__
+        w.holds(scenario, "a save of a caption and a save of a title are answered as saved",
+                saved in ([302, 302], [303, 303]), str(saved))
         w.holds(scenario, f"a deletion of {MOST_IN_ONE_REQUEST} files in one request is answered as done",
                 status in (302, 303), str(status))
         w.check(scenario, "items left after it", w.sql("select count(*) from media_items"), "0")
