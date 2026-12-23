@@ -1346,6 +1346,13 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
     let list = count("/admin/media-settings".to_owned()).await;
     assert_eq!(list.len(), 4, "{list:#?}");
     assert_eq!(count("/admin/media-settings/new".to_owned()).await.len(), 2);
+    // The two places that are no bucket: the environment's screen reads nothing, and the
+    // disk's reads the places, to show its box ticked when the disk takes new files.
+    assert_eq!(
+        count("/admin/media-settings/environment/edit".to_owned()).await.len(),
+        2
+    );
+    assert_eq!(count("/admin/media-settings/disk/edit".to_owned()).await.len(), 3);
     assert_eq!(count(format!("/admin/media-settings/{id}/edit")).await.len(), 3);
     // Every other page runs what it ran before a place was saved, and reads no place.
     for (path, before) in others.iter().zip(before) {
@@ -2475,6 +2482,8 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
         a_file_in_a_place_of_its_own(&app, &adas, "no-keys.png", &format!("{base}/no-keys")).await;
     let (unread_place, unread) =
         a_file_in_a_place_of_its_own(&app, &adas, "unread.png", &format!("{base}/unread")).await;
+    let (no_disk_place, no_disk) =
+        a_file_in_a_place_of_its_own(&app, &adas, "no-disk.png", &format!("{base}/no-disk")).await;
     let (_, fine) = a_file_in_a_place_of_its_own(&app, &adas, "fine.png", &format!("{base}/fine")).await;
     act(&app, &adas, "use", &["environment"]).await.assert_redirect();
     let address = |list: &Value, title: &str| -> Option<String> {
@@ -2489,9 +2498,10 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
     };
     let gone_at = address(&page(&app, &eves, "/admin/media").await, "gone").expect("an address");
 
-    // Each of the four, as a table written from outside the screen or a restored dump leaves it:
-    // the place's row deleted, its kind one the program doesn't know, its keys unreadable, and a
-    // row the program can't read at all (it has no date).
+    // Each of the five, as a table written from outside the screen or a restored dump leaves it:
+    // the place's row deleted, its kind one the program doesn't know, its keys unreadable, a row
+    // the program can't read at all (it has no date), and a row that reads well and of which no
+    // disk can be made (its public address is no address).
     db::table("media_storage")
         .filter(db::col("id").eq(gone_place))
         .delete()
@@ -2501,6 +2511,10 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
         .update(db::values! { kind: "tape" })
         .await?;
     keys_made_unreadable(no_keys_place).await?;
+    db::table("media_storage")
+        .filter(db::col("id").eq(no_disk_place))
+        .update(db::values! { public_url: "not an address\nERROR forged line" })
+        .await?;
     db::table("media_storage")
         .filter(db::col("id").eq(unread_place))
         .update(db::values! { updated_at: None::<laravel::time::Timestamp> })
@@ -2516,11 +2530,11 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
         } else {
             answer.json()["props"].clone()
         };
-        assert_eq!(list["rows"].as_array().expect("rows").len(), 6, "{path}");
+        assert_eq!(list["rows"].as_array().expect("rows").len(), 7, "{path}");
         for title in ["on-the-disk", "fine", "no-keys"] {
             assert!(address(&list, title).is_some(), "{path}: {title} has no address");
         }
-        for title in ["gone", "unknown", "unread"] {
+        for title in ["gone", "unknown", "unread", "no-disk"] {
             assert_eq!(address(&list, title), None, "{path}: {title}");
             let row = list["rows"]
                 .as_array()
@@ -2537,7 +2551,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
             );
         }
     }
-    for item in [on_the_disk, gone, unknown, no_keys, unread, fine] {
+    for item in [on_the_disk, gone, unknown, no_keys, unread, no_disk, fine] {
         for load in [true, false] {
             let path = format!("/admin/media/{item}/edit");
             let answer = if load {
@@ -2556,6 +2570,18 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
             .contains("can't be reached"),
         "{screen}"
     );
+    // Why no address could be written for the fifth is a line of the log, one line whatever the
+    // row holds.
+    let said: Vec<String> = logged()
+        .into_iter()
+        .filter(|line| line.contains("no address could be written for a file"))
+        .collect();
+    assert!(
+        said.iter()
+            .any(|line| line.starts_with("WARN ") && line.contains(&format!("disk=media-storage-{no_disk_place} "))),
+        "{said:?}"
+    );
+    assert!(said.iter().all(|line| !line.contains('\n')), "{said:?}");
     // So do the screen of the places and an application's own reading of a file.
     visit(&app, &adas, "/admin/media-settings").await.assert_ok();
     assert!(otwdesign_media::attachment(gone).await?.is_none());
@@ -2640,7 +2666,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
         said.contains("Nothing was deleted.") && said.contains("APP_KEY"),
         "{said}"
     );
-    assert_eq!(rows("media_items").await, 6);
+    assert_eq!(rows("media_items").await, 7);
 
     // A file whose place nothing can ever reach again can be deleted from the library, by the
     // action every row has: it is gone from the lists, the answer says that the file itself is
@@ -2662,7 +2688,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
             && line.contains(&format!("storages=[{gone_place}]"))),
         "the log does not say that a file was left"
     );
-    assert_eq!(rows("media_items").await, 4);
+    assert_eq!(rows("media_items").await, 5);
     empty(FIRST, &base).await;
 
     Ok(())

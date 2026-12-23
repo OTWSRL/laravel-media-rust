@@ -125,9 +125,12 @@ pub(crate) async fn attachment_if_reachable(
         // written from outside the screen may say anything. Its files are shown without their
         // file, as those of a place that is gone, and the log says why.
         Err(error) if crate::place::place_of(&media.disk).is_some() => {
+            // The reason may repeat what the row holds, which may be anything: one line of a
+            // bounded length, with nothing in it that ends a line.
+            let reason: String = error.to_string().chars().take(300).collect();
             tracing::warn!(
                 disk = %media.disk,
-                reason = %error,
+                reason = %reason.escape_debug(),
                 "Media: no address could be written for a file kept in a storage of the Media Settings screen"
             );
 

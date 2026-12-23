@@ -896,7 +896,7 @@ The admin's own two queries come first on every page: the signed-in user, and ev
 | Deleting one file | 12, and 3 more for each further file (5 on MySQL and MariaDB), and what the queue writes for each |
 | A deletion of someone else's file that is refused | 4, none of which holds a row |
 | The Media Settings screen | 4: the saved places, and how many files each holds |
-| A bucket's form there | 3, and 2 for the form of a new one |
+| A bucket's form there, and the screen of this server's disk | 3, and 2 for the form of a new one |
 | A bucket added, changed or removed there | 8 |
 | "Store new files here" | 9 for a bucket, 7 for the environment's place, 10 for this server's disk the first time |
 | "Test connection" | 3 |

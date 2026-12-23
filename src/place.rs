@@ -391,14 +391,21 @@ impl Places {
     }
 
     /// Whether a page can show the files of the place `id` with an address: the table holds it
-    /// as a bucket, and its address is one the rules take as it is written.
+    /// as a bucket, and the row does not put the bucket in front of the host of a service
+    /// whoever runs the application named as their own. The address such a row's disk would
+    /// write names a host nobody named, and no page writes it.
+    ///
+    /// Nothing else of the address is asked here. A page writes addresses and connects to
+    /// nothing, and the files of a bucket whose service is no longer one the rules take are
+    /// still where they were stored.
     fn shows(&self, id: i64) -> bool {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         *shown.entry(id).or_insert_with(|| {
             let rules = Rules::of_application();
 
-            self.find(id)
-                .is_some_and(|place| place.is_bucket() && place.as_bucket().connects_to(&rules).is_ok())
+            self.find(id).is_some_and(|place| {
+                place.is_bucket() && place.as_bucket().connects_to(&rules) != Err(Refused::BucketInFront)
+            })
         })
     }
 
@@ -456,14 +463,13 @@ pub(crate) async fn held() -> laravel::Result<Places> {
 
 /// Whether a file recorded on the disk named `name` has an address a page can show: always,
 /// for a disk that is no place of the screen's; for a place, when the table holds it as a
-/// bucket whose address is one the rules take. A file whose place is gone, or is written as
-/// the screen would not have saved it, is shown without its file, and takes no page with it.
+/// bucket ([`Places::shows`]). A file whose place is gone, or whose row puts the bucket where
+/// the screen would not have, is shown without its file, and takes no page with it.
 pub(crate) async fn reachable(name: &str) -> laravel::Result<bool> {
     let Some(key) = pinned_key(name) else {
         return Ok(true);
     };
 
-    // A bucket whose address the rules take as it is written: an address is written for no other.
     Ok(places().await?.shows(key))
 }
 
