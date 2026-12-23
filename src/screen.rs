@@ -271,10 +271,29 @@ async fn made_again(file: &UploadedFile, sent: &str, limits: Limits) -> laravel:
     }
 }
 
+/// Whether the person who sent an upload may still upload, asked when its file is written and
+/// right before its change is kept: a `403` when they may not, or are no longer who the request
+/// was let in as.
+async fn may_still_upload<U: AdminUser>(arrived: &Actor) -> laravel::Result<()> {
+    let rights = actor::now::<U>(arrived).await?;
+    if !rights.uploads {
+        laravel::abort!(403);
+    }
+
+    Ok(())
+}
+
 /// Adds a file that passed the door: the item's row, then the file itself, through Spatie's
 /// media library, in one transaction. `bytes` is a picture's file as it is stored; any other
 /// file is added from where the upload lies. `storage` is the place new files go to, as the
 /// request read it when it arrived: Spatie's library is told the same place for the file.
+///
+/// Who is asking is read again last, when the file is written and nothing is left to do but
+/// keep the change. Writing a file to a store takes as long as the store takes, and the admin
+/// has asked the same a moment before it handed the upload over: asked first here, the answer
+/// would be as old as the write is long when the change is kept. A person refused at that
+/// point leaves nothing: the rows go with the transaction, and the file Spatie's library wrote
+/// is removed here.
 async fn add<U: AdminUser>(
     arrived: &Actor,
     taken: &Taken,
@@ -282,11 +301,6 @@ async fn add<U: AdminUser>(
     file: &UploadedFile,
     storage: Option<i64>,
 ) -> laravel::Result<(Item, Media)> {
-    // Who is asking, read again inside the transaction that writes.
-    let rights = actor::now::<U>(arrived).await?;
-    if !rights.uploads {
-        laravel::abort!(403);
-    }
     let library = laravel::resolve::<MediaLibrary>().await?;
     let now = laravel::now().timestamp();
     let (width, height) = match taken.measures {
@@ -305,7 +319,7 @@ async fn add<U: AdminUser>(
         width: width,
         height: height,
         // The uploader is whoever is signed in. Nothing the request sends names one.
-        uploader_id: rights.me,
+        uploader_id: arrived.id,
         month: Zone::of_application().month(now),
         storage: storage,
     })
@@ -330,6 +344,21 @@ async fn add<U: AdminUser>(
         .storing_conversions_on_disk(NEW_SIZES)
         .to_media_collection(collection, Some(NEW_FILES))
         .await?;
+    if let Err(refused) = may_still_upload::<U>(arrived).await {
+        // The error ends the transaction, and the rows with it. The file is in the store
+        // already, where no transaction reaches: it is removed here, by the record Spatie's
+        // library made of it. A store that doesn't answer leaves it there, and the log says so.
+        if let Err(left) = place::remove_files(&media).await {
+            tracing::error!(
+                actor = %arrived.id,
+                media = %media.id,
+                reason = %left,
+                "Media: an upload was refused when its file was written, and the file could not be removed from the store"
+            );
+        }
+
+        return Err(refused);
+    }
 
     Ok((item, media))
 }
@@ -592,8 +621,8 @@ impl<U: AdminUser> Resource for Library<U> {
             // work that follows a commit then fails, the answer is that failure alone.
             let written = Arc::new(Mutex::new(None));
             // Tried again from the start when the database ends it to break a deadlock, as a
-            // save and a deletion are: an upload holds the person's own row while it writes,
-            // and a deletion of the same person's may hold what the upload writes next to.
+            // save and a deletion are: on MySQL and MariaDB an upload writes its rows next to
+            // rows another change may hold.
             let added = actor::change(async |_| {
                 *written.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 let bytes = if is_picture {
@@ -752,6 +781,15 @@ impl<U: AdminUser> Resource for Library<U> {
             return Ok(None);
         };
         let arrived = Actor::of(request)?;
+        // Whether the file is this person's to edit is settled before its row is held, by what
+        // the request arrived with and by the file as the form read it a moment ago: a save
+        // that is refused holds nothing of anyone's, and nobody waits for it.
+        let Some(opened) = opened(id).await? else {
+            return Ok(None);
+        };
+        if !arrived.rights().await?.may_edit(opened.item.uploader_id) {
+            laravel::abort!(403);
+        }
         let values = values.clone();
 
         actor::to_the_end(async move {
@@ -786,15 +824,43 @@ impl<U: AdminUser> Resource for Library<U> {
         actor::to_the_end(async move {
             // What the transaction took away, kept beside its answer: see below.
             let taken = Arc::new(Mutex::new(Deleted::default()));
-            let done = actor::change(async |_| {
-                let deleted = delete::<U>(&arrived, &ids).await?;
-                *taken.lock().unwrap_or_else(PoisonError::into_inner) = deleted.clone();
+            let mut tries = 0;
+            let done = loop {
+                tries += 1;
+                // Which of the ticked files are there, and whose each is: read with nothing
+                // held, and judged by what the request arrived with. A file that isn't this
+                // person's to delete refuses the whole action here, before any row is held:
+                // nobody waits for a deletion that is refused.
+                let theirs = match deletable(&arrived, &ids).await {
+                    Ok(theirs) if theirs.is_empty() => break Ok(Vec::new()),
+                    Ok(theirs) => theirs,
+                    Err(refused) => break Err(refused),
+                };
+                let done = actor::change(async |_| {
+                    *taken.lock().unwrap_or_else(PoisonError::into_inner) = Deleted::default();
+                    let deleted = delete::<U>(&arrived, &theirs).await?;
+                    *taken.lock().unwrap_or_else(PoisonError::into_inner) = deleted.clone();
 
-                Ok(deleted)
-            })
-            .await;
+                    Ok(deleted)
+                })
+                .await;
+                match done {
+                    Ok(deleted) => break Ok(deleted.items),
+                    // One of the files went while this deletion was on its way to it: someone
+                    // else deleted it. Nothing was changed, and the files are read again.
+                    Err(error) if error.downcast_ref::<SomeoneElseDeleted>().is_some() => {
+                        if tries >= LOOKS_AT_A_SELECTION {
+                            return Ok(Notice::error(
+                                "Some of these files were being deleted by someone else, so nothing was deleted. Try \
+                                 again.",
+                            ));
+                        }
+                    }
+                    Err(error) => break Err(error),
+                }
+            };
             let deleted = match done {
-                Ok(deleted) => deleted.items,
+                Ok(deleted) => deleted,
                 // The rows are gone: the transaction committed. Spatie's library queues the
                 // removal of the files once that is sure, and the queue didn't take it (its
                 // table may be away, or may not keep a character of a file's title). Left so,
@@ -873,7 +939,17 @@ async fn save<U: AdminUser>(id: i64, arrived: &Actor, values: &Values) -> larave
     // Spatie's own save, so that whatever else reads its table reads the same.
     if title != item.title {
         let library = laravel::resolve::<MediaLibrary>().await?;
-        if let Some(mut media) = media_of(&library, &[item.id]).await?.remove(&item.id) {
+        // Spatie's save takes a record only as its row stands: one read a moment before a
+        // worker wrote a size down is refused, and the save with it. So the row is held
+        // before it is read, as a deletion holds it: the worker's writing waits that moment,
+        // or has been done and is in what is read. A record the hold doesn't reach, in an
+        // application whose media have a model and a table of their own, is read as before.
+        let held = hold_media(&[item.id]).await?.pop();
+        let media = match held {
+            Some(media) => Some(media),
+            None => media_of(&library, &[item.id]).await?.remove(&item.id),
+        };
+        if let Some(mut media) = media {
             media.name = title;
             library.save(&mut media).await?;
         }
@@ -882,36 +958,80 @@ async fn save<U: AdminUser>(id: i64, arrived: &Actor, values: &Values) -> larave
     Ok(Some(rights.me))
 }
 
-/// Deletes the files `ids`, inside a transaction, and answers with the ones that were there
-/// and with what Spatie's library recorded of each.
+/// How often a deletion looks at the files it was asked for, when someone else deletes one of
+/// them while it is on its way.
+const LOOKS_AT_A_SELECTION: u32 = 3;
+
+/// One of the files a deletion was asked for, as it was read before anything was held.
+#[derive(Debug, Clone, Copy, db::FromRow)]
+struct Ticked {
+    id: i64,
+    uploader_id: i64,
+}
+
+/// The files among `ids` that are there, each with who uploaded it, when every one of them is
+/// the person's to delete by what their request arrived with: a `403` when one is not.
 ///
-/// Every ticked file is looked at before the first is deleted: one that isn't this person's to
-/// delete refuses the whole action, and nothing is changed.
-async fn delete<U: AdminUser>(arrived: &Actor, ids: &[i64]) -> laravel::Result<Deleted> {
-    let held: Vec<Item> = Item::query()
+/// Read with nothing held, and outside any transaction. A deletion that is refused is refused
+/// here: it never holds a row of a file its sender may not delete, so nobody who may can be
+/// made to wait for it.
+async fn deletable(arrived: &Actor, ids: &[i64]) -> laravel::Result<Vec<Ticked>> {
+    let rights = arrived.rights().await?;
+    let ticked: Vec<Ticked> = db::table(TABLE)
         .filter(Item::id.is_in(ids.to_vec()))
         .order_by(Item::id.asc())
-        .lock_for_update()
+        .select(["id", "uploader_id"])
         .get()
         .await?;
-    // Spatie's rows for them are held too, before anything is read without a hold: see `hold_media`.
-    let found: Vec<i64> = held.iter().map(|item| item.id).collect();
-    let media = if found.is_empty() {
-        Vec::new()
-    } else {
-        hold_media(&found).await?
-    };
-    let rights = actor::now::<U>(arrived).await?;
-    if held.iter().any(|item| !rights.may_delete(item.uploader_id)) {
+    if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
         laravel::abort!(403);
     }
-    if found.is_empty() {
-        return Ok(Deleted::default());
+
+    Ok(ticked)
+}
+
+/// Why a deletion ended with nothing changed: one of its files was no longer there when its
+/// row was to be removed. Someone else deleted it since it was read.
+#[derive(Debug)]
+struct SomeoneElseDeleted;
+
+impl std::fmt::Display for SomeoneElseDeleted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a file that was to be deleted is no longer there")
+    }
+}
+
+impl std::error::Error for SomeoneElseDeleted {}
+
+/// Deletes the files `ticked`, inside a transaction, and answers with them and with what
+/// Spatie's library recorded of each. It ends with [`SomeoneElseDeleted`], and nothing
+/// changed, when one of them was no longer there.
+///
+/// Every row this holds is one the person could delete when their request arrived
+/// ([`deletable`]). Behind those rows the person is asked again, as they are now, and one
+/// file that is no longer theirs to delete refuses the whole action: the transaction ends,
+/// and the rows are as they were.
+async fn delete<U: AdminUser>(arrived: &Actor, ticked: &[Ticked]) -> laravel::Result<Deleted> {
+    let found: Vec<i64> = ticked.iter().map(|ticked| ticked.id).collect();
+    // The items' rows go first, in one statement: it holds them from here on, and waits here
+    // for whoever holds one. Naming exactly the rows that were read, it holds no other row
+    // and no place between rows on any of the databases.
+    let gone = Item::query().filter(Item::id.is_in(found.clone())).delete().await?;
+    if usize::try_from(gone).ok() != Some(found.len()) {
+        // An error ends the transaction, and the rows that did go are back.
+        return Err(SomeoneElseDeleted.into());
+    }
+    // Spatie's rows for them are held too, before anything is read without a hold: see `hold_media`.
+    let media = hold_media(&found).await?;
+    // Who is asking, read again now that the rows are held. Who uploaded a file never changes.
+    let rights = actor::now::<U>(arrived).await?;
+    if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
+        laravel::abort!(403);
     }
     // Spatie's library forgets each file's media and queues the removal of its files, in this
     // transaction: a worker deletes the file and its sizes once the row is gone for good.
     let library = laravel::resolve::<MediaLibrary>().await?;
-    // The items' rows are removed here, in one statement: the listener that removes an item
+    // The items' rows are removed here, by this deletion: the listener that removes an item
     // whose media something else deleted is told that this deletion is the library's own.
     crate::gone::by_the_library(async {
         for id in &found {
@@ -921,7 +1041,6 @@ async fn delete<U: AdminUser>(arrived: &Actor, ids: &[i64]) -> laravel::Result<D
         Ok::<(), laravel::Error>(())
     })
     .await?;
-    Item::query().filter(Item::id.is_in(found.clone())).delete().await?;
 
     Ok(Deleted { items: found, media })
 }

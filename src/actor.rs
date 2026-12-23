@@ -85,14 +85,17 @@ impl Actor {
 /// the library at this moment, or a `403` when they are no longer who the request was let in as.
 ///
 /// A request carries what was true when it arrived. A change asks again inside its
-/// transaction, once it holds the rows it changes: while it waited for them, the person may
-/// have lost a role or the right to enter the admin, signed out, or had the account taken back
-/// from whoever held its session by a new password. Such a change is refused. What is asked,
-/// and where a session that was ended can't be noticed, is the admin's to say:
-/// [`Access::now`].
+/// transaction, as late as it can: a save and a deletion once they hold the rows they change,
+/// an upload once its file is written. While it waited or wrote, the person may have lost a
+/// role or the right to enter the admin, signed out, or had the account taken back from
+/// whoever held its session by a new password. Such a change is refused. What is asked, and
+/// where a session that was ended can't be noticed, is the admin's to say: [`Access::now`].
 ///
-/// The admin reads the person's own row with a lock, so it is held from here until the
-/// change's transaction ends.
+/// It is a look, and it holds nothing: the person's own row is read and not locked, so no
+/// other request of theirs waits for a change of theirs. What it can see depends on the
+/// database: PostgreSQL and SQLite answer each question as things stand when it is asked;
+/// on MySQL and MariaDB a transaction answers as things stood at its first reading, so what
+/// became of the person after that is seen by their next request, not by this change.
 pub(crate) async fn now<U: AdminUser>(arrived: &Actor) -> laravel::Result<Rights> {
     let actor = Actor {
         id: arrived.id,
@@ -155,10 +158,13 @@ fn may_be_run_again(error: &laravel::Error) -> bool {
 /// database ends it to break a deadlock. Tried again, it reads everything that decides it
 /// again: the items, and who is asking.
 ///
-/// One person's changes can meet in a deadlock on MySQL and MariaDB: each holds the rows it
-/// changes and then the person's own row, a deletion holds Spatie's rows before that, and an
-/// upload writes its rows after it, next to rows a deletion may hold (`tests/waits/waits.py`
-/// runs them against each other).
+/// A change holds the rows of the files it changes and Spatie's rows for them, in that order,
+/// and nothing else. Two changes of the same files therefore wait for each other and don't
+/// deadlock, and `tests/waits/waits.py` runs one person's changes against each other on the
+/// three servers without one. What remains is what the library doesn't decide: another
+/// program of the application that holds those rows in another order, and the places between
+/// rows that MySQL and MariaDB hold beside the rows themselves. The same test makes such a
+/// deadlock with a second connection, and the change is run again.
 pub(crate) async fn change<T, F>(change: F) -> laravel::Result<T>
 where
     F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,

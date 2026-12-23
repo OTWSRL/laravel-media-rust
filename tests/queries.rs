@@ -124,10 +124,10 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
 
     // An upload. The admin's two. The admin's look at the person once the upload's body has
     // arrived: their row and their grants. The places an administrator saved, to learn where
-    // the file goes. The same look at the person again, inside the transaction that writes,
-    // with the row held. The item. Then Spatie's own four: the owner's other media
-    // (there are none), its row, the row again with where the file went, and the media as it
-    // stands. A picture with sizes adds what its queue writes; this one has none.
+    // the file goes. The item. Then Spatie's own four: the owner's other media (there are
+    // none), its row, the row again with where the file went, and the media as it stands.
+    // Last, when the file is written, the same look at the person again: their row and their
+    // grants. A picture with sizes adds what its queue writes; this one has none.
     //
     // MySQL can't hand back a row it wrote, so there each of the two rows that are written is
     // read after it: two more.
@@ -198,6 +198,43 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
         ran.join("\n  ")
     );
 
+    // An author's deletion of their own file costs what an editor's does, and one that is
+    // refused, of an editor's file, reads the file once and holds nothing: no statement of it
+    // writes or holds a row.
+    let arts = enter(&app, "Art").await;
+    let own = uploaded(&app, &arts, "own.png", &files::png(8, 8)).await;
+    queries.take();
+    bulk(&app, &arts, "delete", &[own]).await.assert_redirect();
+    let ran = queries.take();
+    assert_eq!(
+        ran.len(),
+        DELETE,
+        "an author's deletion of their own file ran:\n  {}",
+        ran.join("\n  ")
+    );
+    queries.take();
+    assert_eq!(bulk(&app, &arts, "delete", &[plain]).await.status().as_u16(), 403);
+    let ran = queries.take();
+    assert_eq!(
+        ran.len(),
+        REFUSED_DELETE,
+        "a refused deletion ran:\n  {}",
+        ran.join("\n  ")
+    );
+    assert!(holds_nothing(&ran), "a refused deletion ran:\n  {}", ran.join("\n  "));
+    // A refused save likewise: the admin's reading of the file for its form refuses it.
+    queries.take();
+    assert_eq!(
+        save(&app, &arts, plain, &[("title", "Mine now")])
+            .await
+            .status()
+            .as_u16(),
+        403
+    );
+    let ran = queries.take();
+    assert_eq!(ran.len(), REFUSED_SAVE, "a refused save ran:\n  {}", ran.join("\n  "));
+    assert!(holds_nothing(&ran), "a refused save ran:\n  {}", ran.join("\n  "));
+
     Ok(())
 }
 
@@ -210,19 +247,35 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
 const UPLOAD: usize = 12;
 /// What a save runs. The admin's two. The file as the form shows it, which the admin reads
 /// before it lets a save through: the item, its media, its uploader's name. Then the save
-/// itself: the item, held; the person again, their row and their grants; the write.
+/// itself: the item, held; the person again, their row and their grants; the write. Whether
+/// the file is the person's to save is settled from the form's reading, before the item is held.
 const SAVE: usize = 9;
-/// What a new title adds to a save: the media, and Spatie's own save of it, which holds the
-/// row, writes it and reads it back.
+/// What a new title adds to a save: Spatie's row for the file, held and read in one, and
+/// Spatie's own save of it, which holds the row, writes it and reads it back.
 const RENAME: usize = 4;
 /// What deleting one file runs. The admin's two. The filters' counts, which the admin asks
-/// for to know where to send the person afterwards. The item, held. Spatie's rows for it,
-/// held too, so that a size written meanwhile is not left in the store: one query however
-/// many files are deleted. The person again. Then Spatie's: the item's media, the media by
-/// its key, its row gone. And the item's row gone.
+/// for to know where to send the person afterwards. The ticked files and whose each is, read
+/// with nothing held: a deletion that is refused ends there. The items' rows gone, which
+/// holds them. Spatie's rows for them, held too, so that a size written meanwhile is not left
+/// in the store: one query however many files are deleted. The person again. Then Spatie's:
+/// the item's media, the media by its key, its row gone.
 const DELETE: usize = 11;
 /// What each further file adds to a deletion: Spatie's three.
 const EACH_DELETED: usize = 3;
+/// What a deletion runs that is refused because a file is not the person's to delete: the
+/// admin's two, the filters' counts, and the one reading of the ticked files.
+const REFUSED_DELETE: usize = 4;
+/// What a save runs that is refused for the same reason: the admin's two, and the item and
+/// its media as the form reads them.
+const REFUSED_SAVE: usize = 4;
+
+/// Whether none of the statements writes, or holds a row for the rest of a transaction.
+fn holds_nothing(ran: &[String]) -> bool {
+    ran.iter().all(|sql| {
+        let sql = sql.trim_start().to_lowercase();
+        sql.starts_with("select") && !sql.contains("for update") && !sql.contains("for share")
+    })
+}
 
 /// The usual application, with its sessions kept in the database, as several copies keep them.
 fn sessions_in_the_database() -> Application {

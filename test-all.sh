@@ -9,7 +9,9 @@
 #
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
 # the library in a real bucket, the test of changes that wait on each of those three (the
-# example site on 127.0.0.1:8963, started and stopped by tests/waits/waits.sh), the browser
+# example site on 127.0.0.1:8963, started and stopped by tests/waits/waits.sh), the test of a
+# store that is slow on each of the four databases (the same site and port, and a proxy in front
+# of the store on 127.0.0.1:9963, started and stopped by tests/waits/slow.sh), the browser
 # tests of the library's screens (the example site on 127.0.0.1:8961, started and stopped by
 # the test runner), and the two-copy test: the example site built into an image, two web copies
 # behind a load balancer and a queue worker, their rows in PostgreSQL and their files in MinIO.
@@ -23,8 +25,9 @@
 #   once, and the databases of three bytes a character named `media_tests_mb3_...`) and writes
 #   only into its own folders of the two buckets.
 # - One run at a time: a second run would drop the first one's databases under it. The script
-#   keeps a lock (the folder named below, with its process number in it) from before it drops
-#   anything until it ends, and refuses to start while another run that is alive holds it.
+#   keeps a lock (a link in tests/ that names its process: tests/lock.sh) from before it drops
+#   anything until it ends, and refuses to start while another run of this checkout that is
+#   alive holds it. Two checkouts share the servers and are not held apart: run one at a time.
 # - The two-copy stack, which it starts on 127.0.0.1:8961 (and each copy on 8971 and 8972, for
 #   the test alone) and removes: every container and the
 #   image carry a label with this run's own number, and at the end what carries that label is
@@ -314,6 +317,14 @@ packed_crate
 for server in postgres mysql mariadb; do
     step "Changes that wait, on $server"
     ./tests/waits/waits.sh "$server"
+done
+
+# A store that takes seconds to take a file: what everyone else gets meanwhile, and what becomes
+# of an upload whose sender is changed while its file is on its way. On SQLite too, which is a
+# file of the test's own folder.
+for server in sqlite postgres mysql mariadb; do
+    step "A store that is slow, on $server"
+    ./tests/waits/slow.sh "$server"
 done
 
 step "Browser tests of the library's screens, on SQLite with files in a folder"
