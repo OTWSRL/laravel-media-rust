@@ -420,6 +420,11 @@ pub async fn stored_bytes(path: &str) -> Vec<u8> {
     disk.get(path).await.expect("a stored file").to_vec()
 }
 
+/// The worker as the README says to start one: the removals of deleted files first, then the
+/// application's own work, then the sizes of pictures. `tests/queue.rs` holds the README, the
+/// example stack and the package's own text to this order.
+pub const WORKER: &str = "queue:work --queue=media,default,media-sizes";
+
 /// How many rows a table holds.
 pub async fn rows(table: &'static str) -> u64 {
     laravel::db::table(table).count().await.expect("a count")

@@ -1,7 +1,7 @@
 //! The worker's part, with the queue in the database as an application of several copies has
 //! it: an upload leaves work there and resizes nothing, the worker makes the sizes on a queue
 //! of their own, and a deleted file's own files go with the worker's next job, whatever else
-//! waits.
+//! waits; the application's own work goes before the sizes.
 
 mod common;
 
@@ -19,7 +19,7 @@ use tracing::{Event, Metadata, Subscriber};
 /// Lets a worker take everything that is queued for the library, as the README says to start
 /// one, and stop.
 async fn work(app: &Application) {
-    app.command("queue:work --queue=media,media-sizes,default --stop-when-empty --sleep=0")
+    app.command(&format!("{WORKER} --stop-when-empty --sleep=0"))
         .await
         .assert_successful();
 }
@@ -194,6 +194,102 @@ async fn a_file_deleted_before_its_sizes_are_made_leaves_nothing_behind(app: App
     Ok(())
 }
 
+/// The order the worker is told to take the queues in is a list of what waits for what, for the
+/// whole application: its own queued work, its mail and its notices, is on `default`. Behind
+/// the sizes it would wait for every picture anyone uploads. So the sizes come last: with a
+/// dozen of them waiting, a job of the application's own is the worker's next, and a deleted
+/// file's removal still goes before both.
+#[laravel::test(app = queued)]
+async fn the_applications_own_work_is_the_workers_next_job_however_many_sizes_wait(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    people().await?;
+    let arts = enter(&app, "Art").await;
+    let eves = enter(&app, "Eve").await;
+    let doomed = uploaded(&app, &eves, "doomed.pdf", &files::pdf()).await;
+    let path = media_of(doomed).await.expect("the media").original_path;
+    // A dozen sizes wait: an author's six pictures, of two sizes each.
+    let picture = files::png(320, 200);
+    for number in 0..6 {
+        uploaded(&app, &arts, &format!("mine-{number}.png"), &picture).await;
+    }
+    assert_eq!(waiting().await, ["media-sizes"; 12]);
+    // A job of the application's own stands in: the two newest jobs there are, put on the
+    // queue the application's own work waits on, where they are the last to have arrived.
+    let newest: Vec<i64> = laravel::db::table("jobs").order_by("id").pluck("id").await?;
+    for id in &newest[10..] {
+        laravel::db::table("jobs")
+            .filter(laravel::db::col("id").eq(*id))
+            .update(laravel::db::values! { queue: "default" })
+            .await?;
+    }
+    assert_eq!(waiting().await[10..], ["default", "default"]);
+
+    // One job, and no more: it is the application's own, and every size still waits.
+    app.command(&format!("{WORKER} --max-jobs=1 --stop-when-empty --sleep=0"))
+        .await
+        .assert_successful();
+    assert_eq!(
+        waiting().await,
+        [&["media-sizes"; 10][..], &["default"][..]].concat(),
+        "the worker's next job was not the application's own"
+    );
+
+    // A file is deleted: its removal is the next job, before the application's own.
+    bulk(&app, &eves, "delete", &[doomed]).await.assert_redirect();
+    assert!(stored_files().await.contains(&path));
+    app.command(&format!("{WORKER} --max-jobs=1 --stop-when-empty --sleep=0"))
+        .await
+        .assert_successful();
+    assert!(
+        !stored_files().await.contains(&path),
+        "the deleted file is still in the store after the worker's next job"
+    );
+    assert_eq!(waiting().await, [&["media-sizes"; 10][..], &["default"][..]].concat());
+
+    work(&app).await;
+    assert_eq!(rows("jobs").await, 0);
+    assert_eq!(rows("failed_jobs").await, 0);
+
+    Ok(())
+}
+
+/// The order is written where a site copies it from: the README, the example stack's worker,
+/// and the package's own text. Each names the order the tests here run the worker in, and none
+/// names the sizes before the application's own work.
+#[test]
+fn the_order_of_the_queues_is_the_same_wherever_it_is_written() {
+    let order = WORKER.split_once("--queue=").expect("the worker's queues").1;
+    assert_eq!(order, "media,default,media-sizes");
+    for (file, text) in [
+        ("README.md", include_str!("../README.md")),
+        ("tests/stack/compose.yml", include_str!("stack/compose.yml")),
+        ("src/jobs.rs", include_str!("../src/jobs.rs")),
+        ("tests/waits/waits.py", include_str!("waits/waits.py")),
+    ] {
+        assert!(
+            text.contains(&format!("--queue={order}")),
+            "{file} doesn't name the order"
+        );
+        let named: Vec<&str> = text
+            .match_indices("--queue=")
+            .map(|(at, _)| {
+                text[at + 8..]
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == ',' || c == '-'))
+                    .next()
+                    .unwrap_or_default()
+            })
+            .collect();
+        for queues in named {
+            assert!(
+                queues == order || queues == "media-sizes",
+                "{file} names the queues as `{queues}`"
+            );
+        }
+    }
+}
+
 /// One person's pictures wait on the queue of the sizes. A file someone deletes meanwhile is
 /// gone from the store with the worker's very next job: its removal waits on another queue,
 /// which the worker takes first.
@@ -223,7 +319,7 @@ async fn a_deleted_files_removal_is_the_workers_next_job_however_many_sizes_wait
     assert_eq!(rows("jobs").await, 41);
 
     // One job, and no more.
-    app.command("queue:work --queue=media,media-sizes,default --max-jobs=1 --stop-when-empty --sleep=0")
+    app.command(&format!("{WORKER} --max-jobs=1 --stop-when-empty --sleep=0"))
         .await
         .assert_successful();
 

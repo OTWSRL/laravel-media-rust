@@ -172,7 +172,7 @@ async fn in_a_database_of_three_bytes(app: &Application) -> laravel::Result<()> 
     for number in 0..3 {
         several.push(uploaded(app, &arts, &format!("more {number} 😀.png"), &files::png(320, 200)).await);
     }
-    app.command("queue:work --queue=media,media-sizes,default --stop-when-empty --sleep=0")
+    app.command(&format!("{WORKER} --stop-when-empty --sleep=0"))
         .await
         .assert_successful();
     assert_eq!(stored_files().await.len(), 9);

@@ -5,7 +5,8 @@
 //! file at its address until every one of their sizes is made. So a size is this package's own
 //! job, handed to Spatie through its `conversion_job` hook, and it waits on [`SIZES_QUEUE`]. The
 //! removals stay Spatie's own job on Spatie's queue (`MEDIA_QUEUE`), which a worker is told to
-//! take first: `queue:work --queue=media,media-sizes,default`.
+//! take first, and the sizes last, behind the application's own work:
+//! `queue:work --queue=media,default,media-sizes`.
 //!
 //! The job does what Spatie's own does for a conversion, through Spatie's own function, and
 //! differs in one thing: a picture that can't be decoded ends it. Trying such a picture again
@@ -16,7 +17,7 @@ use laravel::container::Inject;
 use spatie_medialibrary::{Conversion, Error, MediaLibrary};
 
 /// The queue the sizes of pictures wait on. A worker takes it after Spatie's own queue, on
-/// which the files of deleted items are removed.
+/// which the files of deleted items are removed, and after the application's own.
 ///
 /// The name is fixed: the framework takes a job's queue as a word written in the program, and
 /// Spatie's library sends a job of this kind to the job's own queue.

@@ -1051,7 +1051,7 @@ async fn a_worker_makes_the_sizes_in_the_place_the_picture_was_stored_in_and_rea
     // where the picture is.
     bucket_added(&app, &adas, SECOND, &second_folder).await;
     let queries = Queries::listen();
-    app.command("queue:work --queue=media,media-sizes,default --stop-when-empty --sleep=0")
+    app.command(&format!("{WORKER} --stop-when-empty --sleep=0"))
         .await
         .assert_successful();
     let ran = queries.take();
@@ -1064,7 +1064,7 @@ async fn a_worker_makes_the_sizes_in_the_place_the_picture_was_stored_in_and_rea
     let item: i64 = db::table("media_items").value("id").await?.expect("the item");
     bulk(&app, &adas, "delete", &[item]).await.assert_redirect();
     queries.take();
-    app.command("queue:work --queue=media,media-sizes,default --stop-when-empty --sleep=0")
+    app.command(&format!("{WORKER} --stop-when-empty --sleep=0"))
         .await
         .assert_successful();
     assert_eq!(of_the_places(&queries.take()), 1);

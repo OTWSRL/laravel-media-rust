@@ -104,9 +104,13 @@ services:
 
   worker:
     <<: *copy
-    # The removal of deleted files first, then the sizes of new pictures, then the
-    # application's own work: a deleted file never waits behind someone's pictures.
-    command: ["queue:work", "--queue=media,media-sizes,default", "--sleep=1"]
+    # The removal of deleted files first, then the application's own work, then the sizes of
+    # new pictures: a deleted file never waits behind someone's pictures, and neither does the
+    # application's mail. The order is a list of what waits for what. A site whose pictures
+    # should not wait for its other work either gives them a worker of their own:
+    #   queue:work --queue=media-sizes
+    # which is then the worker that needs the memory below.
+    command: ["queue:work", "--queue=media,default,media-sizes", "--sleep=1"]
     # What a worker was measured to take for the heaviest pictures the library lets in (465 MB,
     # for a worker that goes on working), and half as much again: README, "Sizes". A worker
     # held to less than such a picture takes is killed by it, and again each time it starts.
