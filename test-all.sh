@@ -18,7 +18,11 @@
 #   They have to be running: ./tests/servers.sh up starts them, and this script never starts,
 #   stops or removes one. On them it makes and drops only its own databases (`media_tests`,
 #   `media_stack` and the copies of the first that the framework makes for tests running at
-#   once) and writes only into its own folders of the two buckets.
+#   once, and the databases of three bytes a character named `media_tests_mb3_...`) and writes
+#   only into its own folders of the two buckets.
+# - One run at a time: a second run would drop the first one's databases under it. The script
+#   keeps a lock (the folder named below, with its process number in it) from before it drops
+#   anything until it ends, and refuses to start while another run that is alive holds it.
 # - The two-copy stack, which it starts on 127.0.0.1:8961 and removes: every container and the
 #   image carry a label with this run's own number, and at the end what carries that label is
 #   removed, and nothing else, whatever happened.
@@ -34,6 +38,7 @@ for name in $(env | sed -n 's/^\(COMPOSE_[A-Za-z0-9_]*\)=.*/\1/p'); do
 done
 # What the tests read. Nothing a shell exported under these names plays a part.
 unset MEDIA_TEST_DATABASE_URL MEDIA_TEST_STORE_KEY MEDIA_TEST_STORE_SECRET MEDIA_TEST_STORE_REQUIRED
+unset MEDIA_TEST_MB3_DATABASE_URL MEDIA_TEST_MB3_REQUIRED
 cd "$(dirname "$0")"
 quick=
 case "${1:-}" in
@@ -49,6 +54,8 @@ PROJECT=media-tests
 PORT=8961
 run=
 image=
+# The lock of a whole run: `lock` and `unlock`, and where the lock is. tests/locked.sh tests them.
+. ./tests/lock.sh
 
 step() { printf '\n== %s\n' "$1"; }
 
@@ -97,6 +104,7 @@ case "$said" in
         ;;
 esac
 ./tests/built.sh
+./tests/locked.sh
 
 step "Rust: format, lint"
 cargo fmt --all --check
@@ -168,8 +176,10 @@ done
 drop() {
     case "$2" in
         media_tests | media_stack) ;;
-        media_tests_unit_* | media_tests_*)
+        media_tests_mb3_table_unit_* | media_tests_mb3_unit_* | media_tests_unit_* | media_tests_*)
             number=${2#media_tests_}
+            number=${number#mb3_}
+            number=${number#table_}
             case "${number#unit_}" in *[!0-9]* | "") echo "Not dropping '$2'." >&2; return 0 ;; esac ;;
         *) echo "Not dropping '$2'." >&2; return 0 ;;
     esac
@@ -194,6 +204,7 @@ made_databases=
 tidy_up() {
     status=$?
     trap - EXIT INT TERM
+    unlock
     if [ -n "$run" ]; then
         printf '\n== Removing what this run made\n'
         mine="label=media-tests.run=$run"
@@ -234,6 +245,7 @@ trap tidy_up EXIT
 # An interrupt ends the script through the same door.
 trap 'exit 130' INT TERM
 
+lock
 made_databases=yes
 drop_copies
 for server in postgres mysql mariadb; do
@@ -243,6 +255,16 @@ drop postgres media_stack
 postgres -qc "CREATE DATABASE media_tests" -c "CREATE DATABASE media_stack"
 mysql -e "CREATE DATABASE media_tests"
 mariadb -e "CREATE DATABASE media_tests"
+# Databases created with a character set of three bytes a character, for tests/characters.rs.
+# The framework gives each running test a numbered copy of the database it is told, and would
+# make a missing copy with the server's own set, which keeps every character: so the copies
+# two tests at once can ask for are made here, as such a site's database was made.
+for number in 1 2 3 4; do
+    for copy in "media_tests_mb3_unit_$number" "media_tests_mb3_table_unit_$number"; do
+        mysql -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
+        mariadb -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
+    done
+done
 
 # The store's key and secret, asked of its container. Exported, they reach the tests and
 # Compose through the environment, and are on no command line.
@@ -258,7 +280,14 @@ cargo test --workspace --locked
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
 while IFS='|' read -r name url <&3; do
     step "Rust tests on $name"
-    MEDIA_TEST_DATABASE_URL="$url/media_tests" cargo test --workspace --locked
+    case "$name" in
+        # With the second variable set, a test of the three-byte databases that finds none fails.
+        mysql | mariadb)
+            MEDIA_TEST_DATABASE_URL="$url/media_tests" MEDIA_TEST_MB3_DATABASE_URL="$url/media_tests_mb3" \
+                MEDIA_TEST_MB3_REQUIRED=1 cargo test --workspace --locked
+            ;;
+        *) MEDIA_TEST_DATABASE_URL="$url/media_tests" cargo test --workspace --locked ;;
+    esac
 done 3<<LIST
 $SERVERS
 LIST
@@ -309,7 +338,10 @@ export STACK_PASSWORD APP_KEY MEDIA_STACK_IMAGE MEDIA_STACK_RUN
 # The servers' containers are of the same project and no part of this file: they are left as
 # they are, and Compose is told not to speak of them.
 export COMPOSE_IGNORE_ORPHANS=1
-compose() { docker compose --env-file /dev/null -p "$PROJECT" -f tests/stack/compose.yml "$@"; }
+# The example a site may copy, then what is the test's alone.
+compose() {
+    docker compose --env-file /dev/null -p "$PROJECT" -f tests/stack/compose.yml -f tests/stack/compose.test.yml "$@"
+}
 
 step "The stack: the tables, the roles, the accounts, two web copies, a worker, the load balancer"
 compose up -d --no-build migrate install seed web worker proxy
