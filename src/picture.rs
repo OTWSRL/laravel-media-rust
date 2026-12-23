@@ -50,6 +50,9 @@ pub(crate) enum Unread {
     /// It moves, and its frames together have more pixels than the library takes: so many
     /// frames. Asked only where the worker resizes such a picture, every frame of it.
     TooManyFrames(u32),
+    /// It is a JPEG whose end can't be found: its file was cut short, or a part of it says it
+    /// is longer than the file. What would be stored could not be told from what follows it.
+    Unfinished,
 }
 
 /// What a picture of the most pixels the library takes may come to when it is decoded: four
@@ -194,8 +197,9 @@ fn jpeg_kept(segment: &JpegSegment) -> Option<JpegSegment> {
 }
 
 /// Where a JPEG's picture ends, in what follows the header of its first scan: just past the
-/// mark that ends it. `None` when no such mark is found, as in a file that was cut short:
-/// then nothing follows the picture, and nothing is cut.
+/// mark that ends it. `None` when no such mark is found: the file was cut short, or a segment
+/// says it is longer than what is left of the file, and whatever lies behind that length,
+/// an end mark and anything after it, can't be told from the picture. Such a file is refused.
 ///
 /// What is walked is JPEG's own outermost layer and nothing inside it. In a scan's data a
 /// byte of all ones is followed by a zero, which makes the two a byte of data, or by a restart
@@ -239,55 +243,128 @@ const PNG_KEEPS: [&[u8; 4]; 16] = [
     b"fdAT", b"cICP", b"mDCV", b"cLLI",
 ];
 
+/// A PNG's colour profile.
+const PNG_PROFILE: &[u8; 4] = b"iCCP";
+
 /// One frame of a WebP that moves.
 const WEBP_FRAME: &[u8; 4] = b"ANMF";
 
 /// A WebP's chunks that are the picture, its colours or its animation.
 const WEBP_KEEPS: [&[u8; 4]; 7] = [b"VP8 ", b"VP8L", b"VP8X", b"ALPH", b"ANIM", b"ANMF", b"ICCP"];
 
+/// The most a PNG's colour profile may come to when it is inflated, for the profile to be
+/// kept. A profile is stored deflated, and a few hundred kilobytes can say they are hundreds
+/// of megabytes, which whoever opens the picture then inflates. The largest profile among the
+/// ones Adobe's and Apple's programs install is under two megabytes (`JapanColor2011Coated`,
+/// 1,979,304 bytes); the usual ones for a screen are a few kilobytes. Twice the largest.
+const MOST_OF_A_PROFILE: u64 = 4 * 1024 * 1024;
+
+/// Whether a PNG's colour profile chunk inflates to no more than [`MOST_OF_A_PROFILE`]: its
+/// name, a zero, the method, and the deflated profile. It is inflated by the inflater the PNG
+/// reader itself is built with, into nothing, and no further than one byte past the most. A
+/// chunk that can't be inflated is no profile.
+fn is_a_profile_of_a_size(chunk: &[u8]) -> bool {
+    use std::io::Read;
+
+    let Some(name_ends) = chunk.iter().take(80).position(|byte| *byte == 0) else {
+        return false;
+    };
+    // After the name's zero, the method, of which there is one: deflate, written as zero.
+    let Some((0, deflated)) = chunk.get(name_ends + 1..).and_then(<[u8]>::split_first) else {
+        return false;
+    };
+    let mut inflated = flate2::read::ZlibDecoder::new(deflated).take(MOST_OF_A_PROFILE + 1);
+    let mut piece = [0u8; 16 * 1024];
+    let mut in_all = 0u64;
+    loop {
+        match inflated.read(&mut piece) {
+            Ok(0) => return in_all > 0,
+            Ok(read) => {
+                in_all += read as u64;
+                if in_all > MOST_OF_A_PROFILE {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// What is left of a picture's file when what was written beside the picture is taken out.
+struct Kept {
+    /// The file as it is stored.
+    bytes: Vec<u8>,
+    /// How many frames it has.
+    frames: u32,
+    /// The pixels of all its frames together: each frame at its own size or at the size of
+    /// the whole picture, whichever is larger. A frame of a GIF and of a WebP says a size of
+    /// its own, and a program that opens every frame sets aside what each one says.
+    pixels: u64,
+}
+
 /// The picture's file without what was written beside the picture, with its orientation
-/// written back when it has one, and how many frames it has. `None` when the file can't be
-/// taken apart as its kind.
-fn without_the_rest(picture: Picture, mut bytes: Vec<u8>, orientation: Orientation) -> Option<(Vec<u8>, u32)> {
+/// written back when it has one. `screen` is the pixels of the whole picture.
+fn without_the_rest(
+    picture: Picture,
+    mut bytes: Vec<u8>,
+    orientation: Orientation,
+    screen: u64,
+) -> Result<Kept, Unread> {
     let kept = (orientation != Orientation::NoTransforms).then(|| orientation_record(orientation));
     let mut stored = Vec::with_capacity(bytes.len());
     let mut frames = 1;
+    let mut pixels = screen;
     match picture {
         Picture::Jpeg => {
             let sent = Bytes::from(bytes);
-            let mut jpeg = Jpeg::from_bytes(sent.clone()).ok()?;
+            let mut jpeg = Jpeg::from_bytes(sent.clone()).map_err(|_| Unread::NotAPicture)?;
             let kept_segments: Vec<JpegSegment> = jpeg.segments().iter().filter_map(jpeg_kept).collect();
             *jpeg.segments_mut() = kept_segments;
             // The last segment read holds the first scan and, as one piece, the rest of the
             // file: the further scans, the mark that ends the picture, and whatever follows
             // it. It is given back cut off at that mark.
+            // A file whose picture has an end that can't be found is not stored: nothing says
+            // where the picture stops and what was put behind it begins.
             if let Some(scans) = jpeg.segments_mut().last_mut().filter(|last| last.has_entropy()) {
                 let rest = scans.len_with_entropy() - scans.len();
-                let rest = sent.slice(sent.len().checked_sub(rest)?..);
-                if let Some(end) = end_of_jpeg(&rest) {
-                    *scans = JpegSegment::new_with_entropy(scans.marker(), scans.contents().clone(), rest.slice(..end));
-                }
+                let rest = sent.slice(sent.len().checked_sub(rest).ok_or(Unread::NotAPicture)?..);
+                let end = end_of_jpeg(&rest).ok_or(Unread::Unfinished)?;
+                *scans = JpegSegment::new_with_entropy(scans.marker(), scans.contents().clone(), rest.slice(..end));
             }
             jpeg.set_exif(kept);
-            jpeg.encoder().write_to(&mut stored).ok()?;
+            jpeg.encoder().write_to(&mut stored).map_err(|_| Unread::NotAPicture)?;
         }
         Picture::Png => {
-            let mut png = Png::from_bytes(Bytes::from(bytes)).ok()?;
-            png.chunks_mut()
-                .retain(|chunk| PNG_KEEPS.iter().any(|keeps| **keeps == chunk.kind()));
+            let mut png = Png::from_bytes(Bytes::from(bytes)).map_err(|_| Unread::NotAPicture)?;
+            png.chunks_mut().retain(|chunk| {
+                PNG_KEEPS.iter().any(|keeps| **keeps == chunk.kind())
+                    // A colour profile is kept when it is one of a profile's size, and left
+                    // out, with the picture taken, when it is not.
+                    && (chunk.kind() != *PNG_PROFILE || is_a_profile_of_a_size(chunk.contents()))
+            });
             png.set_exif(kept);
-            png.encoder().write_to(&mut stored).ok()?;
+            png.encoder().write_to(&mut stored).map_err(|_| Unread::NotAPicture)?;
         }
         Picture::Webp => {
-            let mut webp = WebP::from_bytes(Bytes::from(bytes)).ok()?;
+            let mut webp = WebP::from_bytes(Bytes::from(bytes)).map_err(|_| Unread::NotAPicture)?;
             webp.chunks_mut()
                 .retain(|chunk| WEBP_KEEPS.iter().any(|keeps| **keeps == chunk.id()));
-            let moving = webp.chunks().iter().filter(|chunk| chunk.id() == *WEBP_FRAME).count();
-            frames = u32::try_from(moving).unwrap_or(u32::MAX).max(1);
+            let moving: Vec<u64> = webp
+                .chunks()
+                .iter()
+                .filter(|chunk| chunk.id() == *WEBP_FRAME)
+                .map(|chunk| webp_frame_pixels(chunk.content().data().map_or(&[][..], |data| &data[..])))
+                .collect();
+            if !moving.is_empty() {
+                frames = u32::try_from(moving.len()).unwrap_or(u32::MAX);
+                pixels = moving
+                    .iter()
+                    .fold(0u64, |in_all, frame| in_all.saturating_add((*frame).max(screen)));
+            }
             // Setting the record, or its absence, also puts the header's flags in step with
             // the chunks that are left.
             webp.set_exif(kept);
-            webp.encoder().write_to(&mut stored).ok()?;
+            webp.encoder().write_to(&mut stored).map_err(|_| Unread::NotAPicture)?;
         }
         // A GIF has no such record to take out, and no writer here takes one apart: it is
         // walked from its first block to the mark that ends it, by the `gif` crate's own
@@ -299,30 +376,69 @@ fn without_the_rest(picture: Picture, mut bytes: Vec<u8>, orientation: Orientati
                 std::num::NonZeroU64::new(MAX_HEADER_ALLOC).unwrap_or(std::num::NonZeroU64::MIN),
             ));
             let end = {
-                let mut decoder = options.read_info(Cursor::new(&bytes)).ok()?;
+                let mut decoder = options
+                    .read_info(Cursor::new(&bytes))
+                    .map_err(|_| Unread::NotAPicture)?;
                 frames = 0;
-                while decoder.next_frame_info().ok()?.is_some() {
+                pixels = 0;
+                // Each frame says where on the screen it lies and how large it is, and what
+                // it says is not held to the screen by anything: the reader hands it on as
+                // it is written.
+                while let Some(frame) = decoder.next_frame_info().map_err(|_| Unread::NotAPicture)? {
                     frames = frames.saturating_add(1);
+                    let its_own = u64::from(frame.width) * u64::from(frame.height);
+                    pixels = pixels.saturating_add(its_own.max(screen));
                 }
                 if frames == 0 {
-                    return None;
+                    return Err(Unread::NotAPicture);
                 }
                 // The reader stopped at the mark that ends a GIF. How far it came is what was
                 // taken from the file, less what it had taken and not yet read.
                 let reader = decoder.into_inner();
-                let unread = u64::try_from(reader.buffer().len()).ok()?;
-                usize::try_from(reader.get_ref().position().checked_sub(unread)?).ok()?
+                let unread = u64::try_from(reader.buffer().len()).map_err(|_| Unread::NotAPicture)?;
+                reader
+                    .get_ref()
+                    .position()
+                    .checked_sub(unread)
+                    .and_then(|end| usize::try_from(end).ok())
+                    .ok_or(Unread::NotAPicture)?
             };
             if end > bytes.len() {
-                return None;
+                return Err(Unread::NotAPicture);
             }
             bytes.truncate(end);
 
-            return Some((bytes, frames));
+            return Ok(Kept { bytes, frames, pixels });
         }
     }
 
-    Some((stored, frames))
+    Ok(Kept {
+        bytes: stored,
+        frames,
+        pixels,
+    })
+}
+
+/// The pixels one frame of a moving WebP says it has: its width and its height, each written
+/// as one less in three bytes, after the three bytes each of where it lies. Nothing, when the
+/// frame is too short to say.
+fn webp_frame_pixels(frame: &[u8]) -> u64 {
+    let side = |at: usize| {
+        frame.get(at..at + 3).map_or(0, |bytes| {
+            u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])) + 1
+        })
+    };
+    if frame.len() < 12 {
+        return 0;
+    }
+
+    side(6) * side(9)
+}
+
+/// Whether the file that would be stored is the picture that was sent: read once more, as a
+/// browser will read it, it is as wide and as high, the same way up, and as large decoded.
+fn is_the_picture_that_was_sent(picture: Picture, stored: &[u8], sent: Header) -> bool {
+    header(picture, stored).is_ok_and(|stored| stored == sent)
 }
 
 /// Reads an uploaded picture and makes the file that is stored for it.
@@ -331,8 +447,9 @@ fn without_the_rest(picture: Picture, mut bytes: Vec<u8>, orientation: Orientati
 /// A picture with more than `max_pixels` pixels is refused before anything else is done with
 /// it, and so is one that takes more memory decoded than a picture of that many pixels may:
 /// those are the numbers a resize's memory grows with. With `every_frame`, a picture that
-/// moves is held to the same limit for all its frames together: the worker then hands it to a
-/// program that opens every one.
+/// moves is held to the same limit for all its frames together, each at the size it says or
+/// at the picture's own, whichever is larger: the worker then hands it to a program that
+/// opens every one, at the size each says.
 pub(crate) fn read(picture: Picture, bytes: Vec<u8>, max_pixels: u64, every_frame: bool) -> Result<Seen, Unread> {
     let sent = header(picture, &bytes)?;
     if sent.wide == 0 || sent.high == 0 {
@@ -345,13 +462,14 @@ pub(crate) fn read(picture: Picture, bytes: Vec<u8>, max_pixels: u64, every_fram
     if sent.decoded > most_decoded(max_pixels) {
         return Err(Unread::TooMuchToDecode(sent.decoded));
     }
-    let (stored, frames) = without_the_rest(picture, bytes, sent.orientation).ok_or(Unread::NotAPicture)?;
-    if every_frame && pixels.saturating_mul(u64::from(frames)) > max_pixels {
-        return Err(Unread::TooManyFrames(frames));
+    let kept = without_the_rest(picture, bytes, sent.orientation, pixels)?;
+    if every_frame && kept.pixels > max_pixels {
+        return Err(Unread::TooManyFrames(kept.frames));
     }
+    let stored = kept.bytes;
     // What is stored is read once more, as a browser will read it: the same picture, the same
     // way up, as large decoded. A file that doesn't come back as it went in is not stored.
-    if header(picture, &stored)? != sent {
+    if !is_the_picture_that_was_sent(picture, &stored, sent) {
         return Err(Unread::NotAPicture);
     }
     let (width, height) = if on_its_side(sent.orientation) {

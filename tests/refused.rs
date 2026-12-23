@@ -482,6 +482,128 @@ async fn at_the_default_limit_forty_megapixels_of_sixteen_bits_are_refused_and_o
     Ok(())
 }
 
+/// A JPEG is stored up to the mark that ends its picture. One whose end can't be found has no
+/// such place: its file was cut short, or a part that follows its first scan says it is longer
+/// than what is left of the file, and whatever lies behind that length, an end mark, a page, an
+/// archive, can't be told from the picture. It is refused, with the reason, and nothing of it
+/// is kept.
+#[laravel::test(app = queued)]
+async fn a_jpeg_whose_end_cant_be_found_is_refused(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let whole = files::fixture("cmyk.jpg");
+    assert!(whole.ends_with(&[0xff, 0xd9]));
+    let picture = &whole[..whole.len() - 2];
+    let page = &b"<html><script>alert(document.domain)</script>"[..];
+    let archive = files::zip();
+    let end = &[0xff, 0xd9][..];
+
+    for (name, bytes) in [
+        // A comment after the scan that says it is 65,535 bytes long, then a page, the end
+        // mark, and an archive.
+        (
+            "long-comment.jpg",
+            [picture, &[0xff, 0xfe, 0xff, 0xff], page, end, &archive].concat(),
+        ),
+        // The same from every kind of part that says its own length: an application's, a
+        // table, a further scan's header.
+        (
+            "long-record.jpg",
+            [picture, &[0xff, 0xe1, 0xff, 0xff], page, end, &archive].concat(),
+        ),
+        (
+            "long-table.jpg",
+            [picture, &[0xff, 0xc4, 0xff, 0xff], page, end, &archive].concat(),
+        ),
+        (
+            "long-scan.jpg",
+            [picture, &[0xff, 0xda, 0xff, 0xff], page, end, &archive].concat(),
+        ),
+        // A part that says a length of none.
+        ("no-length.jpg", [picture, &[0xff, 0xfe, 0x00, 0x01], end].concat()),
+        // The end mark left out: an archive in its place, a page, nothing.
+        ("no-end-archive.jpg", [picture, &archive[..]].concat()),
+        ("no-end-page.jpg", [picture, page].concat()),
+        ("no-end.jpg", picture.to_vec()),
+        ("half.jpg", whole[..whole.len() / 2].to_vec()),
+    ] {
+        let said = refusal(&upload(&app, &arts, name, &bytes).await);
+        assert!(
+            said.contains("is incomplete") && said.contains("save it again"),
+            "{name}: {said}"
+        );
+    }
+    assert_nothing_stored().await;
+
+    // A picture of each kind that real programs write is taken as it was, to its end mark:
+    // one scan, several, restart marks, grey, four colours, lossless, twelve bits.
+    for name in [
+        "progressive.jpg",
+        "restarts.jpg",
+        "progressive-restarts.jpg",
+        "grey.jpg",
+        "cmyk.jpg",
+        "cmyk-progressive.jpg",
+        "lossless.jpg",
+        "twelve.jpg",
+    ] {
+        let sent = files::fixture(name);
+        let id = uploaded(&app, &arts, name, &sent).await;
+        let stored = stored_bytes(&media_of(id).await.expect("the media").original_path).await;
+        assert_eq!(stored, sent, "{name}");
+        assert!(stored.ends_with(end), "{name}");
+    }
+    // And a photo with a second picture after its end, or a film, is stored as the photo.
+    let photo = files::jpeg(120, 80);
+    for tail in [&files::jpeg(40, 40)[..], &b"\x00\x00\x00\x18ftypmp42 a film"[..]] {
+        let id = uploaded(&app, &arts, "photo.jpg", &[&photo[..], tail].concat()).await;
+        let stored = stored_bytes(&media_of(id).await.expect("the media").original_path).await;
+        assert_eq!(files::pixels(&stored), files::pixels(&photo));
+        assert!(stored.ends_with(end) && stored.len() <= photo.len());
+    }
+
+    Ok(())
+}
+
+/// The older Word, Excel and PowerPoint documents are compound files, and one is known by the
+/// class written on its root entry: a document as a real program writes it is taken as it was
+/// sent, and a compound file of another class, or a file that is no compound file, is refused
+/// under a document's name.
+#[laravel::test(app = queued)]
+async fn an_older_office_document_is_known_by_the_class_on_its_root_entry(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    // A few words written by macOS's own converter.
+    let words = files::fixture("words.doc");
+    assert_eq!(files::with_the_class(&words, files::WORDS_CLASS), words);
+
+    for (name, bytes) in [
+        ("installer.doc", files::with_the_class(&words, files::INSTALLERS_CLASS)),
+        ("no-class.doc", files::with_the_class(&words, [0; 16])),
+        ("words.xls", words.clone()),
+        ("words.ppt", words.clone()),
+        ("archive.doc", files::docx()),
+        ("page.doc", files::html()),
+        ("short.doc", words[..600].to_vec()),
+    ] {
+        let said = refusal(&upload(&app, &arts, name, &bytes).await);
+        assert!(
+            said.contains("is not the type of file its name says it is"),
+            "{name}: {said}"
+        );
+    }
+    assert_nothing_stored().await;
+
+    let id = uploaded(&app, &arts, "words.doc", &words).await;
+    let media = media_of(id).await.expect("the media");
+    assert_eq!(stored_bytes(&media.original_path).await, words);
+    assert_eq!(item(id).await.expect("the item").mime_type, "application/msword");
+
+    Ok(())
+}
+
 /// The host, told that its worker has ImageMagick, taking pictures of a hundred thousand pixels.
 fn every_frame_is_resized() -> Application {
     bare()
@@ -506,6 +628,31 @@ async fn a_moving_picture_is_held_to_the_limit_for_all_its_frames_where_the_work
         ("moving.webp", files::webp_of_frames(100, 100, 11), 11),
         // A megabyte that is sixty frames of twenty-five million pixels each.
         ("sixty.gif", files::gif_of_frames(5000, 5000, 60), 60),
+        // The same sixty frames behind a screen of 300 by 200: a frame says its own size, and
+        // the program that opens every frame sets aside what each one says.
+        (
+            "small-screen.gif",
+            files::gif_whose_frames_say((300, 200), (5000, 5000), 60),
+            60,
+        ),
+        // One frame that says more than the limit, behind a screen within it.
+        (
+            "one-frame.gif",
+            files::gif_whose_frames_say((100, 100), (400, 300), 1),
+            1,
+        ),
+        // A WebP likewise: three frames within the limit by its canvas, each saying 400 by 300.
+        (
+            "small-canvas.webp",
+            files::webp_whose_frames_say(100, 100, (400, 300), 3),
+            3,
+        ),
+        // Frames smaller than the screen are each counted as the screen: eleven are over.
+        (
+            "small-frames.gif",
+            files::gif_whose_frames_say((100, 100), (10, 10), 11),
+            11,
+        ),
     ] {
         let said = refusal(&upload(&app, &arts, name, &bytes).await);
         assert!(
@@ -521,6 +668,14 @@ async fn a_moving_picture_is_held_to_the_limit_for_all_its_frames_where_the_work
     let id = uploaded(&app, &arts, "wide.gif", &files::gif_of_frames(400, 200, 1)).await;
     assert_eq!(media_of(id).await.expect("the media").collection_name, "medium");
     uploaded(&app, &arts, "moving.webp", &files::webp_of_frames(100, 100, 10)).await;
+    // Ten small frames behind a screen of ten thousand pixels: a hundred thousand, taken.
+    uploaded(
+        &app,
+        &arts,
+        "small-frames.gif",
+        &files::gif_whose_frames_say((100, 100), (10, 10), 10),
+    )
+    .await;
 
     Ok(())
 }
@@ -539,6 +694,14 @@ async fn a_moving_picture_the_worker_never_opens_is_taken_by_its_screen_alone(ap
 
     let media = media_of(id).await.expect("the media");
     assert_eq!(stored_bytes(&media.original_path).await, sixty);
+    assert_eq!(rows("jobs").await, 0);
+    // The same behind a small screen, where each frame says a size of its own.
+    let behind = files::gif_whose_frames_say((300, 200), (5000, 5000), 60);
+    let id = uploaded(&app, &arts, "small-screen.gif", &behind).await;
+    assert_eq!(
+        stored_bytes(&media_of(id).await.expect("the media").original_path).await,
+        behind
+    );
     assert_eq!(rows("jobs").await, 0);
     // One frame over the limit for a screen is refused here too.
     let said = refusal(&upload(&app, &arts, "screen.gif", &files::gif_of_frames(6325, 6325, 1)).await);

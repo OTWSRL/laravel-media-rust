@@ -152,10 +152,16 @@ async fn a_jpeg_of_several_scans_is_stored_whole_and_what_follows_its_picture_is
             let stored = original(uploaded(&app, &arts, name, &sent).await).await;
             assert_eq!(stored, whole, "{name} with {} bytes after it", tail.len());
         }
-        // Cut short, it has no end to cut at: it is stored as it came, a picture as far as it goes.
-        let short = &whole[..whole.len() - 40];
-        let stored = original(uploaded(&app, &arts, name, short).await).await;
-        assert_eq!(stored, short, "{name}, cut short");
+        // Cut short, it has no end to cut at: it is refused, with the reason, and nothing of it
+        // is kept beside the pictures above.
+        let before = (rows("media_items").await, stored_files().await.len());
+        let said = refusal(&upload(&app, &arts, name, &whole[..whole.len() - 40]).await);
+        assert!(said.contains("is incomplete"), "{name}, cut short: {said}");
+        assert_eq!(
+            (rows("media_items").await, stored_files().await.len()),
+            before,
+            "{name}"
+        );
     }
     // A photo from a phone, with a film after it: neither the camera's record nor the film.
     let mut sent = files::jpeg_from_a_phone(320, 240, 6);
@@ -570,6 +576,67 @@ async fn a_gif_is_stored_to_its_end_and_no_further(app: Application) -> laravel:
             "{what}"
         );
     }
+
+    Ok(())
+}
+
+/// A PNG's colour profile is kept, as a browser draws the picture's colours by it, when it is
+/// of a profile's size: it is stored deflated, and one of a few hundred kilobytes can say it
+/// is hundreds of megabytes, which whoever opens the picture would then inflate. Such a
+/// profile is left out, and the picture is taken without it.
+#[laravel::test(app = queued)]
+async fn a_pngs_colour_profile_is_kept_when_it_is_of_a_profiles_size(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let plain = files::png(64, 64);
+
+    // A profile of two megabytes, as the largest that programs install are: kept, byte for byte.
+    let honest: Vec<u8> = (0..2 * 1024 * 1024u32).map(|byte| (byte % 251) as u8).collect();
+    let chunk = files::png_profile(&honest);
+    let sent = files::png_with_chunk(&plain, b"iCCP", &chunk);
+    let stored = original(uploaded(&app, &arts, "profile.png", &sent).await).await;
+    assert_eq!(stored, sent, "a picture with a profile of two megabytes");
+    assert!(stored.windows(chunk.len()).any(|window| window == &chunk[..]));
+
+    // Six hundred megabytes of nothing, said in six hundred kilobytes: the picture is taken,
+    // the chunk is not, and what is stored is the picture without it, byte for byte.
+    let deflated = files::deflated_zeros(600);
+    assert!(deflated.len() < 1024 * 1024, "{} bytes", deflated.len());
+    // Made as it is, three megabytes of it inflate to three megabytes, whole and with their sum.
+    let mut inflated = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::ZlibDecoder::new(&files::deflated_zeros(3)[..]),
+        &mut inflated,
+    )
+    .expect("deflated data that inflates");
+    assert!(inflated.len() == 3 * 1024 * 1024 && inflated.iter().all(|byte| *byte == 0));
+    let sent = files::png_with_chunk(&plain, b"iCCP", &[&b"x\0\0"[..], &deflated].concat());
+    let stored = original(uploaded(&app, &arts, "inflates.png", &sent).await).await;
+    assert_eq!(stored, plain, "a picture whose profile says it is 600 MB");
+    assert!(!files::holds(&stored, "iCCP"));
+    // One byte over the most: left out. And what is no deflated data at all, or says another
+    // method, or has no name: left out, with the picture taken.
+    let over: Vec<u8> = vec![7; 4 * 1024 * 1024 + 1];
+    let not_deflated = [&b"A profile\0\0"[..], &b"KEPT-COLOUR-PROFILE as it is"[..]].concat();
+    let mut another_method = files::png_profile(b"a profile");
+    another_method[10] = 1;
+    for (name, chunk) in [
+        ("over.png", files::png_profile(&over)),
+        ("plain.png", not_deflated),
+        ("method.png", another_method),
+        ("nameless.png", files::png_profile(b"a profile")[1..9].to_vec()),
+        ("empty.png", Vec::new()),
+    ] {
+        let sent = files::png_with_chunk(&plain, b"iCCP", &chunk);
+        let stored = original(uploaded(&app, &arts, name, &sent).await).await;
+        assert_eq!(stored, plain, "{name}");
+    }
+    // At exactly the most, it is kept.
+    let most: Vec<u8> = vec![7; 4 * 1024 * 1024];
+    let sent = files::png_with_chunk(&plain, b"iCCP", &files::png_profile(&most));
+    let stored = original(uploaded(&app, &arts, "most.png", &sent).await).await;
+    assert_eq!(stored, sent);
 
     Ok(())
 }

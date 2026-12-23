@@ -16,3 +16,7 @@ And the kinds of JPEG few programs write, from the same pattern:
   convert -colorspace CMYK -interlace JPEG       cmyk-progressive.jpg
 
 They are nobody's photographs and carry nothing but the picture.
+
+And one document of the older Word kind, a few words written by macOS's own converter:
+
+  textutil -convert doc words.txt                words.doc           (macOS 26, 19,456 bytes)

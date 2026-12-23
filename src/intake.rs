@@ -90,6 +90,8 @@ pub(crate) enum Refused {
     /// It is a picture that moves, and its frames together have more pixels than the library
     /// takes: so many frames.
     TooManyFrames(u32),
+    /// It is a JPEG whose end can't be found.
+    Unfinished,
 }
 
 /// A file's name as a message may say it: short, and with nothing in it that isn't printed.
@@ -169,6 +171,10 @@ impl Refused {
             Self::TooManyFrames(frames) => format!(
                 "{file} is too large a moving picture: its {frames} frames together may have at most {} megapixels.",
                 limits.max_pixels / 1_000_000
+            ),
+            Self::Unfinished => format!(
+                "{file} is incomplete: the end of the picture can't be found in it. Open it in a picture program, \
+                 save it again, and upload that."
             ),
         }
     }
@@ -267,6 +273,7 @@ pub(crate) fn look(path: &Path, sent: &str, limits: &Limits) -> Looked {
         Err(Unread::TooLarge) => return Ok(Err(Refused::TooManyPixels)),
         Err(Unread::TooMuchToDecode(decoded)) => return Ok(Err(Refused::TooMuchToDecode(decoded))),
         Err(Unread::TooManyFrames(frames)) => return Ok(Err(Refused::TooManyFrames(frames))),
+        Err(Unread::Unfinished) => return Ok(Err(Refused::Unfinished)),
     };
     // What comes out is still the picture its name says, and still within the limit.
     if seen.bytes.is_empty() || !named.kind.is(FileFormat::from_bytes(&seen.bytes)) {

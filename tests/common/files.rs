@@ -470,20 +470,26 @@ fn gif_frame_of_one_colour(pixels: u64) -> Vec<u8> {
 /// A GIF that moves: `frames` frames, each as large as its screen of `width` by `height` and
 /// of one colour. A megabyte holds sixty frames of twenty-five million pixels.
 pub fn gif_of_frames(width: u16, height: u16, frames: usize) -> Vec<u8> {
+    gif_whose_frames_say((width, height), (width, height), frames)
+}
+
+/// A GIF whose screen is `screen` and whose `frames` frames each say they are `frame`, wide by
+/// high: nothing in a GIF holds a frame to its screen.
+pub fn gif_whose_frames_say(screen: (u16, u16), frame: (u16, u16), frames: usize) -> Vec<u8> {
     let mut bytes = b"GIF89a".to_vec();
-    bytes.extend_from_slice(&width.to_le_bytes());
-    bytes.extend_from_slice(&height.to_le_bytes());
+    bytes.extend_from_slice(&screen.0.to_le_bytes());
+    bytes.extend_from_slice(&screen.1.to_le_bytes());
     // Two colours for everything: black and white.
     bytes.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff]);
     // It repeats for ever.
     bytes.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00");
-    let mut frame = b"\x21\xf9\x04\x00\x02\x00\x00\x00\x2c\x00\x00\x00\x00".to_vec();
-    frame.extend_from_slice(&width.to_le_bytes());
-    frame.extend_from_slice(&height.to_le_bytes());
-    frame.push(0);
-    frame.extend(gif_frame_of_one_colour(u64::from(width) * u64::from(height)));
+    let mut one = b"\x21\xf9\x04\x00\x02\x00\x00\x00\x2c\x00\x00\x00\x00".to_vec();
+    one.extend_from_slice(&frame.0.to_le_bytes());
+    one.extend_from_slice(&frame.1.to_le_bytes());
+    one.push(0);
+    one.extend(gif_frame_of_one_colour(u64::from(frame.0) * u64::from(frame.1)));
     for _ in 0..frames {
-        bytes.extend_from_slice(&frame);
+        bytes.extend_from_slice(&one);
     }
     bytes.push(0x3b);
 
@@ -492,6 +498,12 @@ pub fn gif_of_frames(width: u16, height: u16, frames: usize) -> Vec<u8> {
 
 /// A WebP that moves: `frames` frames, each the picture of `width` by `height`.
 pub fn webp_of_frames(width: u32, height: u32, frames: usize) -> Vec<u8> {
+    webp_whose_frames_say(width, height, (width, height), frames)
+}
+
+/// A WebP that moves, whose canvas is `width` by `height` and whose `frames` frames each say
+/// they are `says`, wide by high, whatever the picture inside them is.
+pub fn webp_whose_frames_say(width: u32, height: u32, says: (u32, u32), frames: usize) -> Vec<u8> {
     let still = WebP::from_bytes(Bytes::from(webp(width, height))).expect("a WebP");
     let mut picture = Vec::new();
     still.chunks()[0]
@@ -512,8 +524,8 @@ pub fn webp_of_frames(width: u32, height: u32, frames: usize) -> Vec<u8> {
     for _ in 0..frames {
         // Where the frame lies, how large it is, how long it is shown, and the frame itself.
         let mut frame = vec![0, 0, 0, 0, 0, 0];
-        frame.extend(three(width - 1));
-        frame.extend(three(height - 1));
+        frame.extend(three(says.0 - 1));
+        frame.extend(three(says.1 - 1));
         frame.extend(three(100));
         frame.push(0);
         frame.extend_from_slice(&picture);
@@ -665,4 +677,56 @@ pub fn jpeg_whose_height_comes_later() -> Vec<u8> {
     bytes.extend_from_slice(&[0xff, markers::DNL, 0, 4, height[0], height[1], 0xff, markers::EOI]);
 
     bytes
+}
+
+/// The class Word writes on the root entry of the compound files it makes, as the file holds
+/// it, and the one Windows' installer writes on a package of programs.
+pub const WORDS_CLASS: [u8; 16] = [0x06, 0x09, 0x02, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+pub const INSTALLERS_CLASS: [u8; 16] = [0x84, 0x10, 0x0c, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+
+/// `document`, a compound file, with `class` written on its root entry in place of its own:
+/// sixteen bytes, eighty bytes into the first entry of the directory, which the header says
+/// begins in which sector of 512 bytes.
+pub fn with_the_class(document: &[u8], class: [u8; 16]) -> Vec<u8> {
+    let mut bytes = document.to_vec();
+    let first = u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]) as usize;
+    let at = (first + 1) * 512 + 80;
+    bytes[at..at + 16].copy_from_slice(&class);
+
+    bytes
+}
+
+/// `megabytes` megabytes of zeros, deflated as a PNG's chunks hold deflated data: about a
+/// kilobyte for each megabyte.
+///
+/// One megabyte is deflated twice, with the deflater's work handed out after each. The second
+/// piece is a megabyte of zeros that follows zeros, so it is the same bytes however often it is
+/// said again; the end, and the sum of all that was said, are written after the last.
+pub fn deflated_zeros(megabytes: usize) -> Vec<u8> {
+    let megabyte = vec![0u8; 1024 * 1024];
+    let mut deflater = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    deflater.write_all(&megabyte).expect("deflated data");
+    deflater.flush().expect("deflated data");
+    let first = deflater.get_ref().len();
+    deflater.write_all(&megabyte).expect("deflated data");
+    deflater.flush().expect("deflated data");
+    let (first, again) = deflater.get_ref().split_at(first);
+    let mut deflated = first.to_vec();
+    for _ in 1..megabytes {
+        deflated.extend_from_slice(again);
+    }
+    // A last block that holds nothing, and the sum: of zeros it is one, and how many there were.
+    deflated.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    let sum = (((megabytes as u64 * 1024 * 1024) % 65521) as u32) << 16 | 1;
+    deflated.extend_from_slice(&sum.to_be_bytes());
+
+    deflated
+}
+
+/// A PNG's colour profile chunk: a name, a zero, the method, and `profile` deflated.
+pub fn png_profile(profile: &[u8]) -> Vec<u8> {
+    let mut deflater = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    deflater.write_all(profile).expect("a deflated profile");
+
+    [&b"A profile\0\0"[..], &deflater.finish().expect("a deflated profile")].concat()
 }

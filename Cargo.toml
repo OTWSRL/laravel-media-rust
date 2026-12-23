@@ -23,6 +23,9 @@ name = "otwdesign_media"
 # media library decides a stored file's type with. Its readers for ZIP and compound files tell
 # an office document from a plain archive, and those for MP4 and Matroska sound from film.
 file-format = { version = "0.29", features = ["reader-cfb", "reader-ebml", "reader-mp4", "reader-zip"] }
+# Inflates a PNG's colour profile into nothing, to learn how large it is before it is kept. The
+# inflater the PNG reader is built with, so naming it adds nothing to a build.
+flate2 = "1"
 # Walks a GIF's blocks without decoding its pictures. Already built for Spatie's conversions.
 gif = { version = "0.14", default-features = false, features = ["std"] }
 # Reads a picture's width, height and orientation from its header. Already built for Spatie's
