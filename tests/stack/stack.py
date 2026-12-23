@@ -1043,11 +1043,13 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
     turned_away = authors[len(at_once):len(at_once) + 20]
     holds(scenario, "of the twenty connections kept up, sixteen or more were turned away",
           turned_away.count(429) + turned_away.count(502) >= 16, str(count(turned_away)))
+    # How many were sent in the time is the machine's pace: 200 and more of the author's that kept
+    # coming and 20 to 22 of the editor's in most runs, 32 and 10 in one beside other work. A few
+    # of each are asked, so that a busy machine does not fail the test.
     holds(scenario, "the uploads that kept coming were each turned away",
-          len(coming) >= 20 and set(coming) <= {429, 502}, str(count(coming)))
-    # About one a second for half a minute; how many exactly is the machine's pace.
+          len(coming) >= 8 and set(coming) <= {429, 502}, str(count(coming)))
     holds(scenario, "the editor's uploads, sent as the page sends them, were each taken within its six tries",
-          len(editors) >= 10 and set(editors) == {201}, str(count(editors)))
+          len(editors) >= 4 and set(editors) == {201}, str(count(editors)))
     check(scenario, "how many web copies run afterwards", len(containers("web")), 2)
     check(scenario, "a visitor's page afterwards", call(client(), "GET", "/up").status, 200)
     for copy in copies:
