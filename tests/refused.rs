@@ -303,3 +303,43 @@ async fn a_file_that_is_two_things_at_once_is_refused_or_stored_as_the_picture_a
 
     Ok(())
 }
+
+/// The framework writes a form's files to the copy's temporary folder as they arrive. With the
+/// library installed, the one address that takes a file is the library's, and there only from
+/// someone who may upload: nobody else can have a copy store anything.
+#[laravel::test(app = queued)]
+async fn only_someone_who_may_upload_has_a_copy_take_a_file(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    people().await?;
+    let file = || laravel::http::client::Attachment::from_data(vec![b'a'; 200_000], "notes.pdf");
+
+    // A stranger: at the sign-in address, the form is given up at what a form's text needs;
+    // at the address for uploads, nothing of it is read.
+    app.post("/admin/login").attach("file", file()).await.assert_status(413);
+    app.post("/admin/login")
+        .header("sec-fetch-site", "cross-site")
+        .attach("file", file())
+        .await
+        .assert_status(413);
+    app.post("/admin/media/upload")
+        .attach("file", file())
+        .await
+        .assert_redirect_to("/admin/login");
+    // Someone signed in who may not upload, at either.
+    for name in ["Cy", "Sue"] {
+        let cookies = enter(&app, name).await;
+        app.post("/admin/media/upload")
+            .with_cookies_from(&cookies)
+            .attach("file", file())
+            .await
+            .assert_forbidden();
+        app.post("/admin/media/bulk")
+            .with_cookies_from(&cookies)
+            .attach("file", file())
+            .await
+            .assert_status(413);
+    }
+    assert_nothing_stored().await;
+
+    Ok(())
+}

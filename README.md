@@ -271,7 +271,9 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
 - **Each copy needs a temporary folder it can write** (`/tmp`, or `TMPDIR`): the framework writes each upload to a
   temporary file there as it arrives, and Spatie's library writes a second one while it adds a file that isn't a
   picture. Both are removed when the request ends. In a container whose own files can't be written, mount memory or
-  an empty volume there, with room for twice the largest file times the uploads in flight.
+  an empty volume there, with room for twice the largest file times the uploads in flight. Only someone who may
+  upload can have a copy write there: the admin reads a form with a file in it at the address for uploads alone,
+  and there only for someone who may add to the library.
 - **The admin's pages are told where pictures come from.** When the library's files are served from another site
   than the application (a bucket, a content delivery network), the package reads that address from the disk as the
   application starts and names it in the admin's content security policy, for pictures and for nothing else.

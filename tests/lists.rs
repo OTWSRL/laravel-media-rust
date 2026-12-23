@@ -205,11 +205,15 @@ async fn the_list_is_shown_a_page_at_a_time_and_a_file_is_on_one_page_only(app: 
         }
         // Files of one title stand in the order of their keys, turned round with the list: an
         // order a database doesn't choose by itself.
-        if query.contains("order=desc") {
+        if query.contains("orderby=title") {
+            let falling = query.contains("order=desc");
             let keys: Vec<i64> = seen.iter().map(|id| id.parse().unwrap()).collect();
-            let (first, second) = keys.split_at(45);
-            assert!(first.windows(2).all(|pair| pair[0] > pair[1]), "{query}: {first:?}");
-            assert!(second.windows(2).all(|pair| pair[0] > pair[1]), "{query}: {second:?}");
+            for half in keys.chunks(45) {
+                assert!(
+                    half.windows(2).all(|pair| (pair[0] > pair[1]) == falling),
+                    "{query}: {half:?}"
+                );
+            }
         }
         seen.sort();
         seen.dedup();
