@@ -380,6 +380,17 @@ def one_copy_is_stopped_and_the_other_goes_on(art):
     stopped = containers("web")[0]
     gone = address(stopped)
     docker("stop", "-t", "20", stopped)
+    # The load balancer learns that the copy is gone from a request it couldn't hand on, and
+    # hands a request for a page to the next copy. An upload is handed on as it arrives and
+    # can't be handed on twice, so the test waits until the load balancer has learnt it.
+    settled = 0
+    for _ in range(120):
+        answer = call(client(), "GET", "/up")
+        settled = settled + 1 if answer.status == 200 and answer.copy != gone else 0
+        if settled >= 10:
+            break
+        time.sleep(0.25)
+    holds(scenario, "the load balancer leaves the stopped copy out", settled >= 10)
     took = 0
     for number in range(6):
         answer = upload(art, f"After the stop {number}.png", png(200 + number, 200))

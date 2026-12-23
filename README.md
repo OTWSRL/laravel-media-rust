@@ -335,8 +335,9 @@ Spatie's own, which this package reads through Spatie's library:
 | `MEDIA_QUEUE` | `media` | The queue the sizes and the clean-ups are put on. |
 | `MEDIA_QUEUE_CONNECTION` | the application's | The queue connection. |
 
-An application whose largest file is over 16 MB also raises what stands in front of the application: a proxy's own
-limit on a request's size.
+An application that raises the largest file also raises what stands in front of the application, a proxy's own
+limit on a request's size, and the framework's `SERVER_BODY_TIMEOUT`: a request's body has sixty seconds to arrive
+unless that is set, which is ten megabytes at 1.4 megabits a second.
 
 ## What a request costs
 
