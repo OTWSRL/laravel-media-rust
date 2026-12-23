@@ -228,6 +228,8 @@ tidy_up() {
                 docker exec media-tests-minio-1 sh -c '
                     export MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000"
                     mc rm --quiet --recursive --force "store/media-stack/$1/" >/dev/null 2>&1 || true
+                    mc rm --quiet --recursive --force "store/media-stack/$1-settings/" >/dev/null 2>&1 || true
+                    mc rm --quiet --recursive --force "store/media-tests/$1-settings/" >/dev/null 2>&1 || true
                 ' sh "$run" || true
                 ;;
         esac

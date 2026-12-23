@@ -101,9 +101,12 @@ would be kept in no smaller size. The application doesn't start in that case, an
   dialog to choose a file or upload one, and puts the picture into the text with its alternative text, in the size
   and on the side chosen. Any other file goes in as a link.
 
+**Media Settings** in the menu, at `{admin}/media-settings`, for administrators: where the library keeps its files.
+See "Where the files are kept" below.
+
 ## Roles and capabilities
 
-`admin:install` creates three capabilities. They are Spatie permissions: the Roles screen and Spatie decide who holds
+`admin:install` creates four capabilities. They are Spatie permissions: the Roles screen and Spatie decide who holds
 what afterwards.
 
 | Capability | Lets a person | Starts with |
@@ -111,6 +114,7 @@ what afterwards.
 | `upload_files` | see the library, add files, and edit and delete the files they uploaded themselves | Administrator, Editor, Author |
 | `edit_others_media` | edit the details of files someone else uploaded | Administrator, Editor |
 | `delete_others_media` | delete files someone else uploaded | Administrator, Editor |
+| `manage_media_settings` | see and change where the library keeps its files: add a bucket and its keys, and choose where new files go | Administrator |
 
 `upload_files` is WordPress's own. WordPress then asks its capabilities for posts when a file is someone else's; this
 package can't lean on a package for posts being installed, so it brings the two others.
@@ -456,6 +460,90 @@ What several copies cost, as Spatie's library works:
 - A copy that dies between writing a file to the store and recording it leaves a file nothing points to. Spatie's
   `media-library:clean` finds such files; it asks for every writer to be stopped while it runs.
 
+## Where the files are kept
+
+A new installation keeps its files where the environment says (`MEDIA_DISK` and the framework's `AWS_…`), and goes
+on doing so until an administrator chooses a place on the **Media Settings** screen. From then on the screen
+decides, in every copy of the application and in every worker at once: what was chosen is in the database, each
+request and each job reads it there, and nothing of it is kept in a file or in a process.
+
+The screen is a list of places:
+
+- **As the server is set up**: the disk the environment names.
+- **This server's disk**: the framework's `public` disk.
+- **Each bucket that was added**, with its folder, the address its files are served from, and how many files it holds.
+
+The list says which place new files go to and since when. Under each row: **Store new files here**, **Test
+connection**, and **Remove** for a bucket that holds no file. To go back to what the environment says, choose
+"Store new files here" on the first row.
+
+**Add New** adds a bucket: the service (Amazon S3, or another service that speaks S3), the bucket, the region, the
+service's address for one that isn't Amazon's, whether the bucket is part of the path, a folder inside the bucket,
+the public address (what browsers load the bucket from when it isn't the bucket's own, such as a content delivery
+network; the folder is added to it), the access key ID and the secret access key.
+
+- **A bucket is saved only when a test of exactly what is being saved passes.** A small file is written under the
+  folder with the keys, read back with them, read once more with no key at the address browsers will load it from,
+  and deleted. The form says which step failed, in its own words; nothing the service answered is shown. So a
+  bucket whose files not everyone can read is not saved: the library's pictures would not show. "Test connection"
+  runs the same test for a saved bucket, and so does "Store new files here" before it chooses one.
+- **The keys are kept encrypted with the application's key** (`APP_KEY`), by the framework's own encryption, bound
+  to the bucket they were saved for. The secret is never sent to a browser again: the form shows that a key is
+  saved, by the last four characters of its ID, and leaving both boxes empty keeps it. Neither is written to the log.
+- **When `APP_KEY` changes, the saved keys can't be read** (unless the old key is in the framework's
+  `APP_PREVIOUS_KEYS`). The screen says so and asks for them again. Until then the files of that bucket are still
+  listed and served, since an address needs no key; an upload to it is refused with that reason, and a deleted
+  file's removal from it fails and stays in `failed_jobs`.
+- **Each file stays where it was stored.** Choosing another place changes where new files go and moves nothing.
+  Each item records the place that holds its file, and Spatie's library records the file under a disk named for
+  that place (`media-storage-7`), through its own `DiskProvider`: no row of Spatie's is written by hand. A place
+  that holds files can't be removed, and which bucket a place is can't be changed on its form: another bucket is
+  another place. Its keys, its public address and how it is addressed can.
+- **The screen asks for the password again**, as Users and Roles do, and every change is a line in the log: who,
+  which place, and the address its files are served from.
+- **Without the framework's `s3` feature** in the application's build, the screen says that buckets are not
+  supported, and only the two disks can be chosen.
+- **An application with a `DiskProvider` of its own** for Spatie's library hands it to the package
+  (`service_provider().disk_provider(..)`): a media library has one, and the package's stands in front, asking the
+  application's about every disk that isn't one of the screen's places. With a provider set, Spatie's `response()`
+  and `attachment()` answer with an error and say to use `response_async()` and `attachment_async()`.
+
+### The address a bucket is reached at
+
+Whoever may type an address the server connects to can aim the server at whatever it can reach: itself, the network
+behind it, the address a cloud hands a machine its credentials at. So:
+
+- A service's address and a public address are **`https`, on the port `https` has, with a host written as a name**
+  of at least two parts: no number, no `localhost`, no user, no `?`. A bucket's name is letters, digits and hyphens
+  (a dot only where the bucket is part of the path), since it is put in front of the host's name.
+- **Every address the name stands for has to be the public internet's**, judged by what is known to be public:
+  not this machine, a private or shared network, a link-local address (where clouds answer a machine's own
+  questions), a documentation or relay range, or an IPv4 address written as an IPv6 one. `MEDIA_STORAGE_INSIDE`
+  adds networks of your own that lie in public space.
+- It is looked up **when a bucket is tested and saved, before each upload, before a deleted file is removed by the
+  request itself, and in each job of a worker.** The test's read of the public address connects to the very
+  addresses that were judged, follows no redirect, waits eight seconds at most and reads no more than the file is
+  long.
+- **What this does not hold.** The framework's storage client looks a name up itself each time it connects, and
+  takes no address from the package. A name that leads outside when the package asks and inside a moment later is
+  connected to. What stands in the way then is `https`: the client checks the certificate for the name, and
+  something inside that has no certificate for it is sent nothing and read from never. The client reads a
+  service's answer whole, bounded by time (two minutes an attempt) and not by size; a file read back for a
+  picture's sizes is bounded by the largest file. Keep the capability with people you would give the bucket to.
+- **A service inside your own network**, such as a MinIO beside the application, is named by whoever runs the
+  application, in the environment: `MEDIA_STORAGE_TRUSTED=http://minio:9000`. An administrator can then use
+  exactly that scheme, host and port as a service's address or a public address, and nothing else inside.
+
+### The admin's pages and a bucket added while the application runs
+
+The admin's content security policy names each saved bucket's address for pictures, as it names the environment's
+(see above). It is named when the application starts, from the database, and again by the request that saves or
+first reads a new one, at the cost of a look at a list: a page that shows no file runs no query for it. A page a
+browser has already loaded keeps the policy it was loaded with, so the admin answers the visit that saves a bucket
+with a full load of the next page. **Anyone else who has the admin open loads a page again to see pictures from a
+bucket that was added meanwhile**, and so does someone whose page came from a copy that had not read the new
+bucket yet.
+
 ## The editor
 
 A screen with a formatted text gets an "Add Media" button when the person may see the library. What the dialog puts
@@ -499,13 +587,15 @@ over `media_items`; the file belongs to Spatie's library, under the owner kind `
 | `MEDIA_MAX_PIXELS` | `40000000` | The most pixels a picture may have. |
 | `MEDIA_IMAGEMAGICK` | `false` | Whether the worker has ImageMagick 7, so that a GIF and a WebP get sizes too. |
 | `MEDIA_TIMEZONE` | `UTC` | The time zone the "All dates" filter counts months in, and dates are shown in. |
+| `MEDIA_STORAGE_TRUSTED` | none | Services inside your own network that a bucket may be on, with commas between them: `http://minio:9000`. See "Where the files are kept". |
+| `MEDIA_STORAGE_INSIDE` | none | Networks of your own that lie in public address space, with commas between them: `203.0.113.0/24`. A bucket's address that leads into one is refused. |
 
 Spatie's own, which this package reads through Spatie's library:
 
 | Variable | Default | What it sets |
 | --- | --- | --- |
-| `MEDIA_DISK` | `public` | The disk the files are kept on. |
-| `MEDIA_CONVERSIONS_DISK` | the same | Another disk for the sizes. |
+| `MEDIA_DISK` | `public` | The disk the files are kept on, until an administrator chooses another place on the Media Settings screen. |
+| `MEDIA_CONVERSIONS_DISK` | the same | Another disk for the sizes, under the same condition. |
 | `MEDIA_MAX_FILE_SIZE` | `10485760` | The largest file taken, in bytes. A picture is held in memory twice over while it is uploaded, and once, decoded, while a size is made of it. |
 | `MEDIA_QUEUE` | `media` | The queue the removals of deleted files are put on. The sizes wait on `media-sizes`. |
 | `MEDIA_QUEUE_CONNECTION` | the application's | The queue connection. |
@@ -583,18 +673,26 @@ The admin's own two queries come first on every page: the signed-in user, and ev
 | The library as a table | 6 |
 | The upload screen | 2 |
 | A file's own screen | 5 |
-| An upload | 11, and what the queue writes for each size |
+| An upload | 12, and what the queue writes for each size |
 | A refused upload | 4 |
 | A save | 9, and 4 more when the title changed |
 | Deleting one file | 11, and 3 more for each further file, and what the queue writes for each |
+| The Media Settings screen | 4: the saved places, and how many files each holds |
+| A bucket's form there | 3, and 2 for the form of a new one |
 
 The three of a grid page are: the counts behind the two filters and the total, grouped by the database and answered
 from one index; the page of items; and their media, from Spatie's table, in one query for the page. The table adds
 one for the names of the uploaders. None grows with the number of files, and `tests/queries.rs` holds each to its
-number. On MySQL, which can't hand back a row it wrote, an upload is two more. An upload's eleven are two more
-than a page's would be: the admin asks who is sending once more when the upload's body has arrived. Where sessions
+number. On MySQL, which can't hand back a row it wrote, an upload is two more. Two of an upload's twelve are the
+admin asking who is sending once more when the upload's body has arrived, and one is the saved places, read to
+learn where the file goes. Where sessions
 are kept in the database or in files, each look at who is asking before a change also asks whether the session is
 still stored: one query more for a save and for a deletion, two for an upload.
+
+**The places an administrator saved are one query, and only where files are used.** A page of the library that
+shows a file kept in one of them reads them once, and so does a worker's job on such a file; an upload reads them
+once in any case. A page that shows only files of the environment's disk reads none, and no other page of the admin
+or of the site reads any (`tests/storage.rs` holds each).
 
 **What it adds to a build.** Measured on an application with the admin alone, built for release from nothing on an
 M2 Max with three jobs and other work running beside it: the package and what it brings (Spatie's library, the
@@ -609,12 +707,14 @@ exactly one media: the lists never read Spatie's column to search or sort, and a
 
 Nothing a browser receives, a database keeps or a store holds names the company: the table is `media_items`, the
 capabilities are WordPress's words, the owner kind is `media_item`, and a stored file's name is its own.
-`tests/white_label.rs` holds it.
+The table of the saved places is `media_storage`, and a file kept in one is recorded under `media-storage-` and the
+place's number. `tests/white_label.rs` holds it.
 
 ## Not in this version
 
 A featured image on a post, cropping and rotating, replacing a file, galleries, players for sound and film, and
-attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash.
+attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash. Changing where
+new files are kept moves no file: a tool that copies the library's files to the new place is the next version's.
 
 ## Developing
 

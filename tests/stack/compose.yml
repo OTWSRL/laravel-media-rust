@@ -74,6 +74,9 @@ x-copy: &copy
     AWS_PREFIX: ${MEDIA_STACK_RUN}/
     AWS_ACCESS_KEY_ID: ${MEDIA_TEST_STORE_KEY:?test-all.sh sets this}
     AWS_SECRET_ACCESS_KEY: ${MEDIA_TEST_STORE_SECRET:?test-all.sh sets this}
+    # The store is a service of this stack's own network, over http: named here, an
+    # administrator may add a bucket of it on the Media Settings screen, and nothing else inside.
+    MEDIA_STORAGE_TRUSTED: http://minio:9000
 
 services:
   # Run once, before anything serves: the tables, then the roles and the capabilities.
@@ -130,6 +133,9 @@ services:
       servers:
         # The one address the copies believe about visitors: TRUSTED_PROXIES above.
         ipv4_address: 172.31.96.10
+        # A second name for this address that reads like one of the internet's: what an
+        # administrator may try as a bucket's service, and what is refused when it is looked up.
+        aliases: [storage.inside.example]
     labels:
       media-tests.run: ${MEDIA_STACK_RUN}
 

@@ -249,3 +249,57 @@ test('whoever may not upload has no library, and an author\'s file is their own'
         await theirs.context().close();
     }
 });
+
+test('an administrator chooses where new files are kept, and a bucket whose address leads inside is not saved', async ({ page, browser }) => {
+    const problems = problemsOf(page);
+    await signIn(page, 'admin@example.test');
+    await page.getByRole('link', { name: 'Media Settings' }).click();
+    await expect(page.getByRole('heading', { name: 'Media Settings', level: 1 })).toBeVisible();
+
+    // The list says where new files go: on a new site, where the server's environment says.
+    const environment = page.getByRole('row', { name: /As the server is set up/ });
+    const disk = page.getByRole('row', { name: /This server's disk/ });
+    await expect(environment).toContainText('Stored here');
+    await expect(disk).not.toContainText('Stored here');
+
+    // This server's disk is chosen, a file is uploaded, and the environment is chosen again.
+    await disk.hover();
+    await disk.getByRole('button', { name: 'Store new files here' }).click();
+    await expect(page.getByText('New files are stored there from now on.')).toBeVisible();
+    await expect(disk).toContainText('Stored here since');
+    await expect(environment).not.toContainText('Stored here');
+    await upload(page, [{ name: `kept-${run}.png`, buffer: png(60, 60) }]);
+    await page.goto('/admin/media-settings');
+    await expect(disk.getByRole('cell').nth(3)).toHaveText('1');
+    await environment.hover();
+    await environment.getByRole('button', { name: 'Store new files here' }).click();
+    await expect(environment).toContainText('Stored here');
+    await expect(disk).not.toContainText('Stored here since');
+
+    // A bucket's form: the keys are typed into boxes that show nothing, and an address that
+    // leads to a machine's own service is refused in words, with nothing saved and nothing
+    // that was typed into those boxes sent back.
+    await page.getByRole('link', { name: 'Add New' }).click();
+    await expect(page.getByRole('heading', { name: 'Add New Storage', level: 1 })).toBeVisible();
+    await page.getByLabel('Service').selectOption('other');
+    await page.getByLabel('Bucket').fill('some-bucket');
+    await page.getByLabel('Address', { exact: true }).fill('https://169.254.169.254');
+    await expect(page.getByLabel('Secret access key')).toHaveAttribute('type', 'password');
+    await expect(page.getByLabel('Access key ID')).toHaveAttribute('type', 'password');
+    await page.getByLabel('Access key ID').fill('AKIAEXAMPLEKEY');
+    await page.getByLabel('Secret access key').fill('a-secret-nobody-has');
+    await page.getByRole('button', { name: 'Add New Storage' }).click();
+    await expect(page.getByText('It has to name its host by a name')).toBeVisible();
+    await expect(page.getByLabel('Secret access key')).toHaveValue('');
+    expect(await page.content()).not.toContain('a-secret-nobody-has');
+    await page.goto('/admin/media-settings');
+    await expect(page.locator('tbody tr')).toHaveCount(2);
+
+    // An editor has no such screen.
+    const eves = await pageOf(browser, 'editor@example.test');
+    await expect(eves.getByRole('link', { name: 'Media Settings' })).toHaveCount(0);
+    expect((await eves.goto('/admin/media-settings'))?.status()).toBe(403);
+    await eves.context().close();
+
+    expect(problems.filter((problem) => !problem.includes('422') && !problem.includes('403'))).toEqual([]);
+});

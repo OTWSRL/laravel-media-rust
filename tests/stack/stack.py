@@ -1289,6 +1289,131 @@ def a_deleted_file_does_not_wait_behind_pictures(art):
     check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
 
 
+def files_under(bucket, folder):
+    """How many files a folder of a bucket holds, asked of the store itself."""
+    listed = docker("exec", "media-tests-minio-1", "sh", "-c",
+                    'MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000" '
+                    'mc ls --recursive "store/$1/$2/" 2>/dev/null | wc -l', "sh", bucket, folder)
+    return int(listed.stdout.strip() or 0)
+
+
+def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follow_at_once(art):
+    """Media Settings: a bucket saved through one copy is where the other copy stores the next
+    upload and where the worker makes its sizes; a file stays where it was stored when new
+    files go to a second bucket; and the keys are in no container's log."""
+    scenario = "media settings"
+    key, secret = os.environ.get("MEDIA_TEST_STORE_KEY", ""), os.environ.get("MEDIA_TEST_STORE_SECRET", "")
+    if not key or not secret:
+        wrong.append(f"{scenario}: the store's key and secret are not in the environment")
+        return
+    # Inside the stack the store is `minio:9000`: whoever runs it named that service as their
+    # own (MEDIA_STORAGE_TRUSTED). This machine reaches the same store on its own port.
+    inside, folder, since = "http://minio:9000", f"{RUN}-settings", int(time.time())
+    here = lambda address: address.replace(inside, STORE)
+
+    def bucket(name, endpoint=inside, public="", typed_key=key, typed_secret=secret):
+        return {"values[service]": "other", "values[bucket]": name, "values[region]": "",
+                "values[endpoint]": endpoint, "values[path_style]": "1", "values[folder]": folder,
+                "values[public_url]": public, "values[key_id]": json.dumps(typed_key),
+                "values[secret]": json.dumps(typed_secret), "values[use_now]": "1"}
+
+    def said(session, path="/admin/media-settings/new", at=None):
+        props = call(session, "GET", path, inertia=True, at=at).props()
+        return json.dumps(props.get("errors")) + json.dumps(props["admin"].get("notice"))
+
+    # Who is not an administrator reaches nothing of it, at either copy.
+    for copy in COPIES:
+        check(scenario, f"an author's look at the screen at {copy}",
+              call(art, "GET", "/admin/media-settings", inertia=True, at=copy).status, 403)
+        check(scenario, f"an author's bucket at {copy}",
+              call(art, "POST", "/admin/media-settings", bucket("media-tests"), at=copy).status, 403)
+    ada = sign_in("admin@example.test")
+
+    # A name that is written as one of the internet's and leads into the stack's own network
+    # (the load balancer's, by its other name there) is refused when it is looked up.
+    refused = call(ada, "POST", "/admin/media-settings", bucket("media-tests", endpoint="https://storage.inside.example"),
+                   at=COPIES[0])
+    holds(scenario, "a name that leads inside is refused in those words",
+          "leads to this server's own machine or network" in said(ada, at=COPIES[0]), said(ada, at=COPIES[0])[:300])
+    # So is the store by its address, and by a service nobody named.
+    for endpoint, words in (("http://172.31.96.10", "has to begin with https://"),
+                            ("https://172.31.96.10", "by a name"),
+                            ("http://minio:9001", "has to begin with https://"),
+                            ("https://minio", "by a name")):
+        call(ada, "POST", "/admin/media-settings", bucket("media-tests", endpoint=endpoint), at=COPIES[0])
+        holds(scenario, f"{endpoint} is refused", words in said(ada, at=COPIES[0]), said(ada, at=COPIES[0])[:300])
+    # A wrong secret is not saved.
+    call(ada, "POST", "/admin/media-settings", bucket("media-tests", typed_secret="not-the-secret-at-all"), at=COPIES[0])
+    holds(scenario, "a wrong secret fails the test's first step", "failed at its first step" in said(ada, at=COPIES[0]))
+    check(scenario, "places saved by refused forms", sql("select count(*) from media_storage"), "0")
+
+    # The first bucket, saved through the first copy by the admin's own page.
+    saved = call(ada, "POST", "/admin/media-settings", bucket("media-tests"), inertia=True, at=COPIES[0])
+    check(scenario, "the answer that saved a bucket", (saved.status, saved.location.startswith("/admin/media-settings")),
+          (409, True))
+    first = sql("select id from media_storage where bucket = 'media-tests'")
+    first_folder = f"{inside}/media-tests/{folder}/"
+    holds(scenario, "the saving copy's policy names the bucket's folder at once",
+          first_folder in saved.headers.get("Content-Security-Policy", ""))
+    check(scenario, "test files left in the first bucket", files_under("media-tests", folder), 0)
+
+    # At once, the OTHER copy stores the next upload there, and the worker makes its sizes there.
+    taken = upload(art, "settings-first.png", png(500, 400), at=COPIES[1])
+    check(scenario, "an upload through the other copy", taken.status, 201)
+    first_file = taken.json()["row"]["file"]["url"] if taken.status == 201 else ""
+    holds(scenario, "it is stored in the bucket that was just saved", first_file.startswith(first_folder), first_file)
+    first_item = taken.json()["row"]["id"] if taken.status == 201 else "0"
+    check(scenario, "the item says which place holds it",
+          sql(f"select storage from media_items where id = {int(first_item)}"), first)
+    until("the worker makes the sizes in the first bucket", lambda: files_under("media-tests", folder) == 3)
+    check(scenario, "the file as anyone fetches it", fetched(here(first_file))[0], 200)
+    # The copy that only stored a file there names the folder in its policy too.
+    for copy in COPIES:
+        policy = call(ada, "GET", "/admin", inertia=True, at=copy).headers.get("Content-Security-Policy", "")
+        holds(scenario, f"the copy at {copy} lets pictures come from the first bucket", first_folder in policy, policy)
+
+    # The second bucket, saved through the second copy: the first copy stores the next upload there.
+    call(ada, "POST", "/admin/media-settings", bucket("media-stack"), inertia=True, at=COPIES[1])
+    second = sql("select id from media_storage where bucket = 'media-stack'")
+    taken = upload(art, "settings-second.png", png(500, 400), at=COPIES[0])
+    second_file = taken.json()["row"]["file"]["url"] if taken.status == 201 else ""
+    holds(scenario, "the next upload, through the first copy, is in the second bucket",
+          second_file.startswith(f"{inside}/media-stack/{folder}/"), second_file)
+    until("the worker makes the sizes in the second bucket", lambda: files_under("media-stack", folder) == 3)
+    check(scenario, "the first bucket still holds its file and its sizes", files_under("media-tests", folder), 3)
+    check(scenario, "the first file is still served", fetched(here(first_file))[0], 200)
+    listed = {row["cells"]["title"]: row["file"]["url"] for row in rows_of(art, "?s=settings-")}
+    check(scenario, "both are listed where they are", (listed.get("settings-first"), listed.get("settings-second")),
+          (first_file, second_file))
+    check(scenario, "how many places take new files", sql("select count(*) from media_storage where current"), "1")
+    places = {row["id"]: row["cells"] for row in call(ada, "GET", "/admin/media-settings", inertia=True).props()["rows"]}
+    check(scenario, "the screen counts one file in each bucket",
+          (places.get(first, {}).get("files"), places.get(second, {}).get("files")), ("1", "1"))
+
+    # A file deleted from the library goes from the bucket that holds it.
+    call(ada, "POST", "/admin/media/bulk", {"action": "delete", "ids[]": [first_item]})
+    until("the worker removes the deleted file from the first bucket", lambda: files_under("media-tests", folder) == 0)
+    check(scenario, "the second bucket keeps its own", files_under("media-stack", folder), 3)
+
+    # Back to what the environment says: the next upload is in the run's own folder again.
+    back = call(ada, "POST", "/admin/media-settings/bulk", {"action": "use", "ids[]": ["environment"]}, at=COPIES[0])
+    check(scenario, "choosing the environment again", back.status in (302, 303), True)
+    taken = upload(art, "settings-environment.png", png(20, 16), at=COPIES[1])
+    last_file = taken.json()["row"]["file"]["url"] if taken.status == 201 else ""
+    holds(scenario, "the next upload is where the environment says", last_file.startswith(FOLDER), last_file)
+
+    # Neither the secret nor a typed wrong one is in any container's log, and the log says what was done.
+    everything = "".join(logged(container, since) for container in containers("web") + containers("worker"))
+    holds(scenario, "the log says a storage was added", "a storage was added" in everything)
+    holds(scenario, "the store's secret is in no log", secret not in everything)
+    holds(scenario, "a typed secret is in no log", "not-the-secret-at-all" not in everything)
+
+    # What the scenario stored is removed again, through the library.
+    left = [row["id"] for row in rows_of(art, "?s=settings-")]
+    call(ada, "POST", "/admin/media/bulk", {"action": "delete", "ids[]": left})
+    until("the worker removes the scenario's files", lambda: files_under("media-stack", folder) == 0)
+
+
 def main():
     passwords_are_stored_at_the_cost_the_framework_sets()
     the_copies_know_who_a_visitor_is()
@@ -1311,6 +1436,7 @@ def main():
     a_deleted_file_does_not_wait_behind_pictures(art)
     a_copy_keeps_nothing()
     a_deleted_file_goes_from_the_store(art, first[:3])
+    an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follow_at_once(art)
     one_copy_is_stopped_and_the_other_goes_on(art)
 
     if wrong:

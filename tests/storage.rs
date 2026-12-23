@@ -537,6 +537,7 @@ async fn a_bucket_is_saved_only_when_the_test_of_exactly_what_is_saved_passes(ap
     if !stored() {
         return Ok(());
     }
+    let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
     let (key, secret) = key_and_secret().expect("the store's key");
@@ -647,6 +648,7 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
     if !stored() {
         return Ok(());
     }
+    let _disk = laravel::storage::fake("public")?;
     keep_the_log();
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
@@ -750,6 +752,7 @@ async fn keys_saved_under_another_application_key_are_said_to_be_unreadable_and_
     if !stored() {
         return Ok(());
     }
+    let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     account_as("Art", "author").await?;
     let adas = enter(&app, "Ada").await;
@@ -1009,6 +1012,7 @@ async fn a_worker_makes_the_sizes_in_the_place_the_picture_was_stored_in_and_rea
     if !stored() {
         return Ok(());
     }
+    let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
     let (first_folder, second_folder) = (folder(), folder());
@@ -1131,6 +1135,7 @@ async fn the_admins_pages_may_load_pictures_from_a_bucket_from_the_answer_that_s
     if !stored() {
         return Ok(());
     }
+    let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
     let (key, secret) = key_and_secret().expect("the store's key");
@@ -1189,6 +1194,8 @@ async fn the_admins_pages_may_load_pictures_from_a_bucket_from_the_answer_that_s
 struct StandIn {
     port: u16,
     asked: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many bytes of answers were taken from it.
+    sent: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 fn stand_in(endless: bool) -> StandIn {
@@ -1198,11 +1205,13 @@ fn stand_in(endless: bool) -> StandIn {
     let port = listener.local_addr().expect("the port").port();
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&asked);
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let taken = Arc::clone(&sent);
     let store = store();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let (counted, store) = (Arc::clone(&counted), store.clone());
+            let (counted, taken, store) = (Arc::clone(&counted), Arc::clone(&taken), store.clone());
             std::thread::spawn(move || {
                 let mut request = [0_u8; 2048];
                 let read = stream.read(&mut request).unwrap_or(0);
@@ -1216,6 +1225,7 @@ fn stand_in(endless: bool) -> StandIn {
                         if stream.write_all(&chunk).is_err() {
                             break;
                         }
+                        taken.fetch_add(chunk.len(), Ordering::SeqCst);
                     }
                 } else {
                     let _ = stream.write_all(
@@ -1227,7 +1237,7 @@ fn stand_in(endless: bool) -> StandIn {
         }
     });
 
-    StandIn { port, asked }
+    StandIn { port, asked, sent }
 }
 
 static REDIRECTS: std::sync::OnceLock<StandIn> = std::sync::OnceLock::new();
@@ -1249,6 +1259,7 @@ async fn a_public_address_that_answers_with_a_redirect_is_not_followed(app: Appl
     if !stored() {
         return Ok(());
     }
+    let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
     let (key, secret) = key_and_secret().expect("the store's key");
@@ -1285,6 +1296,7 @@ async fn an_answer_longer_than_the_test_file_is_not_read_to_its_end(app: Applica
     if !stored() {
         return Ok(());
     }
+    let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
     let (key, secret) = key_and_secret().expect("the store's key");
@@ -1294,14 +1306,65 @@ async fn an_answer_longer_than_the_test_file_is_not_read_to_its_end(app: Applica
     // 800 MB are on offer. The test reads a little more than the file is long and stops.
     let mut form = bucket_form(FIRST, &folder, &key, &secret);
     form[6].1 = format!("http://127.0.0.1:{}/{FIRST}", never_ends.port);
-    let began = std::time::Instant::now();
     let refused = add(&app, &adas, &form).await;
-    let took = began.elapsed();
     let said = told(&app, &refused, "/admin/media-settings/new").await;
     assert!(said.contains("failed at its third step"), "{said}");
-    assert!(took < std::time::Duration::from_secs(4), "it read for {took:?}");
+    // What was taken from the address is what lay in the connection's buffers, not the answer.
+    let taken = never_ends.sent.load(Ordering::SeqCst);
+    assert!(
+        taken < 16 * 1024 * 1024,
+        "{taken} bytes were read of an answer that never ends"
+    );
     assert_eq!(rows("media_storage").await, 0);
     assert_eq!(in_the_bucket(FIRST, &folder).await, Vec::<String>::new());
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_copy_that_did_not_save_a_bucket_names_it_when_it_first_reads_the_places(
+    app: Application,
+) -> laravel::Result<()> {
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let policy = |answer: &TestResponse| answer.header("content-security-policy").unwrap_or_default().to_owned();
+    let before = visit(&app, &adas, "/admin/media-settings").await;
+    before.assert_ok();
+    assert!(!policy(&before).contains("cdn.example.com"), "{}", policy(&before));
+
+    // A bucket as another copy of the application saved it: a row this process never wrote.
+    let now = laravel::now().timestamp();
+    db::table("media_storage")
+        .insert(db::values! {
+            kind: "bucket",
+            service: "other",
+            bucket: "files",
+            region: "us-east-1",
+            endpoint: "https://storage.example.com",
+            path_style: true,
+            folder: "site",
+            public_url: "https://cdn.example.com",
+            served_from: "https://cdn.example.com/site/",
+            keys: "written by another copy",
+            current: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+    // A page that reads no place says nothing of it, and costs nothing for it.
+    let elsewhere = visit(&app, &adas, "/admin").await;
+    assert!(!policy(&elsewhere).contains("cdn.example.com"));
+    // The first page that reads the places names it, and is loaded afresh; every answer after
+    // that names it.
+    let first = visit(&app, &adas, "/admin/media-settings").await;
+    assert_eq!(first.status().as_u16(), 409);
+    assert_eq!(first.header("x-inertia-location"), Some("/admin/media-settings"));
+    let named = "img-src 'self' data: https://cdn.example.com/site/;";
+    assert!(policy(&first).contains(named), "{}", policy(&first));
+    let again = visit(&app, &adas, "/admin/media-settings").await;
+    again.assert_ok();
+    assert!(policy(&again).contains(named));
+    assert!(policy(&visit(&app, &adas, "/admin").await).contains(named));
 
     Ok(())
 }

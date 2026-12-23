@@ -50,6 +50,7 @@ const PUBLIC_URL: &str = "public_url";
 const KEY_ID: &str = "key_id";
 const SECRET: &str = "secret";
 const USE_NOW: &str = "use_now";
+const ABOUT: &str = "about";
 
 /// The region a service that names none is signed for.
 const NO_REGION: &str = "us-east-1";
@@ -395,8 +396,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                 .cell("folder", "")
                 .cell("served", "")
                 .cell("files", files(None))
-                .cell("new", takes_new_files(places.current().is_none(), None, &zone))
-                .locked(),
+                .cell("new", takes_new_files(places.current().is_none(), None, &zone)),
             Row::new(THIS_SERVER)
                 .cell("place", "This server's disk")
                 .cell("folder", "")
@@ -409,8 +409,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                         this_server.and_then(|place| place.since),
                         &zone,
                     ),
-                )
-                .locked(),
+                ),
         ];
         for place in places.rows().iter().filter(|place| place.is_bucket()) {
             let name = if place.opened().is_some() {
@@ -433,6 +432,14 @@ impl<U: AdminUser> Resource for Storage<U> {
     }
 
     async fn fields(&self, _: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
+        // The two places that are no bucket have nothing to fill in: their screen says what
+        // they are, and carries "Store new files here" beside its button.
+        if matches!(id, Some(ENVIRONMENT | THIS_SERVER)) {
+            return Ok(vec![Field::text(ABOUT, "Storage").disabled().max(255).help(
+                "Nothing is set here. Choose \"Store new files here\" to keep new files in this place. Files \
+                 already in the library stay where they are.",
+            )]);
+        }
         let saved = match id.and_then(key) {
             Some(id) => places().await?.find(id).filter(|place| place.is_bucket()).cloned(),
             None => None,
@@ -499,6 +506,16 @@ impl<U: AdminUser> Resource for Storage<U> {
     }
 
     async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        let about = |about: String| Ok(Some(Values::from([(ABOUT.to_owned(), about)])));
+        match id {
+            ENVIRONMENT => {
+                let library = laravel::resolve::<MediaLibrary>().await?;
+
+                return about(format!("As the server is set up (the disk `{}`)", library.config.disk));
+            }
+            THIS_SERVER => return about("This server's disk".to_owned()),
+            _ => {}
+        }
         let Some(id) = key(id) else {
             return Ok(None);
         };
@@ -619,6 +636,10 @@ impl<U: AdminUser> Resource for Storage<U> {
         id: &str,
         values: &Values,
     ) -> laravel::Result<Option<Result<(), Invalid>>> {
+        // Nothing of the two places that are no bucket can be saved: their form has no box.
+        if matches!(id, ENVIRONMENT | THIS_SERVER) {
+            return Ok(Some(Ok(())));
+        }
         let Some(id) = key(id) else {
             return Ok(None);
         };
