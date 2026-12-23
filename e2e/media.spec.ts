@@ -262,10 +262,23 @@ test('an administrator chooses where new files are kept, and a bucket whose addr
     await expect(environment).toContainText('Stored here');
     await expect(disk).not.toContainText('Stored here');
 
-    // This server's disk is chosen, a file is uploaded, and the environment is chosen again.
+    // This server's disk is not chosen by a click in the list: that says where it is chosen.
     await disk.hover();
     await disk.getByRole('button', { name: 'Store new files here' }).click();
-    await expect(page.getByText('New files are stored there from now on.')).toBeVisible();
+    await expect(page.getByText("This server's disk is chosen on its own screen")).toBeVisible();
+    await expect(disk).not.toContainText('Stored here');
+    // Its own screen says what choosing it means, beside the box that chooses it. Saved with
+    // the box empty, it chooses nothing; ticked, new files go there.
+    await disk.getByRole('link', { name: /This server's disk/ }).click();
+    const box = page.getByLabel("Store new files on this server's disk");
+    await expect(page.getByText('is not found by the other copies and is lost with the container')).toBeVisible();
+    await expect(box).not.toBeChecked();
+    await page.getByRole('button', { name: 'Update storage' }).click();
+    await expect(page.getByText('Tick the box to store new files on this server')).toBeVisible();
+    await box.check();
+    await page.getByRole('button', { name: 'Update storage' }).click();
+    await expect(page.getByText('Tick the box to store new files on this server')).toHaveCount(0);
+    await page.goto('/admin/media-settings');
     await expect(disk).toContainText('Stored here since');
     await expect(environment).not.toContainText('Stored here');
     await upload(page, [{ name: `kept-${run}.png`, buffer: png(60, 60) }]);

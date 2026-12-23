@@ -1357,8 +1357,11 @@ def files_under(bucket, folder):
 
 def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follow_at_once(art):
     """Media Settings: a bucket saved through one copy is where the other copy stores the next
-    upload and where the worker makes its sizes; a file stays where it was stored when new
-    files go to a second bucket; and the keys are in no container's log."""
+    upload and where the worker makes its sizes, and is named for pictures by the next document
+    of a library page from either copy, with no request in between; a file stays where it was
+    stored when new files go to a second bucket; a copy that is started again names what it
+    named, and the sign-in page what it named with no place at all; a place that took files is
+    not removed; and the keys are in no container's log."""
     scenario = "media settings"
     key, secret = os.environ.get("MEDIA_TEST_STORE_KEY", ""), os.environ.get("MEDIA_TEST_STORE_SECRET", "")
     if not key or not secret:
@@ -1387,12 +1390,22 @@ def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follo
               call(art, "POST", "/admin/media-settings", bucket("media-tests"), at=copy).status, 403)
     ada = sign_in("admin@example.test")
 
+    def pictures_from(answer):
+        policy = answer.headers.get("Content-Security-Policy", "")
+        named = next((part.strip() for part in policy.split(";") if part.strip().startswith("img-src")), "")
+        return sorted(source for source in named.split() if source.startswith("http"))
+
+    # What each copy's sign-in page names with no place saved: the environment's folder alone.
+    sign_in_before = {copy: call(client(), "GET", "/admin/login", at=copy).headers.get("Content-Security-Policy", "")
+                      for copy in COPIES}
+
     # A name that is written as one of the internet's and leads into the stack's own network
     # (the load balancer's, by its other name there) is refused when it is looked up.
     refused = call(ada, "POST", "/admin/media-settings", bucket("media-tests", endpoint="https://storage.inside.example"),
                    at=COPIES[0])
-    holds(scenario, "a name that leads inside is refused in those words",
-          "leads to this server's own machine or network" in said(ada, at=COPIES[0]), said(ada, at=COPIES[0])[:300])
+    holds(scenario, "a name that leads inside is refused, in the words a name that stands for nothing is",
+          "could not be looked up, or it does not lead to the internet" in said(ada, at=COPIES[0]),
+          said(ada, at=COPIES[0])[:300])
     # So is the store by its address, and by a service nobody named. A host written as a number
     # is told that first, whatever it begins with.
     for endpoint, words in (("http://172.31.96.10", "by a name"),
@@ -1408,12 +1421,15 @@ def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follo
 
     # The first bucket, saved through the first copy by the admin's own page.
     saved = call(ada, "POST", "/admin/media-settings", bucket("media-tests"), inertia=True, at=COPIES[0])
-    check(scenario, "the answer that saved a bucket", (saved.status, saved.location.startswith("/admin/media-settings")),
-          (409, True))
+    check(scenario, "the answer that saved a bucket",
+          (saved.status in (302, 303), saved.location.startswith("/admin/media-settings")), (True, True))
     first = sql("select id from media_storage where bucket = 'media-tests'")
     first_folder = f"{inside}/media-tests/{folder}/"
-    holds(scenario, "the saving copy's policy names the bucket's folder at once",
-          first_folder in saved.headers.get("Content-Security-Policy", ""))
+    # No copy was told anything. The next document of a library page names the bucket's folder,
+    # from the copy that saved it and from the other, which has answered nothing since.
+    for copy in reversed(COPIES):
+        check(scenario, f"what a document of the library names at {copy}, right after the bucket was saved",
+              pictures_from(call(ada, "GET", "/admin/media", at=copy)), sorted([FOLDER, first_folder]))
     check(scenario, "test files left in the first bucket", files_under("media-tests", folder), 0)
 
     # At once, the OTHER copy stores the next upload there, and the worker makes its sizes there.
@@ -1426,10 +1442,13 @@ def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follo
           sql(f"select storage from media_items where id = {int(first_item)}"), first)
     until("the worker makes the sizes in the first bucket", lambda: files_under("media-tests", folder) == 3)
     check(scenario, "the file as anyone fetches it", fetched(here(first_file))[0], 200)
-    # The copy that only stored a file there names the folder in its policy too.
+    # A page that shows nothing of the library names what it named before, at either copy, and
+    # so does the sign-in page, to the byte.
     for copy in COPIES:
-        policy = call(ada, "GET", "/admin", inertia=True, at=copy).headers.get("Content-Security-Policy", "")
-        holds(scenario, f"the copy at {copy} lets pictures come from the first bucket", first_folder in policy, policy)
+        check(scenario, f"what a document of the dashboard names at {copy}",
+              pictures_from(call(ada, "GET", "/admin", at=copy)), [FOLDER])
+        check(scenario, f"the sign-in page's policy at {copy}, with a place saved",
+              call(client(), "GET", "/admin/login", at=copy).headers.get("Content-Security-Policy", ""), sign_in_before[copy])
 
     # The second bucket, saved through the second copy: the first copy stores the next upload there.
     call(ada, "POST", "/admin/media-settings", bucket("media-stack"), inertia=True, at=COPIES[1])
@@ -1449,10 +1468,36 @@ def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follo
     check(scenario, "the screen counts one file in each bucket",
           (places.get(first, {}).get("files"), places.get(second, {}).get("files")), ("1", "1"))
 
+    # A copy that is started again knows what it knew: nothing. It reads nothing of the places
+    # when it starts, names both buckets in the next document of a library page, and its sign-in
+    # page is what it was with no place at all.
+    restarted = containers("web")[0]
+    address = own_address(restarted)
+    docker("restart", "-t", "20", restarted)
+    def up_again():
+        try:
+            return call(client(), "GET", "/up", at=own_address(restarted)).status == 200
+        except (OSError, RuntimeError):
+            return False
+    until("the copy that was started again answers", up_again)
+    check(scenario, "where the copy that was started again answers", own_address(restarted), address)
+    check(scenario, "the sign-in page's policy of the copy that was started again",
+          call(client(), "GET", "/admin/login", at=address).headers.get("Content-Security-Policy", ""),
+          sign_in_before[address])
+    check(scenario, "what a document of the library names at the copy that was started again",
+          pictures_from(call(ada, "GET", "/admin/media", at=address)),
+          sorted([FOLDER, first_folder, f"{inside}/media-stack/{folder}/"]))
+
     # A file deleted from the library goes from the bucket that holds it.
     call(ada, "POST", "/admin/media/bulk", {"action": "delete", "ids[]": [first_item]})
     until("the worker removes the deleted file from the first bucket", lambda: files_under("media-tests", folder) == 0)
     check(scenario, "the second bucket keeps its own", files_under("media-stack", folder), 3)
+    # The first bucket holds nothing now, and took files once: it is not removed.
+    call(ada, "POST", "/admin/media-settings/bulk", {"action": "remove", "ids[]": [first]}, at=COPIES[0])
+    holds(scenario, "a place that took files is not removed",
+          "or ever took them, is not removed" in said(ada, "/admin/media-settings", at=COPIES[0])
+          and sql(f"select count(*) from media_storage where id = {int(first)}") == "1",
+          said(ada, "/admin/media-settings", at=COPIES[0])[:300])
 
     # Back to what the environment says: the next upload is in the run's own folder again.
     back = call(ada, "POST", "/admin/media-settings/bulk", {"action": "use", "ids[]": ["environment"]}, at=COPIES[0])
