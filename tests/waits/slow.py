@@ -27,11 +27,13 @@ the test accounts' password in WAITS_PASSWORD; none is printed.
 import asyncio
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import waits as w  # noqa: E402  (reads the same settings; nothing of it runs on being read)
@@ -166,6 +168,17 @@ def pdf(megabytes):
     return b"%PDF-1.4\n%" + b"A" * (megabytes * 1024 * 1024) + b"\n%%EOF\n"
 
 
+def picture_of_three_megabytes():
+    """A picture that does not pack: 1100 by 900 pixels of noise, which the worker would make three sizes of."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    wide, high = 1100, 900
+    rows = b"".join(b"\x00" + os.urandom(wide * 3) for _ in range(high))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", wide, high, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 1)) + chunk(b"IEND", b""))
+
+
 def timed(request):
     started = time.time()
     try:
@@ -288,8 +301,9 @@ def deleted(admin, email):
 
 
 def an_upload_asks_who_is_sending_when_its_file_is_written(store, admin):
-    """For each thing that can become of a person: someone new, who may upload, sends a file of
-    three megabytes; while it is on its way that thing becomes of them."""
+    """For each thing that can become of a person: someone new, who may upload, sends a picture
+    of three megabytes; while it is on its way that thing becomes of them. A picture, so that a
+    refused upload has sizes it must not leave queued, beside the item and the file."""
     seen = {}
     for what in CHANGES:
         scenario = f"an upload, while its sender was {what}" if what in ("deleted", "signed out") else \
@@ -307,11 +321,12 @@ def an_upload_asks_who_is_sending_when_its_file_is_written(store, admin):
             "a new password": (lambda: w.password_of(email, admin, w.PASSWORD + "-new"), lambda: None),
             "signed out": (lambda: w.signed_out(session), lambda: None),
         }[what]
-        before = objects()
+        before, queued = objects(), int(w.sql("select count(*) from jobs"))
         since = store.passed
         answers = {}
+        sent = picture_of_three_megabytes()
         sending = threading.Thread(target=lambda: answers.update(
-            upload=timed(lambda: w.upload(session, f"Meanwhile {mark}.pdf", pdf(3), timeout=300))), daemon=True)
+            upload=timed(lambda: w.upload(session, f"Meanwhile {mark}.png", sent, timeout=300))), daemon=True)
         sending.start()
         changed = None
         try:
@@ -330,20 +345,21 @@ def an_upload_asks_who_is_sending_when_its_file_is_written(store, admin):
         on_its_way = isinstance(changed, float) and changed < answers.get("upload", (None, 0))[1]
         kept = w.sql(f"select count(*) from media_items where title = 'Meanwhile {mark}'")
         left = objects() - before
+        sizes = int(w.sql("select count(*) from jobs")) - queued
         after = timed(lambda: w.upload(session, f"Afterwards {mark}.pdf", w.PDF, timeout=60))[0]
-        seen[what] = (status, kept, left, changed, after)
+        seen[what] = (status, kept, left, sizes, changed, after)
         if SEEN[what] is True:
             w.holds(scenario, "that became of them while the file was on its way", on_its_way, str(changed))
             w.check(scenario, "the upload's answer", status, 403)
-            w.check(scenario, "items and files it left", (kept, left), ("0", 0))
+            w.check(scenario, "items, files and queued sizes it left", (kept, left, sizes), ("0", 0, 0))
         elif SEEN[what] is False:
             w.holds(scenario, "that became of them while the file was on its way", on_its_way, str(changed))
             w.check(scenario, "the upload's answer, on a database whose transactions read what they first read", status, 201)
-            w.check(scenario, "items and files it left", (kept, left), ("1", 1))
+            w.check(scenario, "items, files and queued sizes it left", (kept, left, sizes), ("1", 1, 3))
             w.holds(scenario, "the person's next upload is refused", after != 201, str(after))
         else:
             w.check(scenario, "the upload, on a database with one writer, where the change waits for it",
-                    (status, kept, left), (201, "1", 1))
+                    (status, kept, left, sizes), (201, "1", 1, 3))
             w.holds(scenario, "the change was made once the upload was done", isinstance(changed, float), str(changed))
             w.holds(scenario, "the person's next upload is refused", after != 201, str(after))
         if what != "deleted":
@@ -351,7 +367,7 @@ def an_upload_asks_who_is_sending_when_its_file_is_written(store, admin):
             if w.sql(f"select id from accounts where email = '{email}'"):
                 deleted(admin, email)
     print(f"What the look of an upload saw on {w.SERVER} (the upload's answer, items kept, files left in the bucket, "
-          f"seconds the change took, the sender's next upload):")
+          f"sizes left queued, seconds the change took, the sender's next upload):")
     for what in CHANGES:
         print(f"  {what}: {seen[what]}")
 

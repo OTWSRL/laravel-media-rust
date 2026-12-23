@@ -13,6 +13,7 @@ started=
 tidy() {
     for one in $started; do
         kill "$one" 2>/dev/null || true
+        wait "$one" 2>/dev/null || true
     done
     rm -rf "$work"
 }
@@ -50,6 +51,16 @@ alive() {
 ended() {
     kill "$1" 2>/dev/null || true
     wait "$1" 2>/dev/null || true
+}
+# Waits until a run that takes the lock itself has said that it holds it or has ended, refused:
+# never for a run that goes on holding a lock it should not have.
+settled() {
+    tries=0
+    until [ -s "$work/held" ] || [ -s "$work/over" ]; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 400 ] || { echo "A run neither took the lock nor ended." >&2; exit 1; }
+        sleep 0.05
+    done
 }
 # Waits until the lock's functions can see where a stand-in was started: until then it is a
 # process that has not yet become the script.
@@ -185,4 +196,73 @@ while [ "$round" -lt "$ROUNDS" ]; do
     started=
 done
 rm -f "$lock_here"
+
+# 6. While one run takes over a lock that was left, a second leaves that lock alone. The run that
+# takes over is a stand-in that holds the takeover's own link; the lock is one left by a dead run.
+alive
+taker=$holder
+until_seen "$taker"
+: > "$work/held"
+: > "$work/over"
+ln -s 99999999 "$lock_here"
+ln -s "$taker" "$lock_here.taking"
+(cd "$work/takes" && exec sh ./test-all.sh) >/dev/null 2>"$work/said" &
+second=$!
+started="$started $second"
+sleep 2
+if [ "$(readlink "$lock_here" 2>/dev/null)" != 99999999 ] || [ -s "$work/held" ]; then
+    echo "A run removed a lock that another run was taking over: the lock names '$(readlink "$lock_here" 2>/dev/null)'." >&2
+    exit 1
+fi
+# The takeover ends with the first run holding the lock: the second is refused, by that run's number.
+rm -f "$lock_here"
+ln -s "$taker" "$lock_here"
+rm -f "$lock_here.taking"
+settled
+if [ "$(readlink "$lock_here")" != "$taker" ] || [ -s "$work/held" ] || ! grep -q "Another ./test-all.sh is running (process $taker)" "$work/said"; then
+    echo "A run that waited for a takeover was not refused by the run that took the lock: $(cat "$work/said")" >&2
+    exit 1
+fi
+rm -f "$lock_here"
+
+# 7. A run that takes a lock over removes the link it judged, and no other. A copy of the lock's
+# functions waits two seconds where the real ones go straight on, between making the takeover's
+# link and removing the lock; in that wait the lock that was left is replaced by a live run's.
+mkdir "$work/paused" "$work/paused/tests"
+sed 's/^            # The one run that may remove a lock that was left\..*$/            sleep 2/' tests/lock.sh > "$work/paused/tests/lock.sh"
+if [ "$(grep -c '^            sleep 2$' "$work/paused/tests/lock.sh")" != 1 ]; then
+    echo "The copy of tests/lock.sh that waits could not be made: the line it waits at is no longer there." >&2
+    exit 1
+fi
+cat > "$work/paused/test-all.sh" <<RUN
+#!/bin/sh
+cd "$work/paused"
+trap 'echo "\$\$" >> "$work/over"' EXIT
+. ./tests/lock.sh
+lock
+echo "\$\$" >> "$work/held"
+read nothing < "$work/never"
+RUN
+: > "$work/held"
+: > "$work/over"
+ln -s 99999999 "$work/paused/tests/.test-all.lock"
+(cd "$work/paused" && exec sh ./test-all.sh) >/dev/null 2>"$work/said" &
+second=$!
+started="$started $second"
+sleep 1
+# The live run: a test-all.sh started in the copy's own folder.
+(cd "$work/paused" && exec sh "$work/test-all.sh") &
+live=$!
+started="$started $live"
+until_seen "$live"
+rm -f "$work/paused/tests/.test-all.lock"
+ln -s "$live" "$work/paused/tests/.test-all.lock"
+settled
+if [ "$(readlink "$work/paused/tests/.test-all.lock" 2>/dev/null)" != "$live" ] || [ -s "$work/held" ]; then
+    echo "A run that took over a lock removed the lock a live run had taken meanwhile: the lock names '$(readlink "$work/paused/tests/.test-all.lock" 2>/dev/null)', and held says '$(cat "$work/held")'." >&2
+    exit 1
+fi
+ended "$live"
+ended "$taker"
+
 echo "One ./test-all.sh at a time: a second is refused while the first is alive ($ROUNDS rounds of four at once)."

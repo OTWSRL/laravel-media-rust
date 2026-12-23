@@ -634,6 +634,39 @@ mod tests {
         assert!(!is_the_picture_that_was_sent(Picture::Jpeg, &png_of(8, 6, false), sent));
     }
 
+    /// The second reading has something to refuse: a WebP whose header says that the picture
+    /// shows through, over a picture that does not. Decoded it would take four bytes a pixel as
+    /// it was sent; written again from its parts, its header says what its parts are, and it
+    /// takes three. What would be stored is not the picture that was sent, and it is not stored.
+    #[test]
+    fn a_picture_that_would_not_be_stored_as_it_was_sent_is_refused() {
+        use img_parts::riff::{RiffChunk, RiffContent};
+
+        let mut plain = Vec::new();
+        image::DynamicImage::ImageRgb8(image::ImageBuffer::new(8, 6))
+            .write_to(&mut Cursor::new(&mut plain), ImageFormat::WebP)
+            .unwrap();
+        let with_a_header_that_says = |flags: u8| {
+            let still = WebP::from_bytes(Bytes::from(plain.clone())).unwrap();
+            // The flags, three bytes that say nothing, and the width and the height, each less one.
+            let canvas = vec![flags, 0, 0, 0, 7, 0, 0, 5, 0, 0];
+            let mut chunks = vec![RiffChunk::new(*b"VP8X", RiffContent::Data(Bytes::from(canvas)))];
+            chunks.extend(still.chunks().iter().cloned());
+            let mut made = still;
+            *made.chunks_mut() = chunks;
+            let mut bytes = Vec::new();
+            made.encoder().write_to(&mut bytes).unwrap();
+            bytes
+        };
+        // As it is, and with a header that says nothing it isn't: taken.
+        assert!(read(Picture::Webp, plain.clone(), 1_000, false).is_ok());
+        assert!(read(Picture::Webp, with_a_header_that_says(0x00), 1_000, false).is_ok());
+        // With a header that says it shows through: read as four bytes a pixel, 192 in all.
+        let says_more = with_a_header_that_says(0x10);
+        assert_eq!(header(Picture::Webp, &says_more).map(|sent| sent.decoded), Ok(192));
+        assert_eq!(read(Picture::Webp, says_more, 1_000, false), Err(Unread::NotAPicture));
+    }
+
     #[test]
     fn a_frame_of_a_moving_webp_says_its_own_size() {
         // Where it lies (three bytes each way), then its width and its height, each less one.
