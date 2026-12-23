@@ -3683,6 +3683,7 @@ dependencies = [
  "serde_json",
  "spatie-laravel-medialibrary",
  "spatie-laravel-permission",
+ "tempfile",
  "tracing",
  "zip",
 ]

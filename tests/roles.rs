@@ -364,6 +364,56 @@ async fn the_uploader_is_whoever_is_signed_in_and_only_what_the_form_shows_is_sa
         .assert_redirect();
     assert_eq!(item(paper).await.expect("the paper").alt, "");
 
+    // The library's own rules, asked with nothing in front of them: past the admin's look at
+    // the record, at the action and at the form's fields.
+    let direct = async |session: &TestResponse, id: i64, pairs: &[(&str, &str)]| {
+        app.put(format!("/admin/direct/{id}"))
+            .with_cookies_from(session)
+            .form(form(pairs))
+            .await
+    };
+    let eves = enter(&app, "Eve").await;
+    let abes = {
+        account_as("Abe", "author").await?;
+        enter(&app, "Abe").await
+    };
+    // Another author's save of this file is refused by the library itself.
+    assert_eq!(direct(&abes, id, &[("title", "Abe's")]).await.status().as_u16(), 403);
+    assert_eq!(item(id).await.expect("the file").title, "Mine");
+    // An editor's is taken; and a file that isn't a picture is given no alternative text even
+    // when the save reaches the library with one.
+    assert_eq!(
+        direct(&eves, paper, &[("title", "Paper"), ("alt", "Past the form")])
+            .await
+            .text(),
+        "saved"
+    );
+    assert_eq!(item(paper).await.expect("the paper").alt, "");
+    assert_eq!(direct(&eves, 999_999, &[("title", "x")]).await.text(), "gone");
+    // An action that isn't the library's one is run for nobody, an editor included, and
+    // another author's deletion is refused by the library itself.
+    let ticked = |action: &str, id: i64| {
+        [
+            ("action".to_owned(), action.to_owned()),
+            ("ids[]".to_owned(), id.to_string()),
+        ]
+    };
+    for action in ["trash", "", "DELETE", "delete_all"] {
+        let answer = app
+            .post("/admin/direct/bulk")
+            .with_cookies_from(&eves)
+            .form(ticked(action, id))
+            .await;
+        assert_eq!(answer.status().as_u16(), 403, "{action:?}");
+    }
+    let theirs = app
+        .post("/admin/direct/bulk")
+        .with_cookies_from(&abes)
+        .form(ticked("delete", id))
+        .await;
+    assert_eq!(theirs.status().as_u16(), 403);
+    assert!(item(id).await.is_some() && media_of(id).await.is_some());
+
     // An id that is no key names nothing, at every door.
     for id in ["0", "07", "-1", "1e3", "abc", "1 or 1=1", "99999999999999999999"] {
         let path = format!("/admin/media/{id}/edit").replace(' ', "%20");

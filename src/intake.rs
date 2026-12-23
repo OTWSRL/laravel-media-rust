@@ -229,7 +229,67 @@ pub(crate) fn look(path: &Path, sent: &str, limits: &Limits) -> Looked {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
+
+    const LIMITS: Limits = Limits {
+        max_bytes: 1_000,
+        max_pixels: 1_000_000,
+        resizes_every_picture: false,
+    };
+
+    /// Looks at a file that holds `bytes` and was sent as `name`.
+    fn looked(name: &str, bytes: &[u8]) -> Result<Taken, Refused> {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(bytes).unwrap();
+        file.flush().unwrap();
+
+        look(file.path(), name, &LIMITS).unwrap()
+    }
+
+    fn pdf(length: usize) -> Vec<u8> {
+        let mut bytes = b"%PDF-1.4\n%%EOF\n".to_vec();
+        bytes.resize(length, b'\n');
+        bytes
+    }
+
+    #[test]
+    fn the_door_measures_the_file_itself() {
+        // Whatever let the file this far: the door asks the opened file how large it is.
+        assert!(looked("fits.pdf", &pdf(1_000)).is_ok());
+        assert_eq!(looked("over.pdf", &pdf(1_001)), Err(Refused::TooBig));
+        assert_eq!(looked("empty.pdf", b""), Err(Refused::Empty));
+        assert_eq!(looked("empty.png", b""), Err(Refused::Empty));
+        // A picture over the limit is refused before a byte of it is read as one.
+        let mut picture = b"\x89PNG\r\n\x1a\n".to_vec();
+        picture.resize(1_001, 0);
+        assert_eq!(looked("over.png", &picture), Err(Refused::TooBig));
+    }
+
+    #[test]
+    fn the_door_asks_the_name_then_the_content() {
+        assert_eq!(looked("page.html", &pdf(100)), Err(Refused::NotTaken));
+        assert_eq!(looked("shell.php.pdf", &pdf(100)), Err(Refused::TwoEndings));
+        assert_eq!(looked("..", &pdf(100)), Err(Refused::NoName));
+        assert_eq!(looked("a/b.pdf", &pdf(100)), Err(Refused::NoName));
+        assert_eq!(
+            looked("paper.pdf", b"<html><script>alert(1)</script></html>"),
+            Err(Refused::NotWhatItSays)
+        );
+        assert_eq!(looked("photo.png", &pdf(100)), Err(Refused::NotWhatItSays));
+        assert_eq!(
+            looked("photo.png", b"\x89PNG\r\n\x1a\n<html>"),
+            Err(Refused::NotAPicture)
+        );
+        let taken = looked("My Paper.PDF", &pdf(100)).unwrap();
+        assert_eq!(
+            (taken.named.stored.as_str(), taken.named.title.as_str()),
+            ("my-paper.pdf", "My Paper")
+        );
+        assert_eq!((taken.size, taken.bytes, taken.measures), (100, None, None));
+        assert!(taken.planned.is_empty());
+    }
 
     #[test]
     fn a_size_is_said_in_words() {

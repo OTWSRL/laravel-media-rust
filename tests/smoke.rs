@@ -87,6 +87,24 @@ async fn an_author_uploads_a_photo_finds_it_in_the_library_edits_it_and_deletes_
     assert_eq!(edit["values"]["dimensions"], "640 by 480 pixels");
     assert_eq!(edit["values"]["uploaded_by"], "Art");
     assert_eq!(edit["values"]["file_url"], file["url"]);
+    // A file this site serves itself is named by its path alone, whatever host a request claims.
+    let claimed = app
+        .get("/admin/media/pick")
+        .with_cookies_from(&arts)
+        .header("host", "evil.example")
+        .await
+        .json();
+    for address in [
+        &claimed["rows"][0]["file"]["url"],
+        &claimed["rows"][0]["file"]["sizes"][0]["url"],
+    ] {
+        let address = address.as_str().expect("an address");
+        assert!(
+            address.starts_with('/') && !address.contains("evil.example"),
+            "{address}"
+        );
+        assert!(address.ends_with(".jpg"), "{address}");
+    }
     assert_eq!(edit["actions"][0]["label"], "Delete permanently");
 
     save(

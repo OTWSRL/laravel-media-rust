@@ -10,10 +10,11 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::client::Attachment;
 use laravel::model::{self, create, model, update};
+use laravel::prelude::{Params, Request};
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{AdminUser, NewUser, UserChanges, UserColumn};
-use otwdesign_media::Item;
+use otwdesign_admin::{AdminUser, NewUser, RegistersAdmin, Resource, UserChanges, UserColumn, Values};
+use otwdesign_media::{Item, Library};
 use serde_json::Value;
 use spatie_medialibrary::{Media, MediaLibrary, ModelRef};
 use spatie_permission::{HasRoles, PermissionRegistrar};
@@ -169,6 +170,48 @@ pub fn driver() -> String {
     database().0
 }
 
+/// What a form sends, as the handler reads it.
+#[laravel::input]
+pub struct Sent {
+    values: Option<std::collections::BTreeMap<String, Option<String>>>,
+    action: Option<String>,
+    ids: Option<Vec<String>>,
+}
+
+/// `PUT {admin}/direct/{id}`: hands what was sent straight to the library's `update`, past
+/// everything the admin checks of a form first, the look at the record included. It is how
+/// the tests ask the library's own rules, with nothing in front of them.
+async fn direct_update(Params(id): Params<String>, request: Request) -> laravel::Result<String> {
+    let sent = request.parse::<Sent>()?;
+    let values: Values = sent
+        .values
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(key, value)| (key, value.unwrap_or_default()))
+        .collect();
+
+    Ok(match Library::<Account>::new(0).update(&request, &id, &values).await? {
+        Some(Ok(())) => "saved".to_owned(),
+        Some(Err(invalid)) => format!("refused {invalid:?}"),
+        None => "gone".to_owned(),
+    })
+}
+
+/// `POST {admin}/direct/bulk`: the same for the library's `bulk`, past the admin's own look at
+/// the action and at who may run it.
+async fn direct_bulk(request: Request) -> laravel::Result<String> {
+    let sent = request.parse::<Sent>()?;
+    let notice = Library::<Account>::new(0)
+        .bulk(
+            &request,
+            &sent.action.unwrap_or_default(),
+            &sent.ids.unwrap_or_default(),
+        )
+        .await?;
+
+    Ok(format!("{notice:?}"))
+}
+
 /// A host with a database, its users, the admin and this package. Queued work is run where it
 /// is queued, so a test finds a picture's sizes made as soon as it is uploaded.
 pub fn bare() -> ApplicationBuilder {
@@ -187,6 +230,12 @@ pub fn bare() -> ApplicationBuilder {
         .with_providers(|providers| {
             providers.add(otwdesign_admin::service_provider::<Account>());
             providers.add(otwdesign_media::service_provider::<Account>());
+        })
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.put("/direct/{id}", direct_update);
+                route.post("/direct/bulk", direct_bulk);
+            });
         })
 }
 
