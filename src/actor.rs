@@ -81,66 +81,22 @@ impl Actor {
     }
 }
 
-/// An account's stored password hash, kept to be compared with the one stored later.
-#[derive(Clone, PartialEq, Eq)]
-struct StoredHash(Option<String>);
-
-impl StoredHash {
-    /// Whether `hash` is the one that was kept.
-    fn is(&self, hash: Option<&str>) -> bool {
-        self.0.as_deref() == hash
-    }
-}
-
-impl std::fmt::Debug for StoredHash {
-    /// No part of the hash, and not whether there is one: a log line or an error that prints
-    /// what holds it can't carry it.
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("StoredHash(..)")
-    }
-}
-
-/// The account a request was let in as: who it is, what it held then, and the password it had.
-#[derive(Debug, Clone)]
-pub(crate) struct Entered {
-    pub(crate) actor: Actor,
-    /// For the comparison in [`now`].
-    password: StoredHash,
-}
-
-/// The account behind this request, as it was when the request arrived.
-pub(crate) async fn entered<U: AdminUser>(request: &Request) -> laravel::Result<Entered> {
-    let user: Option<U> = request.user().await?;
-    let Some(user) = user else {
-        laravel::abort!(403);
-    };
-
-    Ok(Entered {
-        actor: Actor::of(request)?,
-        password: StoredHash(user.auth_password().map(|hash| hash.as_str().to_owned())),
-    })
-}
-
-/// The person as they are now, read again: themselves, and what they hold.
+/// The person as they are now, read again by the admin's own function: what they may do in
+/// the library at this moment, or a `403` when they are no longer who the request was let in as.
 ///
-/// A request carries what was true when it arrived. A change asks again inside its transaction,
-/// once it holds the rows it changes: while it waited for them, the person may have lost a
-/// role, or the account may have been taken back from whoever held its session by a new
-/// password. Such a change is refused.
-pub(crate) async fn now<U: AdminUser>(entered: &Entered) -> laravel::Result<Rights> {
-    let user = match key::<U>(entered.actor.id) {
-        Some(key) => U::admin_users().filter(U::META.key.eq(key)).first().await?,
-        None => None,
-    };
-    let Some(user) = user else {
-        laravel::abort!(403);
-    };
-    if !entered.password.is(user.auth_password().map(|hash| hash.as_str())) {
-        laravel::abort!(403);
-    }
+/// A request carries what was true when it arrived. A change asks again inside its
+/// transaction, once it holds the rows it changes: while it waited for them, the person may
+/// have lost a role or the right to enter the admin, signed out, or had the account taken back
+/// from whoever held its session by a new password. Such a change is refused. What is asked,
+/// and where a session that was ended can't be noticed, is the admin's to say:
+/// [`Access::now`].
+///
+/// The admin reads the person's own row with a lock, so it is held from here until the
+/// change's transaction ends.
+pub(crate) async fn now<U: AdminUser>(arrived: &Actor) -> laravel::Result<Rights> {
     let actor = Actor {
-        id: entered.actor.id,
-        access: Access::for_user(&user).await?,
+        id: arrived.id,
+        access: arrived.access.now::<U>().await?,
     };
 
     actor.rights().await
@@ -190,25 +146,5 @@ where
         Err(stopped) => Err(laravel::Error::msg(format!(
             "a change to the library stopped before its end: {stopped}"
         ))),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_kept_password_hash_prints_no_part_of_itself() {
-        let made_up = "made-up-for-this-test-0123456789";
-        for kept in [StoredHash(Some(made_up.to_owned())), StoredHash(None)] {
-            assert_eq!(format!("{kept:?}"), "StoredHash(..)");
-            assert_eq!(format!("{kept:#?}"), "StoredHash(..)");
-        }
-        // It still tells one hash from another, and a hash from none.
-        let kept = StoredHash(Some(made_up.to_owned()));
-        assert!(kept.is(Some(made_up)));
-        assert!(!kept.is(Some("another")));
-        assert!(!kept.is(None));
-        assert!(StoredHash(None).is(None));
     }
 }

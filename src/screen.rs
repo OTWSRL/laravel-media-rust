@@ -16,7 +16,7 @@ use otwdesign_admin::{
 };
 use spatie_medialibrary::{ExactFileRemover, FileRemover, Media, MediaLibrary, MediaRecord, ModelRef};
 
-use crate::actor::{self, Actor, Entered, Rights};
+use crate::actor::{self, Actor, Rights};
 use crate::capability::UPLOAD_FILES;
 use crate::config::MediaConfig;
 use crate::intake::{self, Limits, Taken};
@@ -256,9 +256,9 @@ fn value(values: &Values, key: &str) -> String {
 
 /// Adds a file that passed the door: the item's row, then the file itself, through Spatie's
 /// media library, in one transaction.
-async fn add<U: AdminUser>(entered: &Entered, taken: Taken, file: &UploadedFile) -> laravel::Result<(Item, Media)> {
+async fn add<U: AdminUser>(arrived: &Actor, taken: &Taken, file: &UploadedFile) -> laravel::Result<(Item, Media)> {
     // Who is asking, read again inside the transaction that writes.
-    let rights = actor::now::<U>(entered).await?;
+    let rights = actor::now::<U>(arrived).await?;
     if !rights.uploads {
         laravel::abort!(403);
     }
@@ -286,9 +286,10 @@ async fn add<U: AdminUser>(entered: &Entered, taken: Taken, file: &UploadedFile)
     .await?;
     let owner = ModelRef::new(OWNER, item.id);
     let collection = sizes::collection(&taken.planned);
-    let mut adding = match taken.bytes {
-        // A picture: the file made of it at the door, without what was written beside it.
-        Some(bytes) => library.add_media_from_bytes(&owner, taken.named.stored.clone(), bytes),
+    let mut adding = match &taken.bytes {
+        // A picture: the file made of it at the door, without what was written beside it. A
+        // copy is handed over: the change may be run again from its start.
+        Some(bytes) => library.add_media_from_bytes(&owner, taken.named.stored.clone(), bytes.clone()),
         // Anything else: the upload as it lies on the disk, under the name made for it.
         None => library
             .add_media_from_upload(&owner, file)?
@@ -507,8 +508,8 @@ impl<U: AdminUser> Resource for Library<U> {
     }
 
     async fn upload(&self, request: &Request, file: &UploadedFile) -> laravel::Result<Result<Row, Invalid>> {
-        let entered = actor::entered::<U>(request).await?;
-        let rights = entered.actor.rights().await?;
+        let arrived = Actor::of(request)?;
+        let rights = arrived.rights().await?;
         if !rights.uploads {
             laravel::abort!(403);
         }
@@ -540,8 +541,12 @@ impl<U: AdminUser> Resource for Library<U> {
             // What the transaction wrote, kept beside its answer: when it has committed and
             // work that follows a commit then fails, the answer is that failure alone.
             let written = Arc::new(Mutex::new(None));
-            let added = db::transaction(async |_| {
-                let added = add::<U>(&entered, taken, &file).await?;
+            // Tried again from the start when the database ends it to break a deadlock, as a
+            // save and a deletion are: an upload holds the person's own row while it writes,
+            // and a deletion of the same person's may hold what the upload writes next to.
+            let added = actor::change(async |_| {
+                *written.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                let added = add::<U>(&arrived, &taken, &file).await?;
                 *written.lock().unwrap_or_else(PoisonError::into_inner) = Some(added.clone());
 
                 Ok(added)
@@ -685,11 +690,11 @@ impl<U: AdminUser> Resource for Library<U> {
         let Some(id) = key(id) else {
             return Ok(None);
         };
-        let entered = actor::entered::<U>(request).await?;
+        let arrived = Actor::of(request)?;
         let values = values.clone();
 
         actor::to_the_end(async move {
-            let saved = match actor::change(async |_| save::<U>(id, &entered, &values).await).await {
+            let saved = match actor::change(async |_| save::<U>(id, &arrived, &values).await).await {
                 Ok(saved) => saved,
                 Err(error) if a_character_the_database_cant_keep(&error) => {
                     return Ok(Some(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE))));
@@ -710,7 +715,7 @@ impl<U: AdminUser> Resource for Library<U> {
         if action != DELETE {
             laravel::abort!(403);
         }
-        let entered = actor::entered::<U>(request).await?;
+        let arrived = Actor::of(request)?;
         let ids: BTreeSet<i64> = ids.iter().filter_map(|id| key(id)).collect();
         if ids.is_empty() {
             return Ok(Notice::error("No files were deleted."));
@@ -721,7 +726,7 @@ impl<U: AdminUser> Resource for Library<U> {
             // What the transaction took away, kept beside its answer: see below.
             let taken = Arc::new(Mutex::new(Deleted::default()));
             let done = actor::change(async |_| {
-                let deleted = delete::<U>(&entered, &ids).await?;
+                let deleted = delete::<U>(&arrived, &ids).await?;
                 *taken.lock().unwrap_or_else(PoisonError::into_inner) = deleted.clone();
 
                 Ok(deleted)
@@ -754,7 +759,7 @@ impl<U: AdminUser> Resource for Library<U> {
             };
             if !deleted.is_empty() {
                 tracing::info!(
-                    actor = %entered.actor.id,
+                    actor = %arrived.id,
                     items = ?deleted,
                     "Media: files were permanently deleted"
                 );
@@ -772,7 +777,7 @@ impl<U: AdminUser> Resource for Library<U> {
 
 /// Saves a file's details, inside a transaction, and answers with who saved them. `None` when
 /// there is no such file.
-async fn save<U: AdminUser>(id: i64, entered: &Entered, values: &Values) -> laravel::Result<Option<i64>> {
+async fn save<U: AdminUser>(id: i64, arrived: &Actor, values: &Values) -> laravel::Result<Option<i64>> {
     let held: Vec<Item> = Item::query()
         .filter(Item::id.eq(id))
         .order_by(Item::id.asc())
@@ -783,7 +788,7 @@ async fn save<U: AdminUser>(id: i64, entered: &Entered, values: &Values) -> lara
         return Ok(None);
     };
     // Who is asking, read again now that the file is held.
-    let rights = actor::now::<U>(entered).await?;
+    let rights = actor::now::<U>(arrived).await?;
     if !rights.may_edit(item.uploader_id) {
         laravel::abort!(403);
     }
@@ -821,7 +826,7 @@ async fn save<U: AdminUser>(id: i64, entered: &Entered, values: &Values) -> lara
 ///
 /// Every ticked file is looked at before the first is deleted: one that isn't this person's to
 /// delete refuses the whole action, and nothing is changed.
-async fn delete<U: AdminUser>(entered: &Entered, ids: &[i64]) -> laravel::Result<Deleted> {
+async fn delete<U: AdminUser>(arrived: &Actor, ids: &[i64]) -> laravel::Result<Deleted> {
     let held: Vec<Item> = Item::query()
         .filter(Item::id.is_in(ids.to_vec()))
         .order_by(Item::id.asc())
@@ -835,7 +840,7 @@ async fn delete<U: AdminUser>(entered: &Entered, ids: &[i64]) -> laravel::Result
     } else {
         hold_media(&found).await?
     };
-    let rights = actor::now::<U>(entered).await?;
+    let rights = actor::now::<U>(arrived).await?;
     if held.iter().any(|item| !rights.may_delete(item.uploader_id)) {
         laravel::abort!(403);
     }

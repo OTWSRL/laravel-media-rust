@@ -37,6 +37,19 @@ fn names_the_company(text: &str) -> Option<String> {
     None
 }
 
+/// A header's value as it is read for a name. Of a cookie that is set, its own name and what
+/// follows its value are read, and its value is not: that is encrypted or random text, new
+/// with every answer, which spells any three letters once in some dozens of runs.
+fn without_a_cookies_value<'a>(header: &str, value: &'a str) -> std::borrow::Cow<'a, str> {
+    if !header.eq_ignore_ascii_case("set-cookie") {
+        return value.into();
+    }
+    let (cookie, rest) = value.split_once(';').unwrap_or((value, ""));
+    let name = cookie.split_once('=').map_or(cookie, |(name, _)| name);
+
+    format!("{name}=;{rest}").into()
+}
+
 fn files_under(folder: &Path, found: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(folder).unwrap_or_else(|error| panic!("{}: {error}", folder.display())) {
         let path = entry.expect("an entry of the folder").path();
@@ -53,6 +66,21 @@ fn shipped(folder: &str) -> Vec<PathBuf> {
     files_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join(folder), &mut found);
     assert!(!found.is_empty(), "`{folder}` holds no file");
     found
+}
+
+#[test]
+fn a_cookies_value_is_not_read_for_a_name_and_the_rest_of_it_is() {
+    let set = "XSRF-TOKEN=jc29otwlfze5; Path=/; SameSite=Lax";
+    assert_eq!(
+        without_a_cookies_value("Set-Cookie", set),
+        "XSRF-TOKEN=; Path=/; SameSite=Lax"
+    );
+    assert_eq!(names_the_company(&without_a_cookies_value("set-cookie", set)), None);
+    // A cookie named for the company, or set for a path of its, is still found.
+    assert!(names_the_company(&without_a_cookies_value("set-cookie", "otw_session=x; Path=/")).is_some());
+    assert!(names_the_company(&without_a_cookies_value("set-cookie", "s=x; Path=/otw")).is_some());
+    // Any other header is read whole.
+    assert!(names_the_company(&without_a_cookies_value("x-powered-by", "9otw")).is_some());
 }
 
 #[test]
@@ -129,7 +157,10 @@ async fn what_a_site_under_another_name_shows_keeps_and_stores_names_that_name_a
         assert_eq!(names_the_company(&shown), None, "{path}");
         // No header of the answer either, the policy that names where pictures come from included.
         for (name, value) in answered.headers() {
-            let line = format!("{name}: {}", value.to_str().unwrap_or_default());
+            let line = format!(
+                "{name}: {}",
+                without_a_cookies_value(name.as_str(), value.to_str().unwrap_or_default())
+            );
             assert_eq!(names_the_company(&line), None, "{path}");
         }
     }

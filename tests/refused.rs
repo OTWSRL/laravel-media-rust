@@ -313,14 +313,32 @@ async fn only_someone_who_may_upload_has_a_copy_take_a_file(app: Application) ->
     people().await?;
     let file = || laravel::http::client::Attachment::from_data(vec![b'a'; 200_000], "notes.pdf");
 
-    // A stranger: at the sign-in address, the form is given up at what a form's text needs;
-    // at the address for uploads, nothing of it is read.
+    // A stranger whose form proves nothing about where it comes from is refused by the admin
+    // at every address, before anything of the form is read: with a browser's word that it
+    // comes from elsewhere, and with a token that is nobody's. (The test's own client says
+    // `same-origin` unless it is told what to say.)
+    for path in [
+        "/admin/login",
+        "/admin/media/upload",
+        "/admin/media/upload/",
+        "/admin/media/bulk",
+    ] {
+        app.post(path)
+            .header("sec-fetch-site", "cross-site")
+            .attach("file", file())
+            .await
+            .assert_forbidden();
+        app.post(path)
+            .header("sec-fetch-site", "none")
+            .header("x-csrf-token", "made-up")
+            .attach("file", file())
+            .await
+            .assert_forbidden();
+    }
+    // A stranger whose browser says the form comes from this site: at the sign-in address the
+    // form is given up at what a form's text needs, and at the address for uploads nothing
+    // of it is read.
     app.post("/admin/login").attach("file", file()).await.assert_status(413);
-    app.post("/admin/login")
-        .header("sec-fetch-site", "cross-site")
-        .attach("file", file())
-        .await
-        .assert_status(413);
     app.post("/admin/media/upload")
         .attach("file", file())
         .await
@@ -344,7 +362,6 @@ async fn only_someone_who_may_upload_has_a_copy_take_a_file(app: Application) ->
     Ok(())
 }
 
-/// The host, taking pictures of a million pixels: four megabytes when one is decoded.
 fn a_million_pixels() -> Application {
     bare()
         .with_env("QUEUE_CONNECTION", "database")

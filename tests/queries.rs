@@ -122,10 +122,11 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
     }
     let queries = Queries::listen();
 
-    // An upload. The admin's two. The person again, inside the transaction that writes: their
-    // row and their grants. The item. Then Spatie's own four: the owner's other media (there
-    // are none), its row, the row again with where the file went, and the media as it stands.
-    // A picture with sizes adds what its queue writes; this one has none.
+    // An upload. The admin's two. The admin's look at the person once the upload's body has
+    // arrived: their row and their grants. The same look again, inside the transaction that
+    // writes, with the row held. The item. Then Spatie's own four: the owner's other media
+    // (there are none), its row, the row again with where the file went, and the media as it
+    // stands. A picture with sizes adds what its queue writes; this one has none.
     //
     // MySQL can't hand back a row it wrote, so there each of the two rows that are written is
     // read after it: two more.
@@ -142,14 +143,15 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
     uploaded(&app, &eves, "later.png", &files::png(8, 8)).await;
     assert_eq!(queries.take().len(), upload_runs);
 
-    // A refused upload writes nothing and reads nothing but who is asking.
+    // A refused upload writes nothing and reads nothing but who is asking: the admin's two,
+    // and the admin's two again once the body has arrived (it was 2 before that second look).
     queries.take();
     assert_eq!(
         upload(&app, &eves, "page.html", &files::html()).await.status().as_u16(),
         422
     );
     let ran = queries.take();
-    assert_eq!(ran.len(), 2, "a refused upload ran:\n  {}", ran.join("\n  "));
+    assert_eq!(ran.len(), 4, "a refused upload ran:\n  {}", ran.join("\n  "));
     assert!(
         ran.iter()
             .all(|sql| sql.trim_start().to_lowercase().starts_with("select"))
@@ -198,8 +200,11 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
     Ok(())
 }
 
-/// What an upload of a file with no sizes runs.
-const UPLOAD: usize = 9;
+/// What an upload of a file with no sizes runs. It was 9 until the admin asked who is sending
+/// once more when the body has arrived, in front of the resource: the person's row and their
+/// grants, two more. Where sessions are kept in the database or in files, each look at the
+/// person also asks whether the session is still stored; a test's sessions are kept in memory.
+const UPLOAD: usize = 11;
 /// What a save runs. The admin's two. The file as the form shows it, which the admin reads
 /// before it lets a save through: the item, its media, its uploader's name. Then the save
 /// itself: the item, held; the person again, their row and their grants; the write.
@@ -215,3 +220,53 @@ const RENAME: usize = 4;
 const DELETE: usize = 11;
 /// What each further file adds to a deletion: Spatie's three.
 const EACH_DELETED: usize = 3;
+
+/// The usual application, with its sessions kept in the database, as several copies keep them.
+fn sessions_in_the_database() -> Application {
+    bare().with_env("SESSION_DRIVER", "database").create()
+}
+
+/// Where the session's store can be asked, each look at who is asking also asks whether the
+/// session the request came in on is still stored: one question more for each look.
+#[laravel::test(app = sessions_in_the_database)]
+async fn a_look_at_who_is_asking_asks_once_whether_the_session_is_still_stored(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    people().await?;
+    let eves = enter(&app, "Eve").await;
+    let _queue = laravel::queue::fake();
+    let queries = Queries::listen();
+    let asked = |ran: &[String]| {
+        ran.iter()
+            .filter(|sql| {
+                let sql = sql.to_lowercase();
+                sql.starts_with("select exists") && sql.contains("sessions")
+            })
+            .count()
+    };
+
+    // An upload is looked at twice: by the admin when its body has arrived, and by the
+    // library inside the transaction that writes.
+    queries.take();
+    let id = uploaded(&app, &eves, "plain.png", &files::png(8, 8)).await;
+    let ran = queries.take();
+    assert_eq!(asked(&ran), 2, "an upload ran:\n  {}", ran.join("\n  "));
+    // A save and a deletion once each, inside their transactions.
+    queries.take();
+    save(&app, &eves, id, &[("title", "plain"), ("caption", "A caption")])
+        .await
+        .assert_redirect();
+    let ran = queries.take();
+    assert_eq!(asked(&ran), 1, "a save ran:\n  {}", ran.join("\n  "));
+    queries.take();
+    bulk(&app, &eves, "delete", &[id]).await.assert_redirect();
+    let ran = queries.take();
+    assert_eq!(asked(&ran), 1, "a deletion ran:\n  {}", ran.join("\n  "));
+    // A page that changes nothing doesn't ask.
+    queries.take();
+    page(&app, &eves, "/admin/media").await;
+    assert_eq!(asked(&queries.take()), 0);
+
+    Ok(())
+}
