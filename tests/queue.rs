@@ -396,26 +396,42 @@ async fn with_the_sync_queue_a_picture_that_cant_be_decoded_is_taken_like_any_ot
     Ok(())
 }
 
-/// What the README warns of: Spatie's own console command for clearing a kind of owner works on
-/// Spatie's table. Run against the library's items, it removes their files and Spatie's rows,
-/// and the library's own rows stay, each an item with no file. The screens still answer.
+/// Spatie's own console command for clearing media works on Spatie's table and knows nothing of
+/// the library's rows. Run against the library's items it removes their files and Spatie's
+/// rows, and each item goes with its media: no item is left that has no file.
 #[laravel::test(app = queued)]
-async fn spaties_clear_command_removes_the_files_and_leaves_the_librarys_rows(app: Application) -> laravel::Result<()> {
+async fn an_item_goes_with_its_media_when_spaties_own_command_deletes_it(app: Application) -> laravel::Result<()> {
     let _disk = laravel::storage::fake("public")?;
     account_as("Art", "author").await?;
     let arts = enter(&app, "Art").await;
-    let id = uploaded(&app, &arts, "kept.pdf", &files::pdf()).await;
+    let cleared = uploaded(&app, &arts, "cleared.pdf", &files::pdf()).await;
+    let picture = uploaded(&app, &arts, "cleared.png", &files::png(400, 300)).await;
 
     app.command("media-library:clear media_item --force")
         .await
         .assert_successful();
+    // The items went in the transaction that took their media: before any worker has run.
+    assert!(item(cleared).await.is_none() && item(picture).await.is_none());
+    assert_eq!(rows("media_items").await, 0);
     work(&app).await;
 
-    assert!(media_of(id).await.is_none());
+    assert!(media_of(cleared).await.is_none() && media_of(picture).await.is_none());
     assert_eq!(stored_files().await, Vec::<String>::new());
-    assert!(item(id).await.is_some(), "the library's row went with Spatie's");
+    assert_eq!(rows("failed_jobs").await, 0);
     let list = page(&app, &arts, "/admin/media?mode=list").await;
-    assert_eq!(titles(&list), ["kept"]);
+    assert_eq!(titles(&list), Vec::<String>::new());
+
+    // One media deleted through Spatie's library by the application's own code, and not through
+    // the library's screen: its item goes, and no other.
+    let kept = uploaded(&app, &arts, "kept.pdf", &files::pdf()).await;
+    let gone = uploaded(&app, &arts, "gone.pdf", &files::pdf()).await;
+    let library = laravel::resolve::<spatie_medialibrary::MediaLibrary>().await?;
+    library
+        .delete_media(media_of(gone).await.expect("the media").id)
+        .await
+        .map_err(laravel::Error::from)?;
+    assert!(item(gone).await.is_none());
+    assert!(item(kept).await.is_some() && media_of(kept).await.is_some());
 
     Ok(())
 }

@@ -17,6 +17,7 @@
 mod actor;
 pub mod capability;
 mod config;
+mod gone;
 mod intake;
 mod item;
 mod jobs;
@@ -142,6 +143,8 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         admin.resource(Library::<U>::new(largest)).icon("media").order(10);
         admin.library(screen::SLUG);
         app.migrations().add(migrations());
+        // An item goes with its media, whoever deletes the media: see `gone`.
+        app.events().listen_at_dispatch(gone::the_item_goes_too);
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {

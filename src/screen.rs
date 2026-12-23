@@ -891,9 +891,16 @@ async fn delete<U: AdminUser>(arrived: &Actor, ids: &[i64]) -> laravel::Result<D
     // Spatie's library forgets each file's media and queues the removal of its files, in this
     // transaction: a worker deletes the file and its sizes once the row is gone for good.
     let library = laravel::resolve::<MediaLibrary>().await?;
-    for id in &found {
-        library.delete_owner(&ModelRef::new(OWNER, *id), false).await?;
-    }
+    // The items' rows are removed here, in one statement: the listener that removes an item
+    // whose media something else deleted is told that this deletion is the library's own.
+    crate::gone::by_the_library(async {
+        for id in &found {
+            library.delete_owner(&ModelRef::new(OWNER, *id), false).await?;
+        }
+
+        Ok::<(), laravel::Error>(())
+    })
+    .await?;
     Item::query().filter(Item::id.is_in(found.clone())).delete().await?;
 
     Ok(Deleted { items: found, media })
