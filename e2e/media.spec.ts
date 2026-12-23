@@ -279,16 +279,16 @@ test('an administrator chooses where new files are kept, and a bucket whose addr
     // A bucket's form: the keys are typed into boxes that show nothing, and an address that
     // leads to a machine's own service is refused in words, with nothing saved and nothing
     // that was typed into those boxes sent back.
-    await page.getByRole('link', { name: 'Add New' }).click();
-    await expect(page.getByRole('heading', { name: 'Add New Storage', level: 1 })).toBeVisible();
+    await page.getByRole('link', { name: 'Add Storage' }).click();
+    await expect(page.getByRole('heading', { name: 'Add Storage', level: 1 })).toBeVisible();
     await page.getByLabel('Service').selectOption('other');
-    await page.getByLabel('Bucket').fill('some-bucket');
+    await page.getByLabel('Bucket (required)').fill('some-bucket');
     await page.getByLabel('Address', { exact: true }).fill('https://169.254.169.254');
     await expect(page.getByLabel('Secret access key')).toHaveAttribute('type', 'password');
     await expect(page.getByLabel('Access key ID')).toHaveAttribute('type', 'password');
     await page.getByLabel('Access key ID').fill('AKIAEXAMPLEKEY');
     await page.getByLabel('Secret access key').fill('a-secret-nobody-has');
-    await page.getByRole('button', { name: 'Add New Storage' }).click();
+    await page.getByRole('button', { name: 'Add Storage' }).click();
     await expect(page.getByText('It has to name its host by a name')).toBeVisible();
     await expect(page.getByLabel('Secret access key')).toHaveValue('');
     expect(await page.content()).not.toContain('a-secret-nobody-has');

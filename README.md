@@ -477,7 +477,7 @@ The list says which place new files go to and since when. Under each row: **Stor
 connection**, and **Remove** for a bucket that holds no file. To go back to what the environment says, choose
 "Store new files here" on the first row.
 
-**Add New** adds a bucket: the service (Amazon S3, or another service that speaks S3), the bucket, the region, the
+**Add Storage** adds a bucket: the service (Amazon S3, or another service that speaks S3), the bucket, the region, the
 service's address for one that isn't Amazon's, whether the bucket is part of the path, a folder inside the bucket,
 the public address (what browsers load the bucket from when it isn't the bucket's own, such as a content delivery
 network; the folder is added to it), the access key ID and the secret access key.
@@ -737,7 +737,7 @@ as a site that copied its files would be. It needs Node, a browser for Playwrigh
 ```
 
 The script starts and removes only the two-copy stack, by a label with the run's own number, and makes and drops only
-its own databases and its own folder of the bucket. One run at a time: a second is refused while the first is alive.
+its own databases and its own folders of the two buckets. One run at a time: a second is refused while the first is alive.
 
 To look at the screens in a browser:
 
