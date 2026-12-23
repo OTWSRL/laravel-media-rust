@@ -1,6 +1,7 @@
 # Everything here is what ./test-all.sh runs on a developer's machine: the lock file, format,
 # lint, the Rust tests on SQLite, PostgreSQL, MySQL and MariaDB with the library in a folder and
-# in a real bucket, and two copies of the example site with a worker, asked to behave as one.
+# in a real bucket, the browser tests of the library's screens, and two copies of the example
+# site with a worker, asked to behave as one.
 # The script starts no server: the step before it starts the four of tests/databases.yml with
 # Docker, which the runner has.
 #
@@ -42,6 +43,11 @@ jobs:
           path: laravel-admin-rust
           token: ${{ secrets.ADMIN_READ_TOKEN }}
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: laravel-media-rust/package-lock.json
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
@@ -49,6 +55,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: laravel-media-rust
+      # The browser the tests of the library's screens run in.
+      - run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium
+        working-directory: laravel-media-rust
       # The script asks for the four servers running and healthy, and starts none itself.
       - run: ./tests/servers.sh up
         working-directory: laravel-media-rust

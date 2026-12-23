@@ -366,6 +366,11 @@ from one index; the page of items; and their media, from Spatie's table, in one 
 one for the names of the uploaders. None grows with the number of files, and `tests/queries.rs` holds each to its
 number. On MySQL, which can't hand back a row it wrote, an upload is two more.
 
+**What it adds to a build.** Measured on an application with the admin alone, built for release on eight cores
+with three at work: the package and what it brings (Spatie's library, the decoders and encoders for pictures) added
+about a minute to a build from nothing (244 s to 301 s) and 14 MB to the binary (52 MB to 65 MB). The framework's
+`s3` feature, which a bucket needs, added four minutes and 21 MB more.
+
 Spatie's library keeps a file's details as JSON in one column, reads every media of an owner whenever one is added,
 and has no list with pages. That is why each item of the library is a row of this package's own table that owns
 exactly one media: the lists never read Spatie's column to search or sort, and adding a file reads no other file.
@@ -387,9 +392,11 @@ attaching a file to a post. A file can't be renamed after it is uploaded, and th
 lint, the Rust tests on SQLite with the files in a folder, and the crate as it is packed.
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL and MariaDB with the
-tests of the library in a real bucket, and the two-copy test: the example site in `site/` built into an image, two web
+tests of the library in a real bucket, the browser tests of the library's screens (`e2e/media.spec.ts`, Playwright,
+against the example site in `site/` on SQLite), and the two-copy test: the example site built into an image, two web
 copies behind a load balancer and a queue worker, with their rows in PostgreSQL and their files in MinIO, asked to
-behave as one copy with a disk would. It needs the four servers of `tests/databases.yml`:
+behave as one copy with a disk would. It needs Node, a browser for Playwright (`npx playwright install chromium`)
+and the four servers of `tests/databases.yml`:
 
 ```sh
 ./tests/servers.sh up       # PostgreSQL 54961, MySQL 33961, MariaDB 33962, MinIO 9961, on 127.0.0.1

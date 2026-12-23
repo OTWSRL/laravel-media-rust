@@ -7,7 +7,8 @@
 # It is the check before a push; the whole script is the check before a release.
 #
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
-# the library in a real bucket, and the two-copy test: the example site built into an image,
+# the library in a real bucket, the browser tests of the library's screens (the example site on
+# 127.0.0.1:8961, started and stopped by the test runner), and the two-copy test: the example site built into an image,
 # two web copies behind a load balancer and a queue worker, their rows in PostgreSQL and their
 # files in MinIO.
 #
@@ -132,7 +133,7 @@ if [ -n "$quick" ]; then
     step "Rust tests on SQLite, with files in a folder"
     cargo test --workspace --locked
     packed_crate
-    printf '\nQuick: the three database servers, the bucket and the two copies were not run.\n'
+    printf '\nQuick: the three database servers, the bucket, the browser tests and the two copies were not run.\n'
     exit 0
 fi
 
@@ -263,6 +264,16 @@ $SERVERS
 LIST
 
 packed_crate
+
+step "Browser tests of the library's screens, on SQLite with files in a folder"
+# The stack below serves on the same port, so this comes first and ends before it starts.
+if lsof -nP -iTCP:8961 -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "Something is listening on port 8961, and it isn't this script's application." >&2
+    exit 1
+fi
+npm ci --no-audit --no-fund
+npx tsc --noEmit -p .
+npx playwright test
 
 step "The two-copy stack: nothing of an earlier run in its way"
 theirs=$(docker ps -aq --filter "label=media-tests.run")
