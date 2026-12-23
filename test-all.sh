@@ -257,8 +257,9 @@ for server in postgres mysql mariadb; do
 done
 drop postgres media_stack
 postgres -qc "CREATE DATABASE media_tests" -c "CREATE DATABASE media_stack" -c "CREATE DATABASE media_waits"
-mysql -e "CREATE DATABASE media_tests" -e "CREATE DATABASE media_waits"
-mariadb -e "CREATE DATABASE media_tests" -e "CREATE DATABASE media_waits"
+# One text for each client: of several `-e`, the MySQL client makes one statement, which is none.
+mysql -e "CREATE DATABASE media_tests; CREATE DATABASE media_waits"
+mariadb -e "CREATE DATABASE media_tests; CREATE DATABASE media_waits"
 # Databases created with a character set of three bytes a character, for tests/characters.rs.
 # The framework gives each running test a numbered copy of the database it is told, and would
 # make a missing copy with the server's own set, which keeps every character: so the copies
