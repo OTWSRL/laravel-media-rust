@@ -3,7 +3,8 @@
 # It stops at the first failure and exits with that step's status.
 #
 # ./test-all.sh --quick runs the part that needs no Docker, in a few minutes: the lock file,
-# format, lint, the Rust tests on SQLite with files in a folder, and the crate as it is packed.
+# the example proxy's lines against the admin's README, format, lint, the Rust tests on SQLite
+# with files in a folder, and the crate as it is packed.
 # It is the check before a push; the whole script is the check before a release.
 #
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
@@ -107,6 +108,12 @@ case "$said" in
 esac
 ./tests/built.sh
 ./tests/locked.sh
+
+step "The admin's README and the example proxy say the same"
+# The admin's README teaches an nginx block and names tests/stack/nginx.conf as where its lines
+# are run and attacked. The check is tried on changed copies first, then on the two files.
+./tests/proxied.sh
+./tests/proxy.sh
 
 step "Rust: format, lint"
 cargo fmt --all --check

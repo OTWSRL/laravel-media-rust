@@ -604,23 +604,36 @@ def one_copy_is_stopped_and_the_other_goes_on(art):
 
 
 def refused_uploads_take_no_copy_out():
-    """Anyone can send uploads the admin refuses without reading them. The copies answer and
-    close; the load balancer must not count that against a copy, or a stream of such requests
-    answers every visitor with 502."""
+    """Anyone can send uploads the admin refuses without reading them: a stranger, and someone
+    signed in who may not add files. The copy answers such an upload at once and closes, with
+    the body unread: that is by design, and the load balancer, still handing the body on, may
+    tell such a sender 502 where the copy said 403. What matters is asserted: the load balancer
+    does not count that against a copy, or a stream of such requests would take every copy out
+    and answer every visitor with 502. A visitor's page is answered 200 throughout."""
     scenario = "refused uploads"
     body, kind = multipart("flood.png", b"\x00" * (256 * 1024))
-    headers = {"Content-Type": kind}
+    sue = sign_in("subscriber@example.test")
+    senders = {
+        "a stranger, at the address for uploads": ("/admin/media/upload", {"Content-Type": kind}),
+        "a stranger whose browser says the form is this site's": ("/admin/media/upload",
+                                                                 {"Content-Type": kind, "Sec-Fetch-Site": "same-origin"}),
+        "a stranger, at a list's action": ("/admin/media/bulk", {"Content-Type": kind}),
+        "a subscriber, signed in": ("/admin/media/upload", {
+            "Content-Type": kind, "Sec-Fetch-Site": "same-origin", "Origin": BASE,
+            "Cookie": "; ".join(f"{cookie.name}={cookie.value}" for cookie in sue.jar)}),
+    }
     stop = threading.Event()
-    sent = {"/admin/media/upload": 0, "/admin/media/bulk": 0}
+    told = {who: {} for who in senders}
 
-    def flood(path):
+    def flood(who):
+        path, headers = senders[who]
         while not stop.is_set():
-            raw("POST", path, headers, body, timeout=10)
-            sent[path] += 1
+            status, _ = raw("POST", path, headers, body, timeout=10)
+            told[who][status] = told[who].get(status, 0) + 1
 
-    strangers = [threading.Thread(target=flood, args=(path,), daemon=True) for path in sent for _ in range(2)]
-    for stranger in strangers:
-        stranger.start()
+    floods = [threading.Thread(target=flood, args=(who,), daemon=True) for who in senders]
+    for sender in floods:
+        sender.start()
     answers = {}
     until_then = time.time() + 12
     while time.time() < until_then:
@@ -628,21 +641,183 @@ def refused_uploads_take_no_copy_out():
             status, _ = raw("GET", path, {}, timeout=10)
             answers[status] = answers.get(status, 0) + 1
     stop.set()
-    for stranger in strangers:
-        stranger.join(timeout=30)
-    holds(scenario, "strangers sent uploads to both addresses all the while", min(sent.values()) >= 20, str(sent))
+    for sender in floods:
+        sender.join(timeout=30)
+    for who, statuses in told.items():
+        holds(scenario, f"{who}: sent refused uploads all the while", sum(statuses.values()) >= 20, str(statuses))
+        # Refused by the copy (redirected to sign in, forbidden, no form with files here), or
+        # that answer lost by the load balancer on the way. Never taken, and never a copy's error.
+        holds(scenario, f"{who}: every upload was refused", set(statuses) <= {302, 401, 403, 409, 415, 502}, str(statuses))
+    print("Refused uploads were answered: " + "; ".join(f"{who}: {statuses}" for who, statuses in told.items()))
     holds(scenario, "a visitor asked many times meanwhile", sum(answers.values()) >= 100, str(answers))
-    check(scenario, "what a visitor was answered while strangers sent refused uploads", answers, {200: answers.get(200, 0)})
+    check(scenario, "what a visitor was answered while refused uploads were sent", answers, {200: answers.get(200, 0)})
+    check(scenario, "how many web copies run afterwards", len(containers("web")), 2)
     for container in containers("web"):
         check(scenario, "a web copy's temporary folder afterwards: its files, and its kilobytes",
               (files_in(container), kept_over(container, 0)), ([], 0))
-    check(scenario, "items the strangers left", sql("select count(*) from media_items where title like 'flood%'"), "0")
+    check(scenario, "items the senders left", sql("select count(*) from media_items where title like 'flood%'"), "0")
 
 
-def the_load_balancer_keeps_nothing_it_does_not_hand_on():
-    """A proxy writes a request's body to its own disk before it hands it on, at every address.
-    This one takes 64 kB at most anywhere but at the address for uploads, and hands an upload
-    on as it arrives."""
+def a_file_without_a_name_is_seen(container):
+    """Tries the look itself: a file that is written to after its name was taken away, as nginx
+    writes a body it keeps, is counted in the folder's kilobytes. Answers how many it found."""
+    said = docker("exec", container, "sh", "-c",
+                  "exec 3>/tmp/look; rm /tmp/look; head -c 262144 /dev/zero >&3; df -k /tmp | tail -n 1", check_status=False)
+    return int(said.stdout.split()[2]) if len(said.stdout.split()) > 2 else -1
+
+
+def held_back(count, path, headers_of, body, look):
+    """Opens `count` connections through the load balancer, sends on each a request with all of
+    its body but the last 4 kB, calls `look` when every one of them has sent that, and then
+    lets each end: it reads the answer that has come, or sends the rest and reads it. Answers
+    with what `look` said and each connection's status."""
+    statuses = [None] * count
+    sent = threading.Semaphore(0)
+    go = threading.Event()
+
+    def one(number):
+        connection = None
+        try:
+            connection = socket.create_connection(("127.0.0.1", 8961), timeout=60)
+            head = f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8961\r\nContent-Length: {len(body)}\r\nConnection: close\r\n"
+            head += "".join(f"{key}: {value}\r\n" for key, value in headers_of(number).items()) + "\r\n"
+            try:
+                connection.sendall(head.encode() + body[:-4096])
+            finally:
+                sent.release()
+            go.wait(timeout=120)
+            if not select.select([connection], [], [], 0)[0]:
+                try:
+                    connection.sendall(body[-4096:])
+                except OSError:
+                    pass
+            answer = b""
+            while b"\r\n" not in answer:
+                piece = connection.recv(4096)
+                if not piece:
+                    break
+                answer += piece
+            statuses[number] = int(answer.split(b" ", 2)[1]) if answer.startswith(b"HTTP/") else "closed"
+        except OSError as error:
+            statuses[number] = type(error).__name__
+        finally:
+            if connection:
+                connection.close()
+
+    threads = [threading.Thread(target=one, args=(number,), daemon=True) for number in range(count)]
+    for thread in threads:
+        thread.start()
+    for _ in range(count):
+        sent.acquire(timeout=60)
+    time.sleep(1)
+    seen = look()
+    go.set()
+    for thread in threads:
+        thread.join(timeout=120)
+    return seen, statuses
+
+
+def the_load_balancer_keeps_no_body_at_any_address():
+    """The load balancer hands every body on as it arrives and writes none of it down, at any
+    address and whoever sends it: what is read of a body is the application's to decide. With a
+    small limit and its own keeping left on, it kept up to that limit for every connection."""
+    scenario = "bodies at the load balancer"
+    proxy = containers("proxy")[0]
+    copies = containers("web")
+    before = kilobytes_in(proxy)
+    # The look, tried first: it does see a file that has no name any more.
+    seen = a_file_without_a_name_is_seen(proxy) - before
+    holds(scenario, "a file without a name in the load balancer's folder is seen by the look", 256 <= seen <= 300, f"{seen} kB")
+    check(scenario, "what the load balancer holds when that file is closed, in kilobytes over before", kept_over(proxy, before), 0)
+
+    def folders():
+        most = 0
+        for _ in range(5):
+            most = max(most, kilobytes_in(proxy) - before)
+            time.sleep(0.2)
+        return most, [tmp_of(copy)[1] for copy in copies]
+
+    # Three hundred strangers' forms with a file of 60 kB each, at the sign-in, all held back at
+    # once. A third carry a visitor's own session and its token, a third a browser's word that
+    # the form is this site's, a third nothing.
+    guest = client()
+    call(guest, "GET", "/admin/login")
+    token = urllib.parse.unquote(next((cookie.value for cookie in guest.jar if cookie.name == "XSRF-TOKEN"), ""))
+    cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in guest.jar)
+    body, kind = multipart("held.pdf", b"%PDF-1.4\n" + b"\n" * (60 * 1024))
+
+    def headers_of(number):
+        said = {"Content-Type": kind}
+        if number % 3 == 0:
+            said.update({"X-XSRF-TOKEN": token, "Cookie": cookies})
+        elif number % 3 == 1:
+            said["Sec-Fetch-Site"] = "same-origin"
+        return said
+
+    (kept, in_copies), statuses = held_back(300, "/admin/login", headers_of, body, folders)
+    count = {status: statuses.count(status) for status in sorted(set(statuses), key=str)}
+    check(scenario, "what the load balancer kept of 300 forms of 60 kB on their way, in kilobytes", kept, 0)
+    check(scenario, "what the copies kept of them, in kilobytes", in_copies, [0] * len(copies))
+    # The application's own answer, from the form's headers: it takes no form with a file
+    # there. Each form is refused before it has arrived, so the load balancer may lose an
+    # answer on the way and say 502 itself; most arrive.
+    holds(scenario, "each form was answered that no form with a file is taken there (415), or that answer was lost (502)",
+          set(statuses) <= {415, 502} and statuses.count(415) >= 270, str(count))
+    check(scenario, "what the load balancer holds after them, in kilobytes over before", kept_over(proxy, before), 0)
+    print(f"Three hundred forms with a file, held back at the sign-in, were answered: {count}.")
+
+    # A stranger's text of 1.9 MB, just under what the application takes of a body that is no
+    # upload, sent to the sign-in and looked at when half of it has arrived.
+    text = json.dumps({"email": "nobody@example.test", "password": "x" * (1900 * 1024)}).encode()
+    seen, answer = half_sent("/admin/login", {"Content-Type": "application/json", "Accept": "application/json"}, text,
+                             lambda: (kilobytes_in(proxy) - before, [tmp_of(copy)[1] for copy in copies]))
+    check(scenario, "what the load balancer and the copies hold of a text of 1.9 MB on its way", seen, (0, [0] * len(copies)))
+    holds(scenario, "that text signs nobody in", answer is None or answer.status not in (200, 201, 302, 303) or
+          not answer.location.endswith("/admin"), str(answer and answer.status))
+    check(scenario, "what the load balancer holds afterwards, in kilobytes over before", kept_over(proxy, before), 0)
+
+    # A signed-in editor's saves, sent as the admin's page sends a form (JSON), each longer than
+    # the 64 kB a proxy with a small limit took: they reach the application, and what becomes
+    # of them is the application's to say. A note of 190 kB is kept, since a note's text may
+    # be that long. A description of 300 kB is refused by the application's own rule for that
+    # field, and not by the load balancer's 413.
+    eve = sign_in("editor@example.test")
+
+    def saved_as_json(method, path, values):
+        request = urllib.request.Request(BASE + path, method=method, data=json.dumps({"values": values}).encode())
+        request.add_header("Content-Type", "application/json")
+        request.add_header("X-Inertia", "true")
+        request.add_header("X-Inertia-Version", VERSION)
+        return send(eve, request)
+
+    mark = uuid.uuid4().hex[:8]
+    text = "<p>" + "A sentence of a long note. " * (190 * 1024 // 27) + "</p>"
+    noted = saved_as_json("POST", "/admin/notes", {"title": f"Long note {mark}", "body": text})
+    holds(scenario, "an editor's note of 190 kB is taken by the application", noted.status in (302, 303), str(noted.status))
+    kept_text = sql(f"select length(body) from notes where title = 'Long note {mark}'")
+    holds(scenario, "the application kept the note's text, all of it",
+          kept_text.isdigit() and int(kept_text) >= len(text) - 16, f"{kept_text} of {len(text)}")
+    answer = upload(eve, "Long description.pdf", b"%PDF-1.4\n%%EOF\n")
+    check(scenario, "the upload of a file to describe", answer.status, 201)
+    if answer.status == 201:
+        key = answer.json()["row"]["id"]
+        long = "A sentence of a long description. " * (300 * 1024 // 34)
+        described = saved_as_json("PUT", f"/admin/media/{key}/edit", {"title": "Long description", "caption": "", "description": long})
+        holds(scenario, "an editor's save of 300 kB is answered by the application (sent back to the form), not with 413",
+              described.status in (302, 303, 422), str(described.status))
+        shown = call(eve, "GET", f"/admin/media/{key}/edit", inertia=True)
+        said = json.dumps(shown.props().get("errors", {})) if shown.status == 200 else ""
+        holds(scenario, "the application says which field is too long", "description" in said, said[:200])
+        check(scenario, "what was kept of a description longer than the field takes",
+              sql(f"select length(description) from media_items where id = {int(key)}"), "0")
+        call(eve, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", key)])
+
+
+def the_load_balancer_takes_no_more_than_the_application_does():
+    """The load balancer's own limit is the application's: 2 MB of a body that is no upload, at
+    every address but the one for uploads. A longer body that says its length is refused by
+    the load balancer at once; one that doesn't is handed on until it is too long, and is
+    never taken. Nothing of either is kept."""
     scenario = "the load balancer"
     proxy = containers("proxy")[0]
     before = kilobytes_in(proxy)
@@ -651,16 +826,17 @@ def the_load_balancer_keeps_nothing_it_does_not_hand_on():
     pieces = [b"c" * 65536] * 160
     for path in ["/admin/login", "/", "/up", "/admin/media/bulk", "/admin/media/upload/", "/admin/media/upload/x",
                  "/admin/upload", "/admin/media/new/upload", "/nowhere"]:
-        status, headers = raw("POST", path, host, ten)
+        status, _ = raw("POST", path, host, ten)
         check(scenario, f"10 MB sent to {path}, its length said", status, 413)
-        holds(scenario, f"{path}: refused by the load balancer itself", "Server" in headers and "nginx" in headers.get("Server", ""), str(headers))
         check(scenario, f"{path}: what the load balancer holds afterwards, in kilobytes over before", kept_over(proxy, before), 0)
-        # The same with no length said: it is refused once more than the limit has arrived.
-        status, headers = raw("POST", path, host, chunks=pieces)
-        check(scenario, f"10 MB sent to {path} in pieces, no length said", status, 413)
+        # The same with no length said: handed on as it arrives, and refused by whoever
+        # finds it too long or not theirs to take, the application or the load balancer.
+        status, _ = raw("POST", path, host, chunks=pieces)
+        holds(scenario, f"10 MB sent to {path} in pieces, no length said, is not taken",
+              not isinstance(status, int) or status >= 400, str(status))
         check(scenario, f"{path}, in pieces: what the load balancer holds afterwards, in kilobytes over before",
               kept_over(proxy, before), 0)
-    # A form the size of the admin's own is taken there.
+    # A form the size of the admin's own is handed on.
     status, _ = raw("POST", "/admin/login", host, b"email=nobody%40example.test&password=" + b"x" * 2000)
     holds(scenario, "a form of two kilobytes is handed on", status not in (413, 502), str(status))
     # At the address for uploads a stranger's 10 MB is handed on as it arrives, refused by the
@@ -734,9 +910,18 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
     """An upload holds its file in a copy's temporary folder while it is on its way, so the
     admin counts uploads at the door: two a person, four a copy. One author sends 24 uploads of
     10 MB at once, then keeps twenty connections up for 25 seconds, each with an upload that is
-    all but there, while an editor uploads files of 3 MB. Everyone is answered 201, or 429
-    (come back): nobody an error or a closed connection. The copies' temporary folders never
-    hold more than the README's sum."""
+    all but there, and keeps further uploads of 10 MB coming all that time, while an editor
+    uploads files of 3 MB. Everyone is answered 201, or 429 (come back): nobody an error, the
+    load balancer's 502 or a closed connection. The copies' temporary folders never hold more
+    than the README's sum.
+
+    An upload that finds no place is answered once its body has gone by, read and dropped by
+    the copy, so the load balancer has an answer to hand back. Before the admin did that, it
+    answered at once and closed, and the load balancer told some of those senders 502.
+
+    What is stored is bounded, since the test's store keeps its files in memory: the uploads
+    that keep coming find every place of the author's taken by the connections kept up, so
+    none of them is stored."""
     scenario = "uploads on their way"
     eve = sign_in("editor@example.test")
     big = b"%PDF-1.4\n" + b"\n" * (10 * 1024 * 1024 - 15) + b"%%EOF\n"
@@ -781,30 +966,40 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
                              daemon=True) for number in range(20)]
     for sender in kept:
         sender.start()
+    # Once the connections kept up hold the author's places in both copies, four senders keep
+    # whole uploads of 10 MB coming, one after another, until a second before the end.
+    time.sleep(2)
+    coming = []
+
+    def keep_coming(number):
+        while time.time() < until_then - 1:
+            coming.append(told(art, f"Coming {number}.pdf", big))
+            time.sleep(0.2)
+
+    more = [threading.Thread(target=keep_coming, args=(number,), daemon=True) for number in range(4)]
+    for sender in more:
+        sender.start()
     while time.time() < until_then:
         editors.append(told(eve, "Honest meanwhile.pdf", honest))
         time.sleep(1)
-    for sender in kept:
+    for sender in kept + more:
         sender.join(timeout=200)
+    authors += coming
     over.set()
     watching.join(timeout=10)
     count = lambda answers: {status: answers.count(status) for status in sorted(set(answers), key=str)}
-    # A copy turns an upload away the moment it has read who sends it, and closes. The load
-    # balancer is still handing the body on then, and sometimes loses the copy's answer: it
-    # says 502 to the sender where the copy said 429, and writes into its log that it could
-    # not send on. So a 502 is counted with the 429s, and each has such a line.
-    lost = [line for line in logged(proxy, began).splitlines()
-            if "while sending request to upstream" in line and "/admin/media/upload" in line]
-    turned_away = lambda answers: answers.count(429) + answers.count(502)
-    holds(scenario, "the author was taken (201) or turned away (429, or the load balancer's 502 for it) every time",
-          set(authors) <= {201, 429, 502}, str(count(authors)))
-    holds(scenario, "each 502 is an answer the load balancer lost while it handed an upload on",
-          authors.count(502) <= len(lost), f"{authors.count(502)} answers, {len(lost)} lines in its log")
-    holds(scenario, "of 24 at once, some were taken and most were turned away",
-          at_once.count(201) >= 2 and turned_away(at_once) >= 12, str(count(at_once)))
+    # What the load balancer wrote into its own log about handing an upload on: nothing.
+    lost = [line for line in logged(proxy, began).splitlines() if "upstream" in line and "/admin/media/upload" in line]
+    check(scenario, "lines in the load balancer's log about an upload it could not hand on or answer", lost[:2], [])
+    holds(scenario, "the author was taken (201) or told to come back (429) every time",
+          set(authors) <= {201, 429}, str(count(authors)))
+    holds(scenario, "of 24 at once, some were taken and most were told to come back",
+          at_once.count(201) >= 2 and at_once.count(429) >= 12, str(count(at_once)))
     # Two places a person in each of two copies: at most four connections hold an upload.
-    holds(scenario, "of the twenty connections kept up, sixteen or more were turned away at once",
-          turned_away(authors[len(at_once):]) >= 16, str(count(authors[len(at_once):])))
+    holds(scenario, "of the twenty connections kept up, sixteen or more were told to come back",
+          authors[len(at_once):len(at_once) + 20].count(429) >= 16, str(count(authors[len(at_once):len(at_once) + 20])))
+    holds(scenario, "the uploads that kept coming were each told to come back, with their bodies gone by",
+          len(coming) >= 20 and set(coming) == {429}, str(count(coming)))
     # About one a second for half a minute; how many exactly is the machine's pace.
     holds(scenario, "the editor was answered 201 every time: the author's uploads took none of the editor's places",
           len(editors) >= 10 and set(editors) == {201}, str(count(editors)))
@@ -821,7 +1016,8 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
     for copy in copies:
         check(scenario, "a copy's temporary folder afterwards, in kilobytes", kept_over(copy, 0), 0)
     # What was sent is deleted again: the store of the test keeps its files in memory.
-    sent = sql("select id from media_items where title like 'Flood %' or title like 'Kept up %' or title like 'Honest %'").split()
+    sent = sql("select id from media_items where title like 'Flood %' or title like 'Kept up %' or "
+               "title like 'Coming %' or title like 'Honest %'").split()
     for start in range(0, len(sent), 20):
         deleted = call(eve, "POST", "/admin/media/bulk", [("action", "delete")] + [("ids[]", key) for key in sent[start:start + 20]])
         holds(scenario, "the uploads are deleted again", deleted.status in (302, 303), str(deleted.status))
@@ -894,13 +1090,10 @@ def a_file_as_large_as_the_library_takes_goes_through(art):
     proxy = containers("proxy")[0]
     sent = b"%PDF-1.4\n" + b"\n" * (9 * 1024 * 1024) + b"%%EOF\n"
     before = kilobytes_in(proxy)
-    # The look itself is tried first, on a form the load balancer does keep while it arrives
-    # (48 kB, at the address for signing in): it sees the half that has arrived.
-    seen, _ = half_sent("/admin/login", {"Content-Type": "application/x-www-form-urlencoded"}, b"a=" + b"b" * 48000,
-                        lambda: kilobytes_in(proxy) - before)
-    holds(scenario, "a form on its way is seen in what the load balancer holds", seen >= 8, f"{seen} kB")
-    check(scenario, "what the load balancer holds when that form has been answered, in kilobytes over before",
-          kept_over(proxy, before), 0)
+    # The look itself is tried first: it sees a file that is written to after its name is gone.
+    seen = a_file_without_a_name_is_seen(proxy) - before
+    holds(scenario, "a file without a name in the load balancer's folder is seen by the look", 256 <= seen <= 300, f"{seen} kB")
+    check(scenario, "what the load balancer holds when that file is closed, in kilobytes over before", kept_over(proxy, before), 0)
     # The upload, sent in two halves, with the same look between them: it is handed on as it
     # arrives, so while it is on its way the load balancer holds nothing of it.
     body, kind = multipart("Nine Megabytes.pdf", sent)
@@ -1104,7 +1297,8 @@ def main():
     if item:
         a_picture_put_into_a_text_is_shown_to_visitors(art, item)
     refused_uploads_take_no_copy_out()
-    the_load_balancer_keeps_nothing_it_does_not_hand_on()
+    the_load_balancer_takes_no_more_than_the_application_does()
+    the_load_balancer_keeps_no_body_at_any_address()
     the_load_balancer_names_no_copy()
     the_admins_pages_name_the_folder_pictures_come_from()
     a_strangers_form_with_a_file_is_written_nowhere()

@@ -404,10 +404,10 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   the bodies had arrived and 81,920 kB at the most, with the files in a bucket and on the local disk alike; four
   pictures of that size held 40,560 kB. `tests/stack/compose.yml` gives each copy 96 MB, and `./test-all.sh` sends
   one person's 24 uploads of 10 MB at once there, then keeps twenty connections up for 25 seconds with such an
-  upload each, while someone else uploads files of 3 MB: the folders hold no more than the sum, the first person is
-  taken (`201`) or turned away (`429`), and the other is taken every time. Raise either setting and the folder has
-  to grow with it. An upload that finds no place is told to come back (`429`), and the
-  admin's page sends it again by itself.
+  upload each and keeps further ones coming, while someone else uploads files of 3 MB: the folders hold no more
+  than the sum, the first person is taken (`201`) or told to come back (`429`) every time, and the other is taken
+  every time. Raise either setting and the folder has to grow with it. An upload that finds no place is told to
+  come back once its body has gone by, read and dropped, and the admin's page sends it again by itself.
   An upload is run to its end even when its sender hangs up, and it keeps its place until then, so a file a copy
   still holds is still counted (`tests/waits/waits.py`). Only someone who may upload can have a copy write to the
   folder: a form with a file in it is read only when a header proves where it comes from, and at the address for
@@ -448,9 +448,11 @@ What several copies cost, as Spatie's library works:
   pictures are shown at full size meanwhile. A second worker for that queue alone shortens the wait:
   `queue:work --queue=media-sizes`, beside the first.
 - Spatie's own console commands (`media-library:clear`, `media-library:clean`, `media-library:regenerate`) come
-  along, and work on Spatie's table. They know nothing of the library's own rows. Don't run `media-library:clear`
-  against the library's items (the owner kind `media_item`): it removes the files and Spatie's rows and leaves the
-  library's, which then list items that have no file.
+  along, and work on Spatie's table. They know nothing of the library's own rows. So the package listens for the
+  event Spatie's library sends when it has deleted a media, and removes the item that owned it, in the transaction
+  that deleted the media: `media-library:clear media_item` empties the library, items and files, and so does an
+  application's own call of Spatie's library for one media. It leaves no item without a file
+  (`tests/queue.rs`). The library's own deletion removes its items itself and runs the queries it ran before.
 - A copy that dies between writing a file to the store and recording it leaves a file nothing points to. Spatie's
   `media-library:clean` finds such files; it asks for every writer to be stopped while it runs.
 
@@ -508,20 +510,27 @@ Spatie's own, which this package reads through Spatie's library:
 | `MEDIA_QUEUE` | `media` | The queue the removals of deleted files are put on. The sizes wait on `media-sizes`. |
 | `MEDIA_QUEUE_CONNECTION` | the application's | The queue connection. |
 
-An application that raises the largest file also raises the framework's `SERVER_BODY_TIMEOUT`: a request's body
-has sixty seconds to arrive unless that is set, which is ten megabytes at 1.4 megabits a second. And it raises the
-limit of whatever stands in front of the application, at the address for uploads and nowhere else.
+How long an upload may be on its way is the admin's to say, and its README does, with what it measured: five
+minutes from the first byte to the answer, and the framework's `SERVER_BODY_TIMEOUT` for a body that stops coming.
+An application that raises the largest file also raises the limit of whatever stands in front of the application,
+at the address for uploads and nowhere else.
 
 ### A proxy in front
 
-A proxy such as nginx writes a request's body to its own disk before it hands the request on, at every address,
-whoever sent it: it keeps what it lets in. A limit raised for the whole site lets anyone have the proxy store that
-much with a request to any address, the sign-in included. So the limit stays small everywhere, and the one address
-that takes a file gets the larger one, with the body handed on as it arrives:
+A proxy that buffers request bodies, as nginx does unless it is told otherwise, writes a body to its own disk
+before it hands the request on, at every address, whoever sent it, and before the application has said anything:
+it keeps what it lets in. A limit raised for the whole site lets anyone have the proxy store that much with a
+request to any address, the sign-in included, and a small limit still lets it store that much for every
+connection open to it. So the proxy keeps nothing: it hands every body on as it arrives, and the application
+decides what is read. The admin answers a form with a file in it from the request's headers, at every address that
+was not made for files. The proxy's own limit is then the application's: what the framework takes of a body that
+is no upload (2 MB unless set), and a file's size at the address for uploads and nowhere else:
 
 ```nginx
-# Everywhere: a form of the admin is a few kilobytes.
-client_max_body_size 64k;
+# Everywhere: a body is handed on as it arrives, and nothing of it is written here.
+proxy_request_buffering off;
+# What the application itself takes of a body that is no upload.
+client_max_body_size 2m;
 
 location / {
     proxy_pass http://web;
@@ -530,23 +539,33 @@ location / {
 # The address for uploads, and no other: the admin's path, one name, and `upload`.
 location ~ ^/admin/[^/]+/upload$ {
     client_max_body_size 11m;        # the largest file (MEDIA_MAX_FILE_SIZE) and the form around it
-    proxy_request_buffering off;     # handed on as it arrives: nothing of it is written here
     proxy_pass http://web;
 }
 ```
 
-The admin answers an upload it will not read (from someone who isn't signed in, or who may not upload, or who
-already has two uploads on their way) before the upload has arrived, and closes the connection. A front that counts
-such a request as a failure of the copy that answered it must be told not to: with nginx, `max_fails=0` on the
-copies. Otherwise anyone can take every copy out of use by sending uploads, and visitors are answered 502.
+It is the block the admin's README teaches, and `./test-all.sh` checks that the two and
+`tests/stack/nginx.conf` say the same in these lines. The two-copy test then attacks it: three hundred strangers'
+forms with a file of 60 kB each, held back at the sign-in all at once, leave nothing in the proxy's temporary
+folder nor in a copy's (the folder's kilobytes are asked of its file system, which counts a file nginx has taken
+the name from); a stranger's text of 1.9 MB on its way leaves nothing either; and a signed-in editor's note of
+190 kB reaches the application and is kept, where a proxy with a small limit answered it `413`.
 
-One thing nginx can't be told: it is still handing the upload's body on when the copy answers and closes, and it
-sometimes loses that answer and tells the sender `502` in its place. In the runs of the two-copy test that
-happened to between none and a quarter of the uploads that a copy turned away with `429` because their sender had
-two on their way already (0 of 16, 2 of 36, 3 of 24, 4 of 16), and to no upload that was taken. The admin's page
-sends one file at a time, so a person meets it only with uploads running in three windows at once: the third is
-then told "could not be uploaded", where without a proxy it would have been sent again by itself. The test counts
-each such `502` against a line in nginx's own log.
+**What a refused sender is told, and by whom.** The admin answers an upload it will not read at all, from someone
+who isn't signed in or who may not add files, before the upload has arrived, and closes the connection with the
+body unread. So does it answer a form with a file sent to any other address. A front that counts such a request
+as a failure of the copy that answered it must be told not to: with nginx, `max_fails=0` on the copies. Otherwise
+anyone can take every copy out of use by sending uploads, and visitors are answered 502. With it, a visitor's page
+is answered 200 all the while such uploads are sent (the two-copy test sends them for twelve seconds).
+
+nginx is still handing such a body on when the copy answers and closes, and now and then it loses that answer
+and tells the sender `502` in its place. That is what a stranger, and someone who may not add files, may see where
+the copy said `403`, `415` or sent them to sign in: in two runs of the two-copy test between one in nine and one
+in six of their refused uploads (459 of 3,243 in the first, 922 of 6,820 in the second), and 14 and 12 of the 300
+forms held back at the sign-in. Nobody who may add files is told so: an upload of theirs that finds no place is
+answered `429` once its body has gone by, read and dropped by the copy, so there is an answer to hand back. In
+the same runs one author's 24 uploads of 10 MB at once, twenty connections kept up with such an upload each and
+four senders that kept whole uploads coming for 25 seconds were answered `201` 8 times and `429` 201 and 211
+times, with no line about an upload in nginx's log, and an editor's uploads meanwhile were each taken.
 
 `tests/stack/nginx.conf` and `tests/stack/compose.yml` are a whole example of this, with two copies and a worker,
 and `./test-all.sh` runs them and attacks what they say. One thing to know of them: in the moment after a copy has

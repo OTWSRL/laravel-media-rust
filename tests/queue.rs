@@ -433,5 +433,19 @@ async fn an_item_goes_with_its_media_when_spaties_own_command_deletes_it(app: Ap
     assert!(item(gone).await.is_none());
     assert!(item(kept).await.is_some() && media_of(kept).await.is_some());
 
+    // A media of the application's own, of another kind of owner that happens to have the key
+    // an item has: deleted, it takes no item with it.
+    let theirs = library
+        .add_media_from_bytes(
+            &spatie_medialibrary::ModelRef::new("article", kept),
+            "theirs.pdf",
+            files::pdf(),
+        )
+        .to_media_collection("default", None)
+        .await
+        .map_err(laravel::Error::from)?;
+    library.delete_media(theirs.id).await.map_err(laravel::Error::from)?;
+    assert!(item(kept).await.is_some() && media_of(kept).await.is_some());
+
     Ok(())
 }
