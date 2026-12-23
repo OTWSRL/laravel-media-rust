@@ -177,6 +177,7 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
         "a save with a new title ran:\n  {}",
         ran.join("\n  ")
     );
+    assert_holds_rows_by_their_keys_alone(&ran, 3);
 
     // Deleting one file, and what each further file adds.
     let one = uploaded(&app, &eves, "one.png", &files::png(8, 8)).await;
@@ -184,6 +185,7 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
     bulk(&app, &eves, "delete", &[one]).await.assert_redirect();
     let ran = queries.take();
     assert_eq!(ran.len(), DELETE, "deleting one file ran:\n  {}", ran.join("\n  "));
+    assert_holds_rows_by_their_keys_alone(&ran, 1);
     let mut three = Vec::new();
     for number in 0..3 {
         three.push(uploaded(&app, &eves, &format!("three-{number}.png"), &files::png(8, 8)).await);
@@ -197,6 +199,7 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
         "deleting three files ran:\n  {}",
         ran.join("\n  ")
     );
+    assert_holds_rows_by_their_keys_alone(&ran, 1);
 
     // An author's deletion of their own file costs what an editor's does, and one that is
     // refused, of an editor's file, reads the file once and holds nothing: no statement of it
@@ -250,8 +253,9 @@ const UPLOAD: usize = 12;
 /// itself: the item, held; the person again, their row and their grants; the write. Whether
 /// the file is the person's to save is settled from the form's reading, before the item is held.
 const SAVE: usize = 9;
-/// What a new title adds to a save: Spatie's row for the file, held and read in one, and
-/// Spatie's own save of it, which holds the row, writes it and reads it back.
+/// What a new title adds to a save: Spatie's row for the file, held and read in one, by its key
+/// as the form read it, and Spatie's own save of it, which holds the row, writes it and reads
+/// it back.
 const RENAME: usize = 4;
 /// What deleting one file runs. The admin's two. The filters' counts, which the admin asks
 /// for to know where to send the person afterwards. The ticked files and whose each is, read
@@ -259,7 +263,12 @@ const RENAME: usize = 4;
 /// holds them. Spatie's rows for them, held too, so that a size written meanwhile is not left
 /// in the store: one query however many files are deleted. The person again. Then Spatie's:
 /// the item's media, the media by its key, its row gone.
-const DELETE: usize = 11;
+///
+/// It was 11 until Spatie's rows were held each by its key: their keys are read first, with
+/// nothing held, one reading however many files are deleted. Held by their owner in one
+/// statement, as they were, the rows a server looked at were held too: on MariaDB every row of
+/// the table, so that a deletion waited for every upload whose file was on its way to the store.
+const DELETE: usize = 12;
 /// What each further file adds to a deletion: Spatie's three.
 const EACH_DELETED: usize = 3;
 /// What a deletion runs that is refused because a file is not the person's to delete: the
@@ -268,6 +277,47 @@ const REFUSED_DELETE: usize = 4;
 /// What a save runs that is refused for the same reason: the admin's two, and the item and
 /// its media as the form reads them.
 const REFUSED_SAVE: usize = 4;
+
+/// Every reading among `ran` that holds rows for the rest of its transaction names them by
+/// their key and by nothing else, and there are `least` of them or more. MySQL and MariaDB hold
+/// every row such a reading looks at, whether or not it answers with it, so one that named
+/// rows by anything else could wait for rows that are nobody's to wait for. SQLite has no
+/// such reading: there the framework leaves the words out, and nothing is asked.
+fn assert_holds_rows_by_their_keys_alone(ran: &[String], least: usize) {
+    let holding: Vec<String> = ran
+        .iter()
+        .map(|sql| sql.to_lowercase().replace(['`', '"'], ""))
+        .filter(|sql| sql.contains(" for update") || sql.contains(" for share"))
+        .collect();
+    if driver() == "sqlite" {
+        assert!(holding.is_empty(), "SQLite was sent:\n  {}", holding.join("\n  "));
+        return;
+    }
+    assert!(
+        holding.len() >= least,
+        "{} readings held rows, and {least} or more were to:\n  {}",
+        holding.len(),
+        ran.join("\n  ")
+    );
+    for sql in &holding {
+        let condition = sql
+            .split_once(" where ")
+            .map(|(_, rest)| rest)
+            .and_then(|rest| rest.split(" for ").next())
+            .map(|rest| rest.split(" order by ").next().unwrap_or(rest))
+            .map(|rest| rest.split(" limit ").next().unwrap_or(rest))
+            .unwrap_or_default();
+        let by_key = ["media.id", "media_items.id"].iter().any(|key| {
+            condition
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.starts_with(" = ") || rest.starts_with(" in ("))
+        });
+        assert!(
+            by_key && !condition.contains(" and ") && !condition.contains(" or "),
+            "a reading holds rows it names by something other than their key: {sql}"
+        );
+    }
+}
 
 /// Whether none of the statements writes, or holds a row for the rest of a transaction.
 fn holds_nothing(ran: &[String]) -> bool {

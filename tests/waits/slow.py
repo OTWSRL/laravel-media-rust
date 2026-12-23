@@ -10,8 +10,11 @@ What is asked:
 - While one person's file of nine megabytes is on its way, and fourteen small changes of the same
   person arrive: another author's upload, an editor's library page, an editor's save and a
   stranger's sign-in page are each answered at once, the fourteen too, and the site holds one
-  connection of its database in a transaction: the upload's. Not asked on SQLite, where it is
-  not so: SQLite has one writer, and whatever writes waits for a file on its way.
+  connection of its database in a transaction: the upload's. So are an editor's save of a new
+  title and an editor's deletion, which each hold Spatie's row of their file: by its key, since
+  a server that is asked to hold the rows of an owner may look at, and so wait for, the row the
+  upload on its way has written (MariaDB did). Not asked on SQLite, where it is not so: SQLite
+  has one writer, and whatever writes waits for a file on its way.
 - A deletion that names someone else's file beside files that are being written is refused at
   once, and holds nothing.
 - An upload asks who is sending when its file is written. While the file is on its way the sender
@@ -202,8 +205,8 @@ OUT = {
 def nobody_waits_for_a_file_on_its_way(store):
     """One person's file of nine megabytes is on its way to the store, and the same person sends
     fourteen small changes. Nobody waits for the file: not the fourteen, not another author's
-    upload, not an editor's page or save, not a stranger's sign-in page; and the site holds one
-    connection of its database in a transaction."""
+    upload, not an editor's page, save, save of a new title or deletion, not a stranger's sign-in
+    page; and the site holds one connection of its database in a transaction."""
     scenario = "a file on its way"
     author, other, editor = (w.sign_in(f"{who}@example.test") for who in ("author", "author2", "editor"))
     mark = uuid.uuid4().hex[:6]

@@ -186,7 +186,12 @@ which is why the admin doesn't run on them unless told to.
 when the title changed. A deletion holds the rows of the files it deletes, and Spatie's rows for them. An upload
 holds the rows it writes itself, which nobody else knows of. So a change waits for another change of the same
 file, and for nothing else; nothing slow is done while a row of an existing file is held, since only an upload
-writes to the store. Whether a file is the person's to change is settled before any of its rows is held, by what
+writes to the store. Every row is held by its own key: MySQL and MariaDB hold each row that a reading which holds
+looks at, whether or not it is one of the rows asked for, and a row named by its key is the only one looked at.
+Asked for Spatie's rows by their owner, MariaDB walked that whole table, and an editor's deletion and an editor's
+save of a title each waited eight seconds for another person's file on its way to a store made slow; held by
+their keys, each was answered in 0.03 s (`tests/waits/slow.py`, on the three servers; `tests/queries.rs`: every
+reading of a save and of a deletion that holds rows names them by their key and by nothing else). Whether a file is the person's to change is settled before any of its rows is held, by what
 the request arrived with: a save or a deletion that is refused for that holds nothing, and nobody waits for it
 (`tests/waits/waits.py` holds the rows such a change would need and finds it refused at once, on the three
 servers; `tests/queries.rs`: no statement of it holds a row). The right is then asked once more behind the rows.
@@ -770,7 +775,7 @@ The admin's own two queries come first on every page: the signed-in user, and ev
 | A refused upload | 4 |
 | A save | 9, and 4 more when the title changed |
 | A save of someone else's file that is refused | 4, none of which holds a row |
-| Deleting one file | 11, and 3 more for each further file, and what the queue writes for each |
+| Deleting one file | 12, and 3 more for each further file, and what the queue writes for each |
 | A deletion of someone else's file that is refused | 4, none of which holds a row |
 | The Media Settings screen | 4: the saved places, and how many files each holds |
 | A bucket's form there | 3, and 2 for the form of a new one |
@@ -781,8 +786,9 @@ one for the names of the uploaders. None grows with the number of files, and `te
 number. On MySQL, which can't hand back a row it wrote, an upload is two more. Two of an upload's twelve are the
 admin asking who is sending once more when the upload's body has arrived, two are the library asking the same when
 the file is written, and one is the saved places, read to learn where the file goes. A deletion reads the ticked
-files once with nothing held, to refuse it before it holds a row when one isn't the person's to delete; its
-eleven are the eleven it ran before. Where sessions are kept in the database or in files, each look at who is
+files once with nothing held, to refuse it before it holds a row when one isn't the person's to delete, and then
+the keys of Spatie's rows for them, once however many files there are, so that each of those rows is held by its
+key: that reading is the twelfth, and a deletion that is refused doesn't run it. Where sessions are kept in the database or in files, each look at who is
 asking before a change also asks whether the session is still stored: one query more for a save and for a
 deletion, two for an upload.
 

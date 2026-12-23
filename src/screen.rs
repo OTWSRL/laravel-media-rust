@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::db::{self, Condition};
 use laravel::http::UploadedFile;
-use laravel::model::{create, update};
+use laravel::model::{Model, create, update};
 use laravel::prelude::Request;
 use laravel::time::Timestamp;
 use otwdesign_admin::{
@@ -225,6 +225,8 @@ fn row(listed: &Listed, file: Option<Attachment>, rights: &Rights) -> Row {
 struct Opened {
     item: Item,
     file: Option<Attachment>,
+    /// The key of the row Spatie's library keeps for the file, when it keeps one.
+    media: Option<i64>,
 }
 
 #[laravel::once]
@@ -234,12 +236,14 @@ async fn opened(id: i64) -> laravel::Result<Option<Arc<Opened>>> {
     };
     let library = laravel::resolve::<MediaLibrary>().await?;
     let media = media_of(&library, &[id]).await?;
-    let file = match media.get(&id) {
+    let media = media.get(&id);
+    let file = match media {
         Some(media) => Some(shown::attachment(&library, &Facts::of(&item), media).await?),
         None => None,
     };
+    let media = media.map(|media| media.id);
 
-    Ok(Some(Arc::new(Opened { item, file })))
+    Ok(Some(Arc::new(Opened { item, file, media })))
 }
 
 /// An id from an address or a form, when it could be an item's key.
@@ -400,7 +404,8 @@ fn a_character_the_database_cant_keep(error: &laravel::Error) -> bool {
     })
 }
 
-/// Holds the rows Spatie's library keeps for the items `ids`, until the transaction ends.
+/// Holds the rows Spatie's library keeps for the items `ids`, until the transaction ends. `keys`
+/// are those rows' own keys, as they were read before anything was held.
 ///
 /// Spatie's library reads a file's row without holding it, queues the removal of the files that
 /// reading names, and then deletes the row. A worker that wrote a size's file in between would
@@ -409,21 +414,63 @@ fn a_character_the_database_cant_keep(error: &laravel::Error) -> bool {
 ///
 /// The rows are held through Spatie's own model of its table, and nothing is written to them
 /// here. What they hold is handed back: which files each names, as they stand while held.
-async fn hold_media(ids: &[i64]) -> laravel::Result<Vec<Media>> {
-    let mut keys = Vec::with_capacity(ids.len());
-    for id in ids {
-        // The owner's key as Spatie's library stores it: its own type, written as JSON.
-        keys.push(serde_json::to_string(&ModelRef::new(OWNER, *id).id)?);
+///
+/// A row is held by its own key and by nothing else. MySQL and MariaDB hold every row that a
+/// reading which holds looks at, not only the rows it answers with, and which rows it looks at
+/// is the server's choice: asked for the rows of an owner, MariaDB walked the whole table, and
+/// so waited for the row of every upload whose file was still on its way to the store. A row
+/// named by its key is the one row looked at, on every database. So which rows they are is
+/// read beforehand, with nothing held and outside the transaction: on those two servers a
+/// transaction answers every plain reading as things stood at its first one, and the first
+/// one has to come after the rows are held, or what a worker wrote down while this waited for
+/// the row would not be in what Spatie's library then reads.
+async fn hold_media(ids: &[i64], keys: &[i64]) -> laravel::Result<Vec<Media>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
     }
+    let owners = owners_as_stored(ids)?;
     let held: Vec<MediaRecord> = MediaRecord::query()
-        .filter(MediaRecord::owner_kind.eq(OWNER))
-        .filter(MediaRecord::owner_id.is_in(keys))
+        .filter(MediaRecord::id.is_in(keys.to_vec()))
         .order_by(MediaRecord::id.asc())
         .lock_for_update()
         .get()
         .await?;
 
-    Ok(held.into_iter().map(|record| record.data).collect())
+    // A row is one of these items' by what it says now that it is held.
+    Ok(held
+        .into_iter()
+        .filter(|record| record.owner_kind == OWNER && owners.contains(&record.owner_id))
+        .map(|record| record.data)
+        .collect())
+}
+
+/// The keys of the rows Spatie's library keeps for the items `ids`: a plain reading, which
+/// holds nothing.
+async fn media_keys(ids: &[i64]) -> laravel::Result<Vec<i64>> {
+    let owners = owners_as_stored(ids)?;
+    let rows: Vec<MediaKey> = db::table(MediaRecord::META.table)
+        .filter(MediaRecord::owner_kind.eq(OWNER))
+        .filter(MediaRecord::owner_id.is_in(owners))
+        .order_by(MediaRecord::id.asc())
+        .select(["id"])
+        .get()
+        .await?;
+
+    Ok(rows.into_iter().map(|row| row.id).collect())
+}
+
+/// The key of a row Spatie's library keeps for a file.
+#[derive(Debug, Clone, Copy, db::FromRow)]
+struct MediaKey {
+    id: i64,
+}
+
+/// The items `ids` as Spatie's library names the owner of a file in its table: its own type,
+/// written as JSON.
+fn owners_as_stored(ids: &[i64]) -> laravel::Result<Vec<String>> {
+    ids.iter()
+        .map(|id| Ok(serde_json::to_string(&ModelRef::new(OWNER, *id).id)?))
+        .collect()
 }
 
 /// What a deletion took away: the items, and Spatie's records of their files as they stood.
@@ -791,9 +838,12 @@ impl<U: AdminUser> Resource for Library<U> {
             laravel::abort!(403);
         }
         let values = values.clone();
+        // Spatie's row for the file, by its key as the form read it: a save of a new title
+        // holds that row, and a row is held by its key.
+        let media = opened.media;
 
         actor::to_the_end(async move {
-            let saved = match actor::change(async |_| save::<U>(id, &arrived, &values).await).await {
+            let saved = match actor::change(async |_| save::<U>(id, media, &arrived, &values).await).await {
                 Ok(saved) => saved,
                 Err(error) if a_character_the_database_cant_keep(&error) => {
                     return Ok(Some(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE))));
@@ -832,7 +882,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 // person's to delete refuses the whole action here, before any row is held:
                 // nobody waits for a deletion that is refused.
                 let theirs = match deletable(&arrived, &ids).await {
-                    Ok(theirs) if theirs.is_empty() => break Ok(Vec::new()),
+                    Ok(theirs) if theirs.files.is_empty() => break Ok(Vec::new()),
                     Ok(theirs) => theirs,
                     Err(refused) => break Err(refused),
                 };
@@ -903,8 +953,14 @@ impl<U: AdminUser> Resource for Library<U> {
 }
 
 /// Saves a file's details, inside a transaction, and answers with who saved them. `None` when
-/// there is no such file.
-async fn save<U: AdminUser>(id: i64, arrived: &Actor, values: &Values) -> laravel::Result<Option<i64>> {
+/// there is no such file. `media` is the key of Spatie's row for the file, as it was read
+/// before anything was held.
+async fn save<U: AdminUser>(
+    id: i64,
+    media: Option<i64>,
+    arrived: &Actor,
+    values: &Values,
+) -> laravel::Result<Option<i64>> {
     let held: Vec<Item> = Item::query()
         .filter(Item::id.eq(id))
         .order_by(Item::id.asc())
@@ -944,7 +1000,7 @@ async fn save<U: AdminUser>(id: i64, arrived: &Actor, values: &Values) -> larave
         // before it is read, as a deletion holds it: the worker's writing waits that moment,
         // or has been done and is in what is read. A record the hold doesn't reach, in an
         // application whose media have a model and a table of their own, is read as before.
-        let held = hold_media(&[item.id]).await?.pop();
+        let held = hold_media(&[item.id], media.as_slice()).await?.pop();
         let media = match held {
             Some(media) => Some(media),
             None => media_of(&library, &[item.id]).await?.remove(&item.id),
@@ -969,13 +1025,23 @@ struct Ticked {
     uploader_id: i64,
 }
 
+/// What a deletion was asked for, as it was read before anything was held: the files, and the
+/// keys of the rows Spatie's library keeps for them.
+#[derive(Debug, Clone)]
+struct Selection {
+    files: Vec<Ticked>,
+    media: Vec<i64>,
+}
+
 /// The files among `ids` that are there, each with who uploaded it, when every one of them is
-/// the person's to delete by what their request arrived with: a `403` when one is not.
+/// the person's to delete by what their request arrived with: a `403` when one is not. With
+/// them, the keys of Spatie's rows for them, which a deletion holds each by its key
+/// ([`hold_media`]): one reading more, and only for a deletion that goes on.
 ///
 /// Read with nothing held, and outside any transaction. A deletion that is refused is refused
 /// here: it never holds a row of a file its sender may not delete, so nobody who may can be
 /// made to wait for it.
-async fn deletable(arrived: &Actor, ids: &[i64]) -> laravel::Result<Vec<Ticked>> {
+async fn deletable(arrived: &Actor, ids: &[i64]) -> laravel::Result<Selection> {
     let rights = arrived.rights().await?;
     let ticked: Vec<Ticked> = db::table(TABLE)
         .filter(Item::id.is_in(ids.to_vec()))
@@ -986,8 +1052,13 @@ async fn deletable(arrived: &Actor, ids: &[i64]) -> laravel::Result<Vec<Ticked>>
     if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
         laravel::abort!(403);
     }
+    let media = if ticked.is_empty() {
+        Vec::new()
+    } else {
+        media_keys(&ticked.iter().map(|ticked| ticked.id).collect::<Vec<_>>()).await?
+    };
 
-    Ok(ticked)
+    Ok(Selection { files: ticked, media })
 }
 
 /// Why a deletion ended with nothing changed: one of its files was no longer there when its
@@ -1003,7 +1074,7 @@ impl std::fmt::Display for SomeoneElseDeleted {
 
 impl std::error::Error for SomeoneElseDeleted {}
 
-/// Deletes the files `ticked`, inside a transaction, and answers with them and with what
+/// Deletes the files of `selection`, inside a transaction, and answers with them and with what
 /// Spatie's library recorded of each. It ends with [`SomeoneElseDeleted`], and nothing
 /// changed, when one of them was no longer there.
 ///
@@ -1011,7 +1082,8 @@ impl std::error::Error for SomeoneElseDeleted {}
 /// ([`deletable`]). Behind those rows the person is asked again, as they are now, and one
 /// file that is no longer theirs to delete refuses the whole action: the transaction ends,
 /// and the rows are as they were.
-async fn delete<U: AdminUser>(arrived: &Actor, ticked: &[Ticked]) -> laravel::Result<Deleted> {
+async fn delete<U: AdminUser>(arrived: &Actor, selection: &Selection) -> laravel::Result<Deleted> {
+    let ticked = &selection.files;
     let found: Vec<i64> = ticked.iter().map(|ticked| ticked.id).collect();
     // The items' rows go first, in one statement: it holds them from here on, and waits here
     // for whoever holds one. Naming exactly the rows that were read, it holds no other row
@@ -1022,7 +1094,7 @@ async fn delete<U: AdminUser>(arrived: &Actor, ticked: &[Ticked]) -> laravel::Re
         return Err(SomeoneElseDeleted.into());
     }
     // Spatie's rows for them are held too, before anything is read without a hold: see `hold_media`.
-    let media = hold_media(&found).await?;
+    let media = hold_media(&found, &selection.media).await?;
     // Who is asking, read again now that the rows are held. Who uploaded a file never changes.
     let rights = actor::now::<U>(arrived).await?;
     if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
