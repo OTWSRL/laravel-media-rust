@@ -23,4 +23,15 @@ pub struct MediaConfig {
     /// database, such as `Europe/Rome`.
     #[env("MEDIA_TIMEZONE", default = "UTC")]
     pub timezone: String,
+    /// The services inside the operator's own network that a bucket may be on though they are
+    /// not `https` or not on the public internet, each as a scheme, a host and a port, with
+    /// commas between them: `http://minio:9000`. An administrator can then name one on the
+    /// Media Settings screen; nothing else inside is ever connected to.
+    #[env("MEDIA_STORAGE_TRUSTED", default = "")]
+    pub storage_trusted: String,
+    /// Networks of the operator's own that lie in public address space, with commas between
+    /// them: `203.0.113.0/24`. A bucket's address that leads into one is refused, as one that
+    /// leads into a private network is.
+    #[env("MEDIA_STORAGE_INSIDE", default = "")]
+    pub storage_inside: String,
 }

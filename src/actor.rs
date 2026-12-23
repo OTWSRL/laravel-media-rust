@@ -102,6 +102,12 @@ pub(crate) async fn now<U: AdminUser>(arrived: &Actor) -> laravel::Result<Rights
     actor.rights().await
 }
 
+/// Whether the person holds `capability` at this moment, read again as [`now`] reads: a `403`
+/// when they are no longer who the request was let in as.
+pub(crate) async fn holds_now<U: AdminUser>(arrived: &Actor, capability: &str) -> laravel::Result<bool> {
+    arrived.access.now::<U>().await?.can(capability).await
+}
+
 /// The names the admin shows for the users `ids`, in one query however many there are. A user
 /// who is gone, or who isn't the admin's to show, has no name here.
 pub(crate) async fn names<U: AdminUser>(ids: &[i64]) -> laravel::Result<BTreeMap<i64, String>> {

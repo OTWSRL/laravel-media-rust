@@ -14,7 +14,7 @@ use otwdesign_admin::{
     Action, AdminUser, Attachment, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, Resource,
     Row, UploadPlace, Uploads, Values,
 };
-use spatie_medialibrary::{ExactFileRemover, FileRemover, Media, MediaLibrary, MediaRecord, ModelRef};
+use spatie_medialibrary::{Media, MediaLibrary, MediaRecord, ModelRef};
 
 use crate::actor::{self, Actor, Rights};
 use crate::capability::UPLOAD_FILES;
@@ -22,6 +22,7 @@ use crate::config::MediaConfig;
 use crate::intake::{self, Limits, Taken};
 use crate::item::{Item, TABLE};
 use crate::kinds::{self, Kind};
+use crate::place::{self, NEW_FILES, NEW_SIZES};
 use crate::shown::{self, Facts};
 use crate::sizes::{self, OWNER};
 use crate::when::{Zone, month_from_key, month_key, month_label};
@@ -272,12 +273,14 @@ async fn made_again(file: &UploadedFile, sent: &str, limits: Limits) -> laravel:
 
 /// Adds a file that passed the door: the item's row, then the file itself, through Spatie's
 /// media library, in one transaction. `bytes` is a picture's file as it is stored; any other
-/// file is added from where the upload lies.
+/// file is added from where the upload lies. `storage` is the place new files go to, as the
+/// request read it when it arrived: Spatie's library is told the same place for the file.
 async fn add<U: AdminUser>(
     arrived: &Actor,
     taken: &Taken,
     bytes: Option<Vec<u8>>,
     file: &UploadedFile,
+    storage: Option<i64>,
 ) -> laravel::Result<(Item, Media)> {
     // Who is asking, read again inside the transaction that writes.
     let rights = actor::now::<U>(arrived).await?;
@@ -304,6 +307,7 @@ async fn add<U: AdminUser>(
         // The uploader is whoever is signed in. Nothing the request sends names one.
         uploader_id: rights.me,
         month: Zone::of_application().month(now),
+        storage: storage,
     })
     .await?;
     let owner = ModelRef::new(OWNER, item.id);
@@ -320,7 +324,12 @@ async fn add<U: AdminUser>(
     for size in &taken.planned {
         adding = adding.with_manipulations(size.rule.name, sizes::instructions(size));
     }
-    let media = adding.to_media_collection(collection, None).await?;
+    // Where the file goes is asked of the library's own provider of disks, by a name that
+    // stands for "where new files go": the place an administrator chose, or the environment's.
+    let media = adding
+        .storing_conversions_on_disk(NEW_SIZES)
+        .to_media_collection(collection, Some(NEW_FILES))
+        .await?;
 
     Ok((item, media))
 }
@@ -555,6 +564,17 @@ impl<U: AdminUser> Resource for Library<U> {
                 )));
             }
         };
+        // Where new files go, read once for this request, for a file that passed the door: the
+        // place an administrator chose on the Media Settings screen, or none, where the
+        // environment decides. A bucket that can't be used now is said here, before anything
+        // is stored.
+        let places = place::places().await?;
+        let storage = places.current().map(|place| place.id);
+        if let Some(bucket) = places.current().filter(|place| place.is_bucket())
+            && let Err(why) = place::usable(bucket.id).await?
+        {
+            return Ok(Err(Invalid::form(why.said())));
+        }
         let file = file.clone();
         // A picture's file, as the door made it, is handed to Spatie's library whole, once: no
         // second copy of it is kept for the case that the change is run again.
@@ -587,7 +607,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 } else {
                     None
                 };
-                let added = add::<U>(&arrived, &taken, bytes, &file).await?;
+                let added = add::<U>(&arrived, &taken, bytes, &file, storage).await?;
                 *written.lock().unwrap_or_else(PoisonError::into_inner) = Some(added.clone());
 
                 Ok(added)
@@ -779,8 +799,8 @@ impl<U: AdminUser> Resource for Library<U> {
                 // removal of the files once that is sure, and the queue didn't take it (its
                 // table may be away, or may not keep a character of a file's title). Left so,
                 // the files would stay at their addresses with nothing that names them. So
-                // the request removes them itself, with Spatie's own remover of exactly the
-                // files a record names.
+                // the request removes them itself: exactly the files a record names, each
+                // from the place it is recorded in.
                 Err(error) if error.downcast_ref::<db::AfterCommitError>().is_some() => {
                     let taken = std::mem::take(&mut *taken.lock().unwrap_or_else(PoisonError::into_inner));
                     if taken.items.is_empty() {
@@ -792,7 +812,7 @@ impl<U: AdminUser> Resource for Library<U> {
                         "Media: the removal of deleted files could not be queued; the request removes them itself"
                     );
                     for media in &taken.media {
-                        ExactFileRemover.remove(media).await?;
+                        place::remove_files(media).await?;
                     }
                     taken.items
                 }

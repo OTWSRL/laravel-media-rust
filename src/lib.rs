@@ -24,7 +24,11 @@ mod jobs;
 mod kinds;
 mod name;
 mod picture;
+mod place;
+mod proof;
+mod reach;
 mod screen;
+mod settings;
 mod shown;
 mod sizes;
 mod when;
@@ -38,7 +42,7 @@ use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{Providers, ServiceProvider};
 use otwdesign_admin::{Admin, AdminUser, Attachment, RegistersAdmin};
-use spatie_medialibrary::{MediaLibrary, ModelRef};
+use spatie_medialibrary::{DiskProvider, MediaLibrary, ModelRef};
 
 pub use config::MediaConfig;
 pub use item::{Item, TABLE};
@@ -55,6 +59,7 @@ type Configure = Arc<dyn Fn(&mut MediaLibrary) + Send + Sync>;
 /// The package's service provider, for an application whose users are `U`.
 pub struct MediaServiceProvider<U> {
     configure: Option<Configure>,
+    disks: place::Theirs,
     user: PhantomData<fn() -> U>,
 }
 
@@ -73,6 +78,7 @@ impl<U> fmt::Debug for MediaServiceProvider<U> {
 pub fn service_provider<U: AdminUser>() -> MediaServiceProvider<U> {
     MediaServiceProvider {
         configure: None,
+        disks: place::Theirs::default(),
         user: PhantomData,
     }
 }
@@ -97,27 +103,55 @@ impl<U> MediaServiceProvider<U> {
         self.configure = Some(Arc::new(configure));
         self
     }
+
+    /// Hands over the application's own `DiskProvider` for Spatie's media library, when it
+    /// has one, such as one that gives each tenant a disk.
+    ///
+    /// A media library has one provider of disks, and this package sets its own: it is how a
+    /// file is stored in, and found again in, the place an administrator chose on the Media
+    /// Settings screen. The provider given here is asked about every disk that is not one of
+    /// those places, as it would be without this package. One set with
+    /// `library.disk_provider(..)` inside [`library`](Self::library) would be replaced.
+    #[must_use]
+    pub fn disk_provider(mut self, provider: impl DiskProvider + 'static) -> Self {
+        self.disks = place::Theirs(Some(Arc::new(provider)));
+        self
+    }
 }
 
 /// Puts the application's one media library into the container. It is a provider of its own,
 /// added after Spatie's, because Spatie's provider puts one there too, built from the settings
 /// alone, and the later of two takes the place.
-struct BuildsTheLibrary(Option<Configure>);
+struct BuildsTheLibrary(Option<Configure>, place::Theirs);
 
 impl ServiceProvider for BuildsTheLibrary {
     fn register(&self, app: &mut Registrar) {
-        let configure = self.0.clone();
+        let (configure, theirs) = (self.0.clone(), self.1.clone());
+        let for_the_library = theirs.clone();
         app.singleton(move |app| {
-            let configure = configure.clone();
+            let (configure, theirs) = (configure.clone(), for_the_library.clone());
             async move {
                 let mut library = MediaLibrary::from_config(app.config());
                 if let Some(configure) = configure {
                     configure(&mut library);
                 }
                 sizes::register(&mut library);
+                // Where a file is stored and found again: the place an administrator chose, a
+                // disk the environment names, or one the application's own provider answers for.
+                let disks = place::Disks {
+                    disk: library.config.disk.clone(),
+                    sizes_disk: library.config.conversions_disk.clone(),
+                    theirs,
+                };
+                library.disk_provider(disks);
 
                 Ok(library)
             }
+        });
+        // The same answer for what removes a file outside Spatie's own library.
+        app.singleton(move |_| {
+            let theirs = theirs.clone();
+            async move { Ok(theirs) }
         });
     }
 }
@@ -128,7 +162,7 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
     /// middleware it wants on the admin.
     fn providers(&self, providers: &mut Providers) {
         providers.add(spatie_medialibrary::service_provider());
-        providers.add(BuildsTheLibrary(self.configure.clone()));
+        providers.add(BuildsTheLibrary(self.configure.clone(), self.disks.clone()));
     }
 
     fn config(&self, config: &mut Config, env: &Env) {
@@ -142,6 +176,7 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         capability::register(admin);
         admin.resource(Library::<U>::new(largest)).icon("media").order(10);
         admin.library(screen::SLUG);
+        admin.resource(settings::Storage::<U>::new()).icon("settings").order(11);
         app.migrations().add(migrations());
         // An item goes with its media, whoever deletes the media: see `gone`.
         app.events().listen_at_dispatch(gone::the_item_goes_too);
@@ -156,6 +191,9 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
                 settings.timezone
             )));
         }
+        // What the operator allows and forbids of a bucket's address: read here, so that an
+        // entry that can't be read stops the application and is never read as "nothing".
+        reach::Rules::read(&settings.storage_trusted, &settings.storage_inside).map_err(laravel::Error::msg)?;
         let library = app.resolve::<MediaLibrary>().await?;
         if !sizes::registered(&library) {
             return Err(laravel::Error::msg(
@@ -190,6 +228,10 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
                 );
             }
         }
+
+        // The buckets an administrator saved, too: a page answered before any request read
+        // them already names where their pictures come from.
+        place::name_saved_picture_sources().await;
 
         Ok(())
     }

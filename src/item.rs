@@ -43,6 +43,9 @@ pub struct Item {
     pub uploader_id: i64,
     /// The year and month it was uploaded in, in the application's time zone, as 202612.
     pub month: i32,
+    /// The place that holds the file, when an administrator chose one on the Media Settings
+    /// screen: its key there. Empty for a file stored where the environment said.
+    pub storage: Option<i64>,
     /// When it was uploaded.
     pub created_at: Timestamp,
     /// When it was last saved.

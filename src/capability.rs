@@ -22,7 +22,11 @@ pub const EDIT_OTHERS_MEDIA: &str = "edit_others_media";
 /// Delete files someone else uploaded. An editor and an administrator start with it.
 pub const DELETE_OTHERS_MEDIA: &str = "delete_others_media";
 
-/// Registers the three capabilities with the admin. The Administrator role gets every one, as
+/// See and change where the library keeps its files, on the Media Settings screen: the bucket,
+/// its keys, and where new files go. Only an administrator starts with it.
+pub const MANAGE_MEDIA_SETTINGS: &str = "manage_media_settings";
+
+/// Registers the four capabilities with the admin. The Administrator role gets every one, as
 /// it gets every capability registered with the admin.
 pub(crate) fn register(admin: &mut Admin) {
     admin.capability(UPLOAD_FILES, "Upload files").roles([EDITOR, AUTHOR]);
@@ -32,4 +36,5 @@ pub(crate) fn register(admin: &mut Admin) {
     admin
         .capability(DELETE_OTHERS_MEDIA, "Delete others' media")
         .roles([EDITOR]);
+    admin.capability(MANAGE_MEDIA_SETTINGS, "Manage media settings");
 }

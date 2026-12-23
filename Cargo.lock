@@ -3682,6 +3682,7 @@ dependencies = [
  "gif",
  "image",
  "img-parts",
+ "ipnet",
  "laravel-rust",
  "otwdesign-laravel-admin",
  "serde",
@@ -3691,6 +3692,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "zip",
 ]
 
