@@ -53,20 +53,28 @@ framework's `jobs` and `failed_jobs` tables (`laravel::queue::tables!()` in a mi
 ```sh
 cargo run -- migrate
 cargo run -- admin:install        # creates the three capabilities below and gives them to the roles
-cargo run -- queue:work --queue=media,media-sizes,default   # the worker: removals, then sizes, then the rest
+cargo run -- queue:work --queue=media,default,media-sizes   # the worker: removals, then the rest, then sizes
 ```
 
 The worker is part of the installation, not an extra: a picture's sizes are made by it, and so is the removal of a
 deleted file's own files. It is the application's own binary, run with `queue:work`, and it takes the queues in the
-order they are named. Name them in this order:
+order they are named: the order is a list of what waits for what, for the whole application. Name them in this
+order:
 
 - `media` (`MEDIA_QUEUE`, Spatie's setting): the removal of deleted files.
+- `default`: the application's own work, its mail and its notices.
 - `media-sizes`: the sizes of new pictures. The name is fixed.
-- `default`: the application's own work.
 
 A deleted file's address answers until its removal has run, so the removals go first: with the sizes on the same
 queue, or named before it, one person's pictures would keep a file someone deleted at its address until every one of
-their sizes was made. See "Sizes" for what remains.
+their sizes was made. The sizes go last: named before `default`, every picture anyone uploads would stand in front
+of the application's own work, and a picture is shown at full size until its sizes are made, so the sizes are what
+can wait. A job on `default` is the worker's next when the one it is on has ended, however many sizes wait, and a
+removal goes before both (`tests/queue.rs`).
+
+So a size waits for every removal and for the application's own work. Where that keeps pictures without their
+sizes for too long, give the sizes a worker of their own beside the first: `queue:work --queue=media-sizes`. It is
+then that worker which needs the memory measured under "Sizes", and the first needs little.
 
 ### One media library for the application
 
@@ -130,10 +138,11 @@ As in WordPress:
 - Deleting several files at once looks at every ticked file before it deletes the first: one that isn't the person's
   to delete refuses the whole action, and nothing is changed.
 
-**A change asks who is asking again, right before it writes.** A request carries what was true when it arrived,
-and a change may wait: for a row someone else holds, or for its turn. So a save and a deletion ask inside their
-transaction, once the file's row is held, and an upload inside its own, when its turn has come. They ask the
-admin's own function for it (`Access::now`), which answers `403` unless the person
+**A change asks who is asking again, as late as it can.** A request carries what was true when it arrived, and a
+change takes time: it may wait for a row someone else holds, or for its turn, and an upload's file takes as long
+to reach the store as the store takes. So each change asks again inside its transaction: a save and a deletion
+once the rows they change are held, an upload when its file is written and nothing is left but to keep the change.
+They ask the admin's own function for it (`Access::now`), which answers `403` unless the person
 
 - is still a user the admin knows,
 - has the password the request was let in with (a new password takes the account back from whoever holds a
@@ -142,22 +151,51 @@ admin's own function for it (`Access::now`), which answers `403` unless the pers
 - may still enter the admin (`access_admin`),
 
 and the library then asks for the right the change needs: `upload_files`, and for someone else's file
-`edit_others_media` or `delete_others_media`. A change that is refused changes nothing and stores nothing.
+`edit_others_media` or `delete_others_media`. A change that is refused changes nothing and stores nothing: an
+upload refused when its file is written is undone, and the file is removed from the store again.
 `tests/waits/waits.py` makes a save, a deletion and an upload wait on PostgreSQL, MySQL and MariaDB, changes the
-person in each of these ways meanwhile, and finds each refused.
+person in each of these ways meanwhile, and finds each refused, with no item and no file left.
 
-What is not noticed: **a session that was ended while the change was on its way, where the admin can't ask the
-session's store.** It asks for `SESSION_DRIVER=database` and `file`. With `redis`, `memory` or a driver of the
-application's own the framework gives no way to ask, and such a change goes through; the next request of that
-session is turned away as usual. Sessions kept in a cookie can't be ended by the server at all, which is why the
-admin doesn't run on them unless told to.
+**It is a look, and it holds nothing.** The person's own row is read and not locked, so no request of theirs, and
+nobody else's, waits for a change of theirs: while one person's file of nine megabytes was nine seconds on its way
+to a store made slow, and fourteen small changes of the same person arrived, another author's upload, an editor's
+page, an editor's save and a stranger's sign-in page were each answered in 0.04 s or less, as fast as with
+nothing on its way, and the site held one connection of its database: the upload's (`tests/waits/slow.py`, on the
+three servers, with the example site built for development on an M2 Max; the test asks for under three seconds,
+and that each was answered while the file was still on its way). What the look can see of something that becomes
+of the person *while the file is on its way* depends on the database:
 
-The person's own row is held from that question until the change is done: for an upload, until its file is in the
-store. Whatever else writes that row waits for it: a manager's change of that person on the Users screen, the
-person's own signing out, their next change. And the change waits for a manager's. One person's changes can then
-meet in a deadlock on MySQL and MariaDB; the database ends one of them, and the library runs it again from the
-start, up to five times (`tests/waits/waits.py` runs two uploads, two saves and two deletions of one person at
-once against a manager's save of that person, on the three servers: every one is answered, none with an error).
+- **PostgreSQL** answers each question as things stand when it is asked. A person who gets a role without the
+  right, loses the right from their role, is deleted, gets a new password or signs out while their file is on its
+  way is refused when the file is written, and the file is removed (`tests/waits/slow.py`: each of the five).
+- **MySQL and MariaDB** answer every question of a transaction as things stood at its first reading, and an
+  upload's transaction reads when it begins. What becomes of the person after that is not seen by that upload: the
+  file is kept, and the person's next request is refused (the same test: none of the five is seen there). What
+  became of them *before* the transaction read anything is seen there too: a change that waited for a row, or an
+  upload that waited for its turn, is refused on all three.
+- **SQLite** has one writer. Whatever would change the person waits until the upload is done, and is then made:
+  the upload is kept.
+
+What is not noticed on any of them: **a session that was ended while the change was on its way, where the admin
+can't ask the session's store.** It asks for `SESSION_DRIVER=database` and `file`. With `redis`, `memory` or a
+driver of the application's own the framework gives no way to ask, and such a change goes through; the next
+request of that session is turned away as usual. Sessions kept in a cookie can't be ended by the server at all,
+which is why the admin doesn't run on them unless told to.
+
+**What a change holds, and whom it can make wait.** A save holds the file's row, and Spatie's row for the file
+when the title changed. A deletion holds the rows of the files it deletes, and Spatie's rows for them. An upload
+holds the rows it writes itself, which nobody else knows of. So a change waits for another change of the same
+file, and for nothing else; nothing slow is done while a row of an existing file is held, since only an upload
+writes to the store. Whether a file is the person's to change is settled before any of its rows is held, by what
+the request arrived with: a save or a deletion that is refused for that holds nothing, and nobody waits for it
+(`tests/waits/waits.py` holds the rows such a change would need and finds it refused at once, on the three
+servers; `tests/queries.rs`: no statement of it holds a row). The right is then asked once more behind the rows.
+
+Two changes of the same files wait for each other and meet in no deadlock. Where the database ends a change to
+break one all the same (another program of the application that holds the same rows in another order; the places
+between rows that MySQL and MariaDB hold beside the rows), the library runs it again from the start, up to five
+times: `tests/waits/waits.py` makes such a deadlock with a second connection on each of the three servers, for a
+save and, on MySQL and MariaDB, for an upload, and the change that was ended is answered as done.
 
 **A deleted user's files stay in the library.** An item keeps the key of the user who uploaded it. When that user
 is deleted, their files are still there, shown without a name, for whoever may edit and delete other people's
@@ -193,7 +231,10 @@ A file is taken when all of this holds, asked in this order before Spatie's libr
    picture named as another kind of picture is refused too. An office document that is a ZIP must be laid out as
    that kind of document: the part that names its parts' types and its main part (`word/document.xml`,
    `xl/workbook.xml`, `ppt/presentation.xml`), or, for OpenDocument, a first entry named `mimetype`, stored as it
-   is, that holds exactly the type. What else such an archive holds is not looked at.
+   is, that holds exactly the type. What else such an archive holds is not looked at. The older documents (`doc`,
+   `xls`, `ppt`) are compound files, and one is known by the class its program wrote on it, Word's, Excel's or
+   PowerPoint's, which is what its first bytes are read as: the streams such a file holds are not looked at, and
+   a document that a program wrote without that class is refused.
 4. **A picture can be read as that kind of picture**, by its header and by its structure. It has no more pixels than
    `MEDIA_MAX_PIXELS`, nor a side longer than 32,768, and decoded it takes no more than four bytes for each of
    those pixels: a picture of 16 bits a channel takes twice what one of 8 does, so it is taken up to half the
@@ -221,7 +262,9 @@ What is left, and what to do about it:
 - **A file that is two things at once.** A page that merely begins like a picture is refused: its structure is read,
   not only its first bytes. A picture that is also something else after its end is not refused: it is stored as the
   picture alone. A JPEG, a PNG, a WebP or a GIF with something appended after its end (an archive, a page) is stored
-  up to its end. A JPEG, a PNG or a WebP is written again from the parts on a list (below), so a comment or a part of
+  up to its end. A JPEG whose end can't be found is refused: one that was cut short, or in which a part after the
+  first scan says it is longer than what is left of the file, so that an end mark, a page or an archive behind it
+  could not be told from the picture. A JPEG, a PNG or a WebP is written again from the parts on a list (below), so a comment or a part of
   some program's own is left out. The parts that are kept are kept as they are, and what they hold is not read: a
   colour profile, a table and the picture's own data can each carry bytes that are no part of the picture. A PDF, a
   sound or a film is checked by its beginning, an office document by its layout, and each is stored as it was. Such
@@ -254,6 +297,10 @@ part that is not on the list is left out:
 - **A PNG**: the header, the palette, the picture's data, what shows through, the colour chunks a browser draws by
   (`gAMA`, `cHRM`, `sRGB`, `iCCP`, `cICP`, `mDCV`, `cLLI`), `pHYs` and the chunks of an animation are kept. Text
   chunks, time stamps, the camera's record and every other chunk are left out, `hIST`, `sBIT` and `bKGD` among them.
+  The colour profile (`iCCP`) is kept when it inflates to no more than 4 MB: it is stored deflated, and a few hundred
+  kilobytes can say they are hundreds of megabytes, which whoever opens the picture would inflate. The largest
+  profile among those Adobe's and Apple's programs install is 2 MB; one over 4 MB, or one that doesn't inflate, is
+  left out, and the picture is taken without it.
 - **A WebP**: the picture, what shows through, a colour profile and the chunks of an animation are kept.
 - **What follows the picture's end is left out**, for these three and for a GIF: the few seconds of film a phone's
   motion photo carries, the second picture of a photo for bright screens (an "HDR" gain map), an archive, a page.
@@ -267,8 +314,9 @@ with the phone on its side is still drawn upright.
 This is done with [`img-parts`](https://crates.io/crates/img-parts), and the picture's header is read with the `image`
 crate. The library has no parser of its own for a camera's record. One thing it reads itself: where a JPEG's picture
 ends. `img-parts` keeps a JPEG's scans and whatever follows them as one piece, so the library walks JPEG's own
-outermost marks through that piece, to the one that ends the picture, and cuts there. A JPEG that was cut short has
-no such mark and is stored as it came.
+outermost marks through that piece, to the one that ends the picture, and cuts there. A JPEG in which the walk
+finds no such mark is refused: it was cut short, or a part of it says it is longer than what is left of the file,
+and nothing then says where the picture stops. The refusal says to open it in a picture program and save it again.
 
 What follows from it, and what is not done:
 
@@ -311,10 +359,19 @@ GIF or a WebP is kept as it is and shown as it is at every size. To give them si
 in the worker's image and set `MEDIA_IMAGEMAGICK=true`. Spatie's documentation says to sandbox it: it then runs on
 bytes that were uploaded. This package's tests don't run ImageMagick.
 
-With it on, a GIF or a WebP that moves is opened frame by frame, so the pixel limit then counts every frame: the
-frames times the screen are held to `MEDIA_MAX_PIXELS`. Spatie's library starts `magick`, and this package can't
-bound what that program takes. Give the worker's environment ImageMagick's own limits: `MAGICK_MEMORY_LIMIT`,
-`MAGICK_DISK_LIMIT` (its temporary files, in the worker's `/tmp`) and `MAGICK_TIME_LIMIT`.
+With it on, a GIF or a WebP that moves is opened frame by frame, so the pixel limit then counts every frame: each
+at the size it says or at the size of the whole picture, whichever is larger, and all of them together are held to
+`MEDIA_MAX_PIXELS`. A frame says a size of its own, and nothing in the file holds it to the screen. Spatie's
+library starts `magick`, and this package can't bound what that program takes. Give the worker's environment
+ImageMagick's own limits: `MAGICK_MEMORY_LIMIT`, `MAGICK_DISK_LIMIT` (its temporary files, in the worker's `/tmp`)
+and `MAGICK_TIME_LIMIT`.
+
+ImageMagick writes its work into the worker's temporary folder, and for a GIF that is far more than the file. In
+the review of this package, with ImageMagick 7.1.1 on the example's stack, the largest GIFs the door takes at the
+default limit (one frame of 6324 × 6324, 27 kB; ten frames of 2000 × 2000, 38 kB) took 0.3 and 0.85 GB there.
+**The example's `/tmp` of 96 MB is sized for uploads, without ImageMagick**: on it such a GIF gets no sizes and
+leaves three failed jobs. A worker that runs ImageMagick needs a temporary folder on a disk, of a gigabyte or
+more, and `MAGICK_DISK_LIMIT` set below its size.
 
 A copy looks at four uploads at a time, and further ones wait their turn: each may hold a picture in memory twice
 over, so uploads take at most eight times the largest picture of a copy's memory. A picture's file is at most 64 MB
@@ -359,13 +416,23 @@ of every block of every channel while it reads the scans. That came to about ele
 has resized such pictures before holds a little more for the next one than a new worker does: over eight turns the
 most it held rose to 465 MB in the second turn and stayed there.
 
-Give a worker **768 MB**: the most that was measured, and half as much again. `tests/stack/compose.yml` holds its
-worker to that, and `./test-all.sh` uploads the three heaviest kinds there and checks that each got its sizes, that
-the worker was not killed, and that it took no more than was measured here and a tenth. A worker held to less than
-a picture takes is killed by it and, since the job is tried again, killed again when it is back. Where a worker
-must be smaller, lower `MEDIA_MAX_PIXELS`: what a picture takes grows with its pixels. With `--concurrency` above
-1, it is this much for each picture being resized at once. Not measured: a picture with ImageMagick switched on,
-which is another program's memory (its own limits are named above).
+What a worker needs is a sum, not one figure: **twelve bytes for each pixel of `MEDIA_MAX_PIXELS`, and half as
+much again.** Twelve bytes a pixel is the most that was measured, rounded up: 465 MB for the 40.0 megapixels of
+the heaviest kind, on a worker that goes on working.
+
+| `MEDIA_MAX_PIXELS` | 12 bytes a pixel | and half as much again | give a worker |
+| --- | --- | --- | --- |
+| 40,000,000 (the default) | 480 MB | 720 MB | **768 MB** |
+| 64,000,000 (the most the setting is read as) | 768 MB | 1,152 MB | 1,152 MB |
+| 20,000,000 | 240 MB | 360 MB | 384 MB |
+
+The first row is measured and held by a test: `tests/stack/compose.yml` holds its worker to 768 MB, and
+`./test-all.sh` uploads the three heaviest kinds there and checks that each got its sizes, that the worker was not
+killed, and that it took no more than was measured here and a tenth. The other rows are the same sum and were not
+measured. A worker held to less than a picture takes is killed by it and, since the job is tried again, killed
+again when it is back. Where a worker must be smaller, lower `MEDIA_MAX_PIXELS`. With `--concurrency` above 1, it
+is this much for each picture being resized at once. Not in the sum: ImageMagick, when it is switched on, which is
+another program's memory and another program's temporary files (above).
 
 `MEDIA_MAX_PIXELS` above 64,000,000 is read as that: Spatie's library decodes no larger picture.
 
@@ -421,8 +488,10 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   (the framework's `trust_proxies`; the example site reads it from `TRUSTED_PROXIES`). Without it every visitor is
   the load balancer: one count of wrong passwords for everyone. Name the load balancer's own address, not a whole
   network: whoever is believed can say they are any visitor. The example site says at start, in one line of its
-  log, whom it believes, and doesn't start with a value that is everyone (`*`, `0.0.0.0/0`, `::/0`, alone or in a
-  list) or that is no address (`site/src/app.rs`, `site/tests/proxies.rs`).
+  log, whom it believes, as it read the setting. It takes an address, and a network no wider than a proxy's can
+  be: of IPv4 addresses up to a `/8`, of IPv6 addresses up to a `/16`. It doesn't start with a wider one, however
+  it is written (`0.0.0.0/0`, `::/0`, the two halves `0.0.0.0/1,128.0.0.0/1`, alone or in a list), nor with an
+  entry that is no address and no network, `*` among them (`site/src/app.rs`, `site/tests/proxies.rs`).
 - **The admin's pages are told where pictures come from.** When the library's files are served from another site
   than the application (a bucket, a content delivery network), the package reads from the disk, as the application
   starts, the address of the folder its files lie in, and names it in the admin's content security policy, for
@@ -438,8 +507,14 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
 
 What several copies cost, as Spatie's library works:
 
-- An upload holds one database connection while the file is written to the store, since the file is written inside
-  the transaction that records it.
+- An upload holds one database connection while the file is written to the store, since Spatie's library writes
+  the file inside the transaction that records it. On PostgreSQL, MySQL and MariaDB that is all it holds: nobody
+  waits for it. **SQLite has one writer, and there that transaction is it**: every request that writes waits until
+  the file is written, and with sessions kept in the database that is every request of someone signed in. On the
+  local disk a file is written in milliseconds. With a store made to take a megabyte a second and a file of nine,
+  pages of the example site that took 0.01 s took 7.8 s, and requests that had waited too long were answered with
+  an error (the example site built for development, on an M2 Max, 23 December 2026). A site that keeps its files
+  in a bucket runs on a database server.
 - A deleted file's row is gone at once, and its files when the worker has run their removal: until then the
   address still answers. The removal is the worker's next job once the one it is doing has ended, however many
   sizes wait (`tests/queue.rs`). It is queued when the deletion has committed. If the queue doesn't take it then,
@@ -448,9 +523,10 @@ What several copies cost, as Spatie's library works:
   and its paths among it, in the queue's table until the files are gone. A removal that fails five times leaves the
   files where they are and stays in `failed_jobs`, with that record, until that table is pruned
   (`queue:prune-failed`).
-- One person's many pictures keep the queue of the sizes busy, and other people's sizes wait behind them. Their
-  pictures are shown at full size meanwhile. A second worker for that queue alone shortens the wait:
-  `queue:work --queue=media-sizes`, beside the first.
+- One person's many pictures keep the queue of the sizes busy, and other people's sizes wait behind them, as every
+  size waits for the removals and for the application's own work ("Installing"). Their pictures are shown at full
+  size meanwhile. A second worker for that queue alone shortens the wait: `queue:work --queue=media-sizes`, beside
+  the first.
 - Spatie's own console commands (`media-library:clear`, `media-library:clean`, `media-library:regenerate`) come
   along, and work on Spatie's table. They know nothing of the library's own rows. So the package listens for the
   event Spatie's library sends when it has deleted a media, and removes the item that owned it, in the transaction
@@ -678,7 +754,9 @@ The admin's own two queries come first on every page: the signed-in user, and ev
 | An upload | 12, and what the queue writes for each size |
 | A refused upload | 4 |
 | A save | 9, and 4 more when the title changed |
+| A save of someone else's file that is refused | 4, none of which holds a row |
 | Deleting one file | 11, and 3 more for each further file, and what the queue writes for each |
+| A deletion of someone else's file that is refused | 4, none of which holds a row |
 | The Media Settings screen | 4: the saved places, and how many files each holds |
 | A bucket's form there | 3, and 2 for the form of a new one |
 
@@ -686,10 +764,12 @@ The three of a grid page are: the counts behind the two filters and the total, g
 from one index; the page of items; and their media, from Spatie's table, in one query for the page. The table adds
 one for the names of the uploaders. None grows with the number of files, and `tests/queries.rs` holds each to its
 number. On MySQL, which can't hand back a row it wrote, an upload is two more. Two of an upload's twelve are the
-admin asking who is sending once more when the upload's body has arrived, and one is the saved places, read to
-learn where the file goes. Where sessions
-are kept in the database or in files, each look at who is asking before a change also asks whether the session is
-still stored: one query more for a save and for a deletion, two for an upload.
+admin asking who is sending once more when the upload's body has arrived, two are the library asking the same when
+the file is written, and one is the saved places, read to learn where the file goes. A deletion reads the ticked
+files once with nothing held, to refuse it before it holds a row when one isn't the person's to delete; its
+eleven are the eleven it ran before. Where sessions are kept in the database or in files, each look at who is
+asking before a change also asks whether the session is still stored: one query more for a save and for a
+deletion, two for an upload.
 
 **The places an administrator saved are one query, and only where files are used.** A page of the library that
 shows a file kept in one of them reads them once, and so does a worker's job on such a file; an upload reads them
@@ -724,8 +804,10 @@ new files are kept moves no file: a tool that copies the library's files to the 
 lint, the Rust tests on SQLite with the files in a folder, and the crate as it is packed.
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL and MariaDB with the
-tests of the library in a real bucket, the test of changes that wait (`tests/waits/`: the example site as a program
-of its own on each of the three servers, with rows held from a second connection), the browser tests of the
+tests of the library in a real bucket, the test of changes that wait (`tests/waits/waits.sh`: the example site as
+a program of its own on each of the three servers, with rows held from a second connection), the test of a store
+that is slow (`tests/waits/slow.sh`: the same site on each of the four databases, with its files in the bucket
+behind a proxy that hands a megabyte a second on), the browser tests of the
 library's screens (`e2e/media.spec.ts`, Playwright, against the example site in `site/` on SQLite), and the
 two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,
 with their rows in PostgreSQL and their files in MinIO, asked to behave as one copy with a disk would, and attacked
@@ -739,7 +821,9 @@ as a site that copied its files would be. It needs Node, a browser for Playwrigh
 ```
 
 The script starts and removes only the two-copy stack, by a label with the run's own number, and makes and drops only
-its own databases and its own folders of the two buckets. One run at a time: a second is refused while the first is alive.
+its own databases and its own folders of the two buckets. One run at a time in a checkout: a second is refused
+while the first is alive, by a lock in the repository's own `tests/` folder that names the run. Two checkouts share
+the servers and are not held apart by it: run one at a time.
 
 To look at the screens in a browser:
 
