@@ -533,6 +533,10 @@ What several copies cost, as Spatie's library works:
   that deleted the media: `media-library:clear media_item` empties the library, items and files, and so does an
   application's own call of Spatie's library for one media. It leaves no item without a file
   (`tests/queue.rs`). The library's own deletion removes its items itself and runs the queries it ran before.
+  A deletion is a long chain of calls, and a program built without optimisation keeps the most of each on a
+  thread's stack: `tests/waits/depth.sh` deletes the most files one request may name, two hundred, and runs the
+  command over three hundred, against the site as cargo builds it for development, on each database, with the
+  stack a thread usually has and again with half of it.
 - A copy that dies between writing a file to the store and recording it leaves a file nothing points to. Spatie's
   `media-library:clean` finds such files; it asks for every writer to be stopped while it runs.
 
@@ -807,7 +811,8 @@ lint, the Rust tests on SQLite with the files in a folder, and the crate as it i
 tests of the library in a real bucket, the test of changes that wait (`tests/waits/waits.sh`: the example site as
 a program of its own on each of the three servers, with rows held from a second connection), the test of a store
 that is slow (`tests/waits/slow.sh`: the same site on each of the four databases, with its files in the bucket
-behind a proxy that hands a megabyte a second on), the browser tests of the
+behind a proxy that hands a megabyte a second on), the largest deletions with half a thread's stack
+(`tests/waits/depth.sh`), the browser tests of the
 library's screens (`e2e/media.spec.ts`, Playwright, against the example site in `site/` on SQLite), and the
 two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,
 with their rows in PostgreSQL and their files in MinIO, asked to behave as one copy with a disk would, and attacked

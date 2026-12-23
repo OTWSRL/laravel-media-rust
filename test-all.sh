@@ -11,7 +11,8 @@
 # the library in a real bucket, the test of changes that wait on each of those three (the
 # example site on 127.0.0.1:8963, started and stopped by tests/waits/waits.sh), the test of a
 # store that is slow on each of the four databases (the same site and port, and a proxy in front
-# of the store on 127.0.0.1:9963, started and stopped by tests/waits/slow.sh), the browser
+# of the store on 127.0.0.1:9963, started and stopped by tests/waits/slow.sh), the largest
+# deletions against the site with half a thread's stack (tests/waits/depth.sh), the browser
 # tests of the library's screens (the example site on 127.0.0.1:8961, started and stopped by
 # the test runner), and the two-copy test: the example site built into an image, two web copies
 # behind a load balancer and a queue worker, their rows in PostgreSQL and their files in MinIO.
@@ -325,6 +326,13 @@ done
 for server in sqlite postgres mysql mariadb; do
     step "A store that is slow, on $server"
     ./tests/waits/slow.sh "$server"
+done
+
+# The largest deletions there are, against the site as cargo builds it for development, where a
+# long chain of calls takes the most stack: with the stack a thread usually has, and with half.
+for server in sqlite postgres mysql mariadb; do
+    step "How deep a deletion goes, on $server"
+    ./tests/waits/depth.sh "$server"
 done
 
 step "Browser tests of the library's screens, on SQLite with files in a folder"

@@ -165,12 +165,18 @@ fn may_be_run_again(error: &laravel::Error) -> bool {
 /// program of the application that holds those rows in another order, and the places between
 /// rows that MySQL and MariaDB hold beside the rows themselves. The same test makes such a
 /// deadlock with a second connection, and the change is run again.
+///
+/// What the change does is kept on the heap, and the transaction is handed a pointer to it. A
+/// change is a long chain of calls, the framework wraps a transaction in several layers that
+/// each hold what they wrap, and a program built without optimisation puts every layer's copy
+/// on the stack: so wrapped, a deletion took three quarters of a thread's stack there.
 pub(crate) async fn change<T, F>(change: F) -> laravel::Result<T>
 where
     F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
 {
     for attempt in 1..ATTEMPTS {
-        match db::transaction(change.clone()).await {
+        let once = change.clone();
+        match db::transaction(async |transaction| Box::pin(once(transaction)).await).await {
             Err(error) if may_be_run_again(&error) => {
                 tracing::debug!(attempt, reason = %error, "Media: a change was ended by the database and is run again");
             }
@@ -178,7 +184,7 @@ where
         }
     }
 
-    db::transaction(change).await
+    db::transaction(async |transaction| Box::pin(change(transaction)).await).await
 }
 
 /// Runs a change to its end, whatever becomes of the request that asked for it.
@@ -187,16 +193,23 @@ where
 /// task of its own, with the line it leaves in the log, and the handler waits for the task: a
 /// client that hangs up takes the wait away and nothing else. So an upload that was read whole
 /// is stored and recorded, or neither.
-pub(crate) async fn to_the_end<T, F>(change: F) -> laravel::Result<T>
+///
+/// The change is put on the heap here, before the task is made: the task then starts from a
+/// pointer, and none of the layers the framework wraps a task in carries the change itself.
+pub(crate) fn to_the_end<T, F>(change: F) -> impl Future<Output = laravel::Result<T>>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
     T: Send + 'static,
 {
-    match laravel::task::spawn(change).await {
-        Ok(done) => done,
-        Err(stopped) => Err(laravel::Error::msg(format!(
-            "a change to the library stopped before its end: {stopped}"
-        ))),
+    let change: std::pin::Pin<Box<dyn Future<Output = laravel::Result<T>> + Send>> = Box::pin(change);
+
+    async move {
+        match laravel::task::spawn(change).await {
+            Ok(done) => done,
+            Err(stopped) => Err(laravel::Error::msg(format!(
+                "a change to the library stopped before its end: {stopped}"
+            ))),
+        }
     }
 }
 
