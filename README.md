@@ -126,9 +126,33 @@ As in WordPress:
 - Deleting several files at once looks at every ticked file before it deletes the first: one that isn't the person's
   to delete refuses the whole action, and nothing is changed.
 
-A save and a deletion read who is asking again inside their transaction, with the file's row held, and an upload
-when its turn has come: each is refused when the account was given a new password in the meantime, or lost the
-role or the right it needs (`tests/waits/waits.py` holds it, on PostgreSQL, MySQL and MariaDB).
+**A change asks who is asking again, right before it writes.** A request carries what was true when it arrived,
+and a change may wait: for a row someone else holds, or for its turn. So a save and a deletion ask inside their
+transaction, once the file's row is held, and an upload inside its own, when its turn has come. They ask the
+admin's own function for it (`Access::now`), which answers `403` unless the person
+
+- is still a user the admin knows,
+- has the password the request was let in with (a new password takes the account back from whoever holds a
+  session of it),
+- came in on a session that is still stored (they have not signed out, and nobody ended it),
+- may still enter the admin (`access_admin`),
+
+and the library then asks for the right the change needs: `upload_files`, and for someone else's file
+`edit_others_media` or `delete_others_media`. A change that is refused changes nothing and stores nothing.
+`tests/waits/waits.py` makes a save, a deletion and an upload wait on PostgreSQL, MySQL and MariaDB, changes the
+person in each of these ways meanwhile, and finds each refused.
+
+What is not noticed: **a session that was ended while the change was on its way, where the admin can't ask the
+session's store.** It asks for `SESSION_DRIVER=database` and `file`. With `redis`, `memory` or a driver of the
+application's own the framework gives no way to ask, and such a change goes through; the next request of that
+session is turned away as usual. Sessions kept in a cookie can't be ended by the server at all, which is why the
+admin doesn't run on them unless told to.
+
+The person's own row is held from that question until the change is done, so a manager's change of that person on
+the Users screen waits for it, and the change waits for the manager's. One person's changes can then meet in a
+deadlock on MySQL and MariaDB; the database ends one of them, and the library runs it again from the start, up to
+five times (`tests/waits/waits.py` runs two uploads, two saves and two deletions of one person at once against a
+manager's save of that person, on the three servers: every one is answered, none with an error).
 
 **A deleted user's files stay in the library.** An item keeps the key of the user who uploaded it. When that user
 is deleted, their files are still there, shown without a name, for whoever may edit and delete other people's
@@ -291,6 +315,16 @@ A copy looks at four uploads at a time, and further ones wait their turn: each m
 over, so uploads take at most eight times the largest picture of a copy's memory. A picture's file is at most 64 MB
 however large `MEDIA_MAX_FILE_SIZE` is set: a film is handed on as a stream, a picture is not.
 
+Two numbers bound an upload, and they are different things. The admin's **places** (`ADMIN_UPLOADS_AT_ONCE`, 4
+unless set) are how many uploads may be on their way to a copy, so they are at most what lies in its temporary
+folder ("Several copies", below). The library's four **turns** are how many of those are looked at and stored at
+the same time, so they are at most what is in its memory. As a copy comes, the two are equal and an upload that
+found a place has a turn at once. A site that gives a copy more places has the further uploads wait for a turn
+with their files already in the folder, which is what the folder's sum counts. Measured on the example's stack with
+eight places: while two people kept two uploads of the largest file each on their way to one copy, a third
+person's small upload was answered in 0.04 s at the most (0.01 s alone), and the largest upload itself took up to
+a second.
+
 **What a worker's memory has to be.** A worker holds one picture at a time (`--concurrency`, which is 1 unless
 set), decoded, and each size is a job of its own that reads the picture again. How much that takes was measured.
 Each picture below was uploaded once to a worker container started for it, at the largest the default
@@ -356,20 +390,46 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   (`utf8mb3`: the application's own, or the queue's) refuses such a character: the upload or the save is then
   refused with that reason, and nothing of it is kept.
 - **Sessions and the cache are shared too**, as the admin asks.
-- **Each copy needs a temporary folder it can write** (`/tmp`, or `TMPDIR`): the framework writes each upload to a
-  temporary file there as it arrives, and Spatie's library writes a second one while it adds a file that isn't a
-  picture. Both are removed when the request ends. In a container whose own files can't be written, mount memory or
-  an empty volume there, with room for twice the largest file times the uploads in flight. Only someone who may
-  upload can have a copy write there: the admin reads a form with a file in it at the address for uploads alone,
-  and there only for someone who may add to the library.
+- **Each copy needs a temporary folder it can write** (`/tmp`, or `TMPDIR`), **of a size that is a sum.** The
+  framework writes each upload to a temporary file there as it arrives, and Spatie's library writes a second one
+  while it adds a file that isn't a picture; a picture is read into memory instead. Both files are removed when
+  the upload is done. The admin lets only so many uploads be on their way to a copy at once
+  (`ADMIN_UPLOADS_AT_ONCE`, 4 unless set, and two of them one person's), and each is one file of at most
+  `MEDIA_MAX_FILE_SIZE` (10 MB unless set). So the folder holds at most
+
+  > places × the largest file × 2 = 4 × 10 MB × 2 = **80 MB**
+
+  which is what was measured: four people's uploads of a 10 MB PDF, all in one copy at once, held 40,960 kB when
+  the bodies had arrived and 81,920 kB at the most, with the files in a bucket and on the local disk alike; four
+  pictures of that size held 40,560 kB. `tests/stack/compose.yml` gives each copy 96 MB, and `./test-all.sh` sends
+  one person's 24 uploads of 10 MB at once there, then keeps twenty connections up for 25 seconds with such an
+  upload each, while someone else uploads files of 3 MB: the folders hold no more than the sum, the first person is
+  taken (`201`) or turned away (`429`), and the other is taken every time. Raise either setting and the folder has
+  to grow with it. An upload that finds no place is told to come back (`429`), and the
+  admin's page sends it again by itself.
+  An upload is run to its end even when its sender hangs up, and it keeps its place until then, so a file a copy
+  still holds is still counted (`tests/waits/waits.py`). Only someone who may upload can have a copy write to the
+  folder: a form with a file in it is read only when a header proves where it comes from, and at the address for
+  uploads only for someone who may add to the library.
 - **The copies are told who stands in front of them.** Behind a load balancer every request comes from its
   address. The application believes what it says about the visitor only when it is told that address
   (the framework's `trust_proxies`; the example site reads it from `TRUSTED_PROXIES`). Without it every visitor is
   the load balancer: one count of wrong passwords for everyone. Name the load balancer's own address, not a whole
-  network: whoever is believed can say they are any visitor.
+  network: whoever is believed can say they are any visitor. The example site says at start, in one line of its
+  log, whom it believes, and doesn't start with a value that is everyone (`*`, `0.0.0.0/0`, `::/0`, alone or in a
+  list) or that is no address (`site/src/app.rs`, `site/tests/proxies.rs`).
 - **The admin's pages are told where pictures come from.** When the library's files are served from another site
-  than the application (a bucket, a content delivery network), the package reads that address from the disk as the
-  application starts and names it in the admin's content security policy, for pictures and for nothing else.
+  than the application (a bucket, a content delivery network), the package reads from the disk, as the application
+  starts, the address of the folder its files lie in, and names it in the admin's content security policy, for
+  pictures and for nothing else. A bucket that is addressed by a path is named with its path, and with the folder
+  under it when the disk keeps its files in one (`AWS_PREFIX`): `https://storage.example.com/my-bucket/site/`, not
+  `https://storage.example.com`, which is every owner's bucket there. A host of the files' own
+  (`https://cdn.example.com`) is named as that site.
+  Where the address is one a policy can't name (its host is an IPv6 address or has an underscore in it, its path
+  has a character that would end a source), the application starts all the same, and the log says so once, as a
+  warning with the admin's reason: `Media: the admin's pages can't be told where the library's pictures come
+  from`. Until the disk's public address (`AWS_URL`) is one that can be named, the library's pictures don't show
+  in the admin's pages; the files, their addresses and the site's own pages are as they were.
 
 What several copies cost, as Spatie's library works:
 
@@ -474,10 +534,17 @@ location ~ ^/admin/[^/]+/upload$ {
 }
 ```
 
-The admin answers an upload it will not read (from someone who isn't signed in, or who may not upload) before the
-upload has arrived, and closes the connection. A front that counts such a request as a failure of the copy that
-answered it must be told not to: with nginx, `max_fails=0` on the copies. Otherwise anyone can take every copy out
-of use by sending uploads, and visitors are answered 502.
+The admin answers an upload it will not read (from someone who isn't signed in, or who may not upload, or who
+already has two uploads on their way) before the upload has arrived, and closes the connection. A front that counts
+such a request as a failure of the copy that answered it must be told not to: with nginx, `max_fails=0` on the
+copies. Otherwise anyone can take every copy out of use by sending uploads, and visitors are answered 502.
+
+One thing nginx can't be told: it is still handing the upload's body on when the copy answers and closes, and it
+sometimes loses that answer and tells the sender `502` in its place. In the two-copy test that happened to about
+one in four of the uploads that a copy turned away with `429` because their sender had two on their way already,
+and to none that was taken. The admin's page sends one file at a time, so a person meets it only with uploads
+running in three windows at once: the third is then told "could not be uploaded", where without a proxy it would
+have been sent again by itself. The test counts each such `502` against a line in nginx's own log.
 
 `tests/stack/nginx.conf` and `tests/stack/compose.yml` are a whole example of this, with two copies and a worker,
 and `./test-all.sh` runs them and attacks what they say. One thing to know of them: in the moment after a copy has
@@ -495,15 +562,18 @@ The admin's own two queries come first on every page: the signed-in user, and ev
 | The library as a table | 6 |
 | The upload screen | 2 |
 | A file's own screen | 5 |
-| An upload | 9, and what the queue writes for each size |
-| A refused upload | 2 |
+| An upload | 11, and what the queue writes for each size |
+| A refused upload | 4 |
 | A save | 9, and 4 more when the title changed |
 | Deleting one file | 11, and 3 more for each further file, and what the queue writes for each |
 
 The three of a grid page are: the counts behind the two filters and the total, grouped by the database and answered
 from one index; the page of items; and their media, from Spatie's table, in one query for the page. The table adds
 one for the names of the uploaders. None grows with the number of files, and `tests/queries.rs` holds each to its
-number. On MySQL, which can't hand back a row it wrote, an upload is two more.
+number. On MySQL, which can't hand back a row it wrote, an upload is two more. An upload's eleven are two more
+than a page's would be: the admin asks who is sending once more when the upload's body has arrived. Where sessions
+are kept in the database or in files, each look at who is asking before a change also asks whether the session is
+still stored: one query more for a save and for a deletion, two for an upload.
 
 **What it adds to a build.** Measured on an application with the admin alone, built for release from nothing on an
 M2 Max with three jobs and other work running beside it: the package and what it brings (Spatie's library, the

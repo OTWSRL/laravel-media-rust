@@ -67,6 +67,11 @@ fn warned_of(address: &str) -> Vec<String> {
 /// of it when one is named. The warnings of every application made here are kept: the one
 /// about the address is logged while the application starts.
 fn served_from(address: &str, folder: &str) -> Application {
+    served_from_with(address, folder, &[])
+}
+
+/// The same, with further settings.
+fn served_from_with(address: &str, folder: &str, further: &[(&str, &str)]) -> Application {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| tracing::subscriber::set_global_default(Kept).expect("no other log is installed"));
 
@@ -78,6 +83,7 @@ fn served_from(address: &str, folder: &str) -> Application {
         .with_env("AWS_SECRET_ACCESS_KEY", "a-secret-for-no-store")
         .with_env("AWS_URL", address)
         .with_env("AWS_PREFIX", folder)
+        .with_envs(further.iter().copied())
         .create()
 }
 
@@ -146,6 +152,11 @@ fn at_a_host_with_an_underscore() -> Application {
     served_from("https://my_files.example.com/media", "")
 }
 
+/// The sizes on a disk of their own name, which is the same bucket: one address, said once.
+fn at_an_ipv6_address_for_the_sizes_too() -> Application {
+    served_from_with("http://[::1]:9842/media", "", &[("MEDIA_CONVERSIONS_DISK", "s3")])
+}
+
 fn with_a_user_in_it() -> Application {
     served_from("https://someone:a-made-up-word@storage.example.com/media", "")
 }
@@ -174,6 +185,13 @@ async fn an_address_no_policy_can_name_does_not_stop_the_application(app: Applic
 #[laravel::test(app = at_a_host_with_an_underscore)]
 async fn a_host_with_an_underscore_does_not_stop_the_application(app: Application) -> laravel::Result<()> {
     starts_without_the_address(&app, "my_files.example.com").await;
+
+    Ok(())
+}
+
+#[laravel::test(app = at_an_ipv6_address_for_the_sizes_too)]
+async fn an_address_two_disks_share_is_warned_of_once(app: Application) -> laravel::Result<()> {
+    starts_without_the_address(&app, "[::1]:9842").await;
 
     Ok(())
 }

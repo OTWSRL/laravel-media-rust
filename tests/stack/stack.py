@@ -17,6 +17,7 @@ import http.cookiejar
 import json
 import os
 import re
+import select
 import socket
 import struct
 import subprocess
@@ -130,22 +131,32 @@ def kept_over(container, before, seconds=5):
         time.sleep(0.2)
 
 
-def half_sent(path, headers, body, look):
-    """Sends the first half of a request's body, waits a second, calls `look`, sends the rest,
-    and answers with what `look` said and the status."""
-    connection = http.client.HTTPConnection("127.0.0.1", 8961, timeout=120)
+def half_sent(path, headers, body, look, port=8961, wait=1):
+    """Sends the first half of a request's body, waits, calls `look`, sends the rest, and
+    answers with what `look` said and the answer. The answer is None when the connection was
+    closed on the sender before it had sent everything and read an answer."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
+    seen = None
     try:
         connection.putrequest("POST", path)
         for key, value in dict(headers, **{"Content-Length": str(len(body))}).items():
             connection.putheader(key, value)
         connection.endheaders()
         half = len(body) // 2
-        connection.send(body[:half])
-        time.sleep(1)
+        try:
+            connection.send(body[:half])
+        except OSError:
+            pass
+        time.sleep(wait)
         seen = look()
-        connection.send(body[half:])
+        try:
+            connection.send(body[half:])
+        except OSError:
+            pass
         taken = connection.getresponse()
         return seen, Answer(taken.status, taken.headers, taken.read())
+    except (OSError, http.client.HTTPException):
+        return (seen if seen is not None else look()), None
     finally:
         connection.close()
 
@@ -208,13 +219,28 @@ def multipart(name, content):
     return body, f"multipart/form-data; boundary={boundary}"
 
 
-def upload(session, name, content, at=None, timeout=60):
-    """Sends one file to the library, as the upload screen does."""
+def upload_once(session, name, content, at=None, timeout=60):
+    """Sends one file to the library once, and answers with whatever it was told."""
     body, kind = multipart(name, content)
     request = urllib.request.Request((at or BASE) + "/admin/media/upload", data=body, method="POST")
     request.add_header("Content-Type", kind)
     request.add_header("Accept", "application/json")
     return send(session, request, timeout=timeout)
+
+
+# How long the admin's page waits before it sends a file again that found no place among the
+# uploads on their way (429): five more tries over half a minute.
+AGAIN_AFTER = [1, 2, 4, 8, 16]
+
+
+def upload(session, name, content, at=None, timeout=60):
+    """Sends one file to the library as the upload screen does: a file that is told there is no
+    place for it at the moment is sent again after a wait, as the page sends it again."""
+    for wait in AGAIN_AFTER + [None]:
+        answer = upload_once(session, name, content, at=at, timeout=timeout)
+        if answer.status != 429 or wait is None:
+            return answer
+        time.sleep(wait)
 
 
 def raw(method, path, headers, body=b"", chunks=None, port=8961, timeout=30):
@@ -500,7 +526,9 @@ def a_picture_put_into_a_text_is_shown_to_visitors(art, item):
     form = call(art, "GET", "/admin/notes/new", inertia=True)
     check(scenario, "where the editor's chooser reads", form.props().get("library", {}).get("pick"), "/admin/media")
     policy = form.headers.get("Content-Security-Policy", "")
-    holds(scenario, "the admin's pages may load pictures from the store", f"img-src 'self' data: {STORE};" in policy, policy)
+    holds(scenario, "the admin's pages may load pictures from this run's folder of the store",
+          f"img-src 'self' data: {FOLDER};" in policy, policy)
+    holds(scenario, "and the picture's address is in that folder", medium["url"].startswith(FOLDER), medium["url"])
     check(scenario, "and nothing else from anywhere else", policy.count("http"), 1)
     cy = sign_in("contributor@example.test")
     theirs = call(cy, "GET", "/admin/notes/new", inertia=True)
@@ -668,6 +696,191 @@ def the_load_balancer_names_no_copy():
         check(scenario, f"{what}: headers that name a copy", [name for name in headers if name.lower() in ("x-copy", "x-upstream", "x-served-by", "x-backend", "via")], [])
 
 
+def tmp_of(container):
+    """A web copy's temporary folder as its file system counts it: how many kilobytes it has
+    room for, and how many it holds."""
+    said = docker("exec", container, "df", "-k", "/tmp").stdout.splitlines()[-1].split()
+    return int(said[1]), int(said[2])
+
+
+def kept_up(session, name, content, until_then):
+    """Sends an upload and keeps its connection up: everything but its last 64 kB at once, the
+    rest at `until_then`, unless it has been answered by then. Answers with the status."""
+    body, kind = multipart(name, content)
+    connection = http.client.HTTPConnection("127.0.0.1", 8961, timeout=120)
+    try:
+        connection.putrequest("POST", "/admin/media/upload")
+        for key, value in {"Content-Type": kind, "Content-Length": str(len(body)), "Accept": "application/json",
+                           "Origin": BASE, "Sec-Fetch-Site": "same-origin",
+                           "Cookie": "; ".join(f"{cookie.name}={cookie.value}" for cookie in session.jar)}.items():
+            connection.putheader(key, value)
+        connection.endheaders()
+        connection.send(body[:-65536])
+        answered = False
+        while not answered and time.time() < until_then:
+            answered = bool(select.select([connection.sock], [], [], 0.2)[0])
+        if not answered:
+            connection.send(body[-65536:])
+        taken = connection.getresponse()
+        taken.read()
+        return taken.status
+    except (OSError, http.client.HTTPException) as error:
+        return type(error).__name__
+    finally:
+        connection.close()
+
+
+def one_persons_uploads_hold_no_more_than_their_places(art):
+    """An upload holds its file in a copy's temporary folder while it is on its way, so the
+    admin counts uploads at the door: two a person, four a copy. One author sends 24 uploads of
+    10 MB at once, then keeps twenty connections up for 25 seconds, each with an upload that is
+    all but there, while an editor uploads files of 3 MB. Everyone is answered 201, or 429
+    (come back): nobody an error or a closed connection. The copies' temporary folders never
+    hold more than the README's sum."""
+    scenario = "uploads on their way"
+    eve = sign_in("editor@example.test")
+    big = b"%PDF-1.4\n" + b"\n" * (10 * 1024 * 1024 - 15) + b"%%EOF\n"
+    honest = b"%PDF-1.4\n" + b"\n" * (3 * 1024 * 1024) + b"%%EOF\n"
+    copies = containers("web")
+    room = {copy: tmp_of(copy)[0] for copy in copies}
+    check(scenario, "a copy's temporary folder, in megabytes", sorted(size // 1024 for size in room.values()), [TMP] * 2)
+    fullest = {copy: 0 for copy in copies}
+    over = threading.Event()
+
+    def watch():
+        while not over.is_set():
+            for copy in copies:
+                fullest[copy] = max(fullest[copy], tmp_of(copy)[1])
+            time.sleep(0.1)
+
+    def told(session, name, content):
+        try:
+            return upload_once(session, name, content, timeout=180).status
+        except (OSError, http.client.HTTPException) as error:
+            return type(error).__name__
+
+    watching = threading.Thread(target=watch, daemon=True)
+    watching.start()
+    began = time.time()
+    proxy = containers("proxy")[0]
+    authors, editors = [], []
+    # Twenty-four at once.
+    flood = [threading.Thread(target=lambda n=number: authors.append(told(art, f"Flood {n}.pdf", big)), daemon=True)
+             for number in range(24)]
+    for sender in flood:
+        sender.start()
+    while any(sender.is_alive() for sender in flood):
+        editors.append(told(eve, "Honest meanwhile.pdf", honest))
+        time.sleep(0.5)
+    for sender in flood:
+        sender.join(timeout=200)
+    at_once = list(authors)
+    # Twenty connections kept up for 25 seconds, each holding an upload that is all but there.
+    until_then = time.time() + 25
+    kept = [threading.Thread(target=lambda n=number: authors.append(kept_up(art, f"Kept up {n}.pdf", big, until_then)),
+                             daemon=True) for number in range(20)]
+    for sender in kept:
+        sender.start()
+    while time.time() < until_then:
+        editors.append(told(eve, "Honest meanwhile.pdf", honest))
+        time.sleep(1)
+    for sender in kept:
+        sender.join(timeout=200)
+    over.set()
+    watching.join(timeout=10)
+    count = lambda answers: {status: answers.count(status) for status in sorted(set(answers), key=str)}
+    # A copy turns an upload away the moment it has read who sends it, and closes. The load
+    # balancer is still handing the body on then, and sometimes loses the copy's answer: it
+    # says 502 to the sender where the copy said 429, and writes into its log that it could
+    # not send on. So a 502 is counted with the 429s, and each has such a line.
+    lost = [line for line in logged(proxy, began).splitlines()
+            if "while sending request to upstream" in line and "/admin/media/upload" in line]
+    turned_away = lambda answers: answers.count(429) + answers.count(502)
+    holds(scenario, "the author was taken (201) or turned away (429, or the load balancer's 502 for it) every time",
+          set(authors) <= {201, 429, 502}, str(count(authors)))
+    holds(scenario, "each 502 is an answer the load balancer lost while it handed an upload on",
+          authors.count(502) <= len(lost), f"{authors.count(502)} answers, {len(lost)} lines in its log")
+    holds(scenario, "of 24 at once, some were taken and most were turned away",
+          at_once.count(201) >= 2 and turned_away(at_once) >= 12, str(count(at_once)))
+    # Two places a person in each of two copies: at most four connections hold an upload.
+    holds(scenario, "of the twenty connections kept up, sixteen or more were turned away at once",
+          turned_away(authors[len(at_once):]) >= 16, str(count(authors[len(at_once):])))
+    holds(scenario, "the editor was answered 201 every time: the author's uploads took none of the editor's places",
+          len(editors) >= 20 and set(editors) == {201}, str(count(editors)))
+    for copy in copies:
+        said = [line for line in logged(copy, began).splitlines() if "ERROR" in line]
+        check(scenario, "errors a copy wrote into its log meanwhile", said[:2], [])
+    for copy in copies:
+        holds(scenario, "a copy's temporary folder never held more than the README's sum",
+              20 * 1024 <= fullest[copy] <= TMP_SUM_KB and fullest[copy] < room[copy], f"{fullest[copy]} kB of {room[copy]}")
+    print(f"The copies' temporary folders at their fullest: {sorted(fullest.values())} kB of {sorted(room.values())}; "
+          f"the author: {count(authors)}; the editor: {count(editors)}.")
+    # Afterwards the editor's upload is taken at the first try, and the folders are empty.
+    check(scenario, "the editor's upload afterwards, at the first try", told(eve, "Honest afterwards.pdf", honest), 201)
+    for copy in copies:
+        check(scenario, "a copy's temporary folder afterwards, in kilobytes", kept_over(copy, 0), 0)
+    # What was sent is deleted again: the store of the test keeps its files in memory.
+    sent = sql("select id from media_items where title like 'Flood %' or title like 'Kept up %' or title like 'Honest %'").split()
+    for start in range(0, len(sent), 20):
+        deleted = call(eve, "POST", "/admin/media/bulk", [("action", "delete")] + [("ids[]", key) for key in sent[start:start + 20]])
+        holds(scenario, "the uploads are deleted again", deleted.status in (302, 303), str(deleted.status))
+    until(f"{scenario}: the worker removed their files", lambda: sql("select count(*) from jobs") == "0", seconds=300)
+    check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
+
+
+def a_strangers_form_with_a_file_is_written_nowhere():
+    """A form with a file in it is read only for a request whose header proves where it comes
+    from, and at the address for uploads only for someone who may upload. A stranger sends
+    such a form with a token that is nobody's, to the address with a slash after it, and with
+    the token any visitor is given: while half of it has arrived, and afterwards, no copy's
+    temporary folder holds anything of it. Through the load balancer, and at each copy's own
+    address, where no proxy stands in front."""
+    scenario = "a stranger's form with a file"
+    copies = containers("web")
+    doors = [("through the load balancer", 8961)] + [(f"at the copy on {own_address(copy)[-4:]}", int(own_address(copy)[-4:]))
+                                                     for copy in copies]
+    for label, size in [("256 kB", 256 * 1024), ("10 MB", 10 * 1024 * 1024)]:
+        body, kind = multipart("stranger.pdf", b"%PDF-1.4\n" + b"\n" * size)
+        for door, port in doors:
+            # A visitor's own session and its token, as anyone is given who asks for the sign-in page.
+            guest = client()
+            call(guest, "GET", "/admin/login", at=f"http://127.0.0.1:{port}")
+            token = urllib.parse.unquote(next((cookie.value for cookie in guest.jar if cookie.name == "XSRF-TOKEN"), ""))
+            cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in guest.jar)
+            holds(scenario, f"{door}: a visitor is given a token", bool(token) and bool(cookies))
+            for what, path, headers in [
+                ("a token that is nobody's", "/admin/media/upload", {"X-CSRF-TOKEN": "made-up", "X-XSRF-TOKEN": "made-up"}),
+                ("a token that is nobody's, and a slash after the address", "/admin/media/upload/", {"X-CSRF-TOKEN": "made-up"}),
+                ("a visitor's own token", "/admin/media/upload", {"X-XSRF-TOKEN": token, "Cookie": cookies}),
+                ("a visitor's own token, and a slash after the address", "/admin/media/upload/",
+                 {"X-XSRF-TOKEN": token, "Cookie": cookies}),
+                ("a browser's word that it comes from this site", "/admin/media/upload", {"Sec-Fetch-Site": "same-origin"}),
+            ]:
+                seen, answer = half_sent(path, dict(headers, **{"Content-Type": kind}), body,
+                                         lambda: [tmp_of(copy)[1] for copy in copies], port=port, wait=0.4)
+                said = answer.status if answer is not None else "closed"
+                holds(scenario, f"{label}, {what}, {door}: it is not taken, and nothing fails",
+                      said not in (200, 201, 500, 502), str(said))
+                check(scenario, f"{label}, {what}, {door}: kilobytes in the copies' temporary folders while it arrives",
+                      seen, [0] * len(copies))
+    for copy in copies:
+        check(scenario, "a copy's temporary folder afterwards, in kilobytes", kept_over(copy, 0), 0)
+    check(scenario, "items a stranger left", sql("select count(*) from media_items where title like 'stranger%'"), "0")
+
+
+def the_admins_pages_name_the_folder_pictures_come_from():
+    """The library's files lie in a bucket that is addressed by a path, on a host that is every
+    bucket's. The admin's policy names this application's own folder of it for pictures, and
+    not the host."""
+    scenario = "where pictures come from"
+    for copy in COPIES:
+        answer = call(client(), "GET", "/admin/login", at=copy)
+        policy = answer.headers.get("Content-Security-Policy", "")
+        pictures = next((part.strip() for part in policy.split(";") if part.strip().startswith("img-src")), "")
+        check(scenario, f"what the copy at {copy} lets pictures come from", pictures, f"img-src 'self' data: {FOLDER}")
+        check(scenario, f"addresses in the policy of the copy at {copy}", re.findall(r"https?://[^\s;]+", policy), [FOLDER])
+
+
 def a_file_as_large_as_the_library_takes_goes_through(art):
     scenario = "a large file"
     proxy = containers("proxy")[0]
@@ -732,6 +945,12 @@ def the_copies_know_who_a_visitor_is():
     scenario = "the visitor's address"
     stack = {address(container) for service in ["web", "worker", "proxy"] for container in containers(service)}
     check(scenario, "the load balancer's address", address(containers("proxy")[0]), BALANCER)
+    # Each copy said at start whose word about a visitor it believes: the load balancer's, once.
+    for container in containers("web"):
+        said = [line for line in logged(container, 0).splitlines() if "about who a visitor is" in line]
+        check(scenario, "how often a copy said at start whom it believes", len(said), 1)
+        named = re.findall(r"(?:\d{1,3}\.){3}\d{1,3}(?:/\d+)?|\*|::", said[0].split("visitor is", 1)[-1]) if said else []
+        check(scenario, "whom a copy believes", named, [BALANCER])
     form = "email=visitor%40example.test&password=wrong-on-purpose"
 
     # From this machine, through the load balancer, saying to be someone else on the way.
@@ -780,6 +999,12 @@ def passwords_are_stored_at_the_cost_the_framework_sets():
 # and what to give a worker. The example (compose.yml) holds its worker to the second.
 MEASURED = 465
 GIVEN = 768
+# What the README's "Several copies" says a copy's temporary folder has to hold, and what the
+# example gives it, in megabytes: the places for uploads on their way (4), times the largest
+# file (10 MB), twice over, and room to spare. The sum itself, in kilobytes: 4 x 2 x 10 MB and
+# 64 kB for each upload's form.
+TMP = 96
+TMP_SUM_KB = 4 * 2 * 10 * 1024 + 4 * 64
 
 
 def the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art):
@@ -838,10 +1063,13 @@ def a_deleted_file_does_not_wait_behind_pictures(art):
         return
     row = doomed.json()["row"]
     check(scenario, "the file, before", fetched(row["file"]["url"])[0], 200)
-    # Twelve pictures of forty megapixels, sent at once: 36 sizes, about a second of work each.
+    # Twelve pictures of forty megapixels: 36 sizes, about a second of work each. Four people
+    # send three each, one after another: a person has two places among the uploads on their way.
     picture = png_of(6324, 6324)
-    senders = [threading.Thread(target=lambda n=number: upload(art, f"Waiting {n}.png", picture, timeout=120))
-               for number in range(12)]
+    people = [art, sign_in("author2@example.test"), sign_in("admin@example.test"), sign_in("editor@example.test")]
+    senders = [threading.Thread(target=lambda person=person, n=number: [
+                   upload(person, f"Waiting {n} {turn}.png", picture, timeout=120) for turn in range(3)])
+               for number, person in enumerate(people)]
     for sender in senders:
         sender.start()
     for sender in senders:
@@ -870,8 +1098,11 @@ def main():
     refused_uploads_take_no_copy_out()
     the_load_balancer_keeps_nothing_it_does_not_hand_on()
     the_load_balancer_names_no_copy()
+    the_admins_pages_name_the_folder_pictures_come_from()
+    a_strangers_form_with_a_file_is_written_nowhere()
     a_file_as_large_as_the_library_takes_goes_through(art)
     the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art)
+    one_persons_uploads_hold_no_more_than_their_places(art)
     a_deleted_file_does_not_wait_behind_pictures(art)
     a_copy_keeps_nothing()
     a_deleted_file_goes_from_the_store(art, first[:3])

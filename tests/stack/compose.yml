@@ -10,7 +10,8 @@
 # - Every copy is the same image, with nothing writable but /tmp, which is memory: the
 #   framework writes each upload to a temporary file there as it arrives, and Spatie's media
 #   library a second one while it adds a file that is no picture. Nothing a copy holds outlives
-#   a request.
+#   an upload. How large /tmp has to be is a sum (README, "Several copies"), written out where
+#   it is set below.
 # - Sessions, the cache and the queue are in the database, where every copy finds them.
 # - Everything this file creates carries the run's label, and is removed by that label.
 #
@@ -25,7 +26,8 @@
 # - The network: here it is made by tests/databases.yml, with the addresses named below. A site
 #   names its own, and gives the load balancer one fixed address in it.
 # - Memory: the worker's limit below is the measured one (README, "Sizes"). The copies have
-#   none here; a site gives them one that fits what it lets people upload.
+#   none here; a site gives them one that fits what it lets people upload. Their /tmp is
+#   memory too, and counts.
 name: media-tests
 
 x-copy: &copy
@@ -33,7 +35,13 @@ x-copy: &copy
   read_only: true
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  tmpfs: ["/tmp:mode=1777,size=64m"]
+  # What a copy's temporary folder has to hold: the uploads that may be on their way at once
+  # (ADMIN_UPLOADS_AT_ONCE: 4 unless set), times the largest file (MEDIA_MAX_FILE_SIZE: 10 MB
+  # unless set), twice over, since a file that is no picture lies there twice while it is added.
+  #   4 x 10 MB x 2 = 80 MB, measured at exactly that; 96 MB leaves a fifth over.
+  # Raise either setting and this is raised with it. A folder that is too small answers
+  # uploads with an error when it is full.
+  tmpfs: ["/tmp:mode=1777,size=96m"]
   networks: [servers]
   labels:
     media-tests.run: ${MEDIA_STACK_RUN:?test-all.sh sets this}
