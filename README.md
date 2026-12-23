@@ -366,10 +366,10 @@ from one index; the page of items; and their media, from Spatie's table, in one 
 one for the names of the uploaders. None grows with the number of files, and `tests/queries.rs` holds each to its
 number. On MySQL, which can't hand back a row it wrote, an upload is two more.
 
-**What it adds to a build.** Measured on an application with the admin alone, built for release on an M2 Max
-with three jobs, other work running beside: the package and what it brings (Spatie's library, the decoders and encoders for pictures) added
-about a minute to a build from nothing (244 s to 301 s) and 14 MB to the binary (52 MB to 65 MB). The framework's
-`s3` feature, which a bucket needs, added four minutes and 21 MB more.
+**What it adds to a build.** Measured on an application with the admin alone, built for release from nothing on an
+M2 Max with three jobs and other work running beside it: the package and what it brings (Spatie's library, the
+decoders and encoders for pictures) added about a minute (244 s to 301 s) and 14 MB to the binary (52 MB to 65 MB).
+The framework's `s3` feature, which a bucket needs, added four minutes and 21 MB more.
 
 Spatie's library keeps a file's details as JSON in one column, reads every media of an owner whenever one is added,
 and has no list with pages. That is why each item of the library is a row of this package's own table that owns
