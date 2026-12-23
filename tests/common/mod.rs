@@ -236,7 +236,9 @@ pub struct SentFile {
 }
 
 /// `POST {admin}/direct/file`: hands a file straight to the library's `upload`, past the
-/// admin's own look at who may add to the library.
+/// admin's own look at who may add to the library. It is a page made for files, as the admin
+/// asks of any address that takes one, and what its door asks is only that the sender may
+/// enter the admin: whether they may add to the library is then the library's own to say.
 async fn direct_upload(request: Request) -> laravel::Result<String> {
     let Ok(SentFile { file: Some(file) }) = request.validate::<SentFile>().await else {
         return Ok("no file".to_owned());
@@ -278,9 +280,11 @@ pub fn host(media: otwdesign_media::MediaServiceProvider<Account>) -> Applicatio
             app.admin().routes(|route| {
                 route.put("/direct/{id}", direct_update);
                 route.post("/direct/bulk", direct_bulk);
-                route
-                    .post("/direct/file", direct_upload)
-                    .middleware(laravel::http::middleware::LimitUploads::megabytes(1));
+                otwdesign_admin::takes_files(
+                    route.post("/direct/file", direct_upload),
+                    1,
+                    otwdesign_admin::capability::ACCESS_ADMIN,
+                );
             });
         })
 }

@@ -313,16 +313,30 @@ async fn only_someone_who_may_upload_has_a_copy_take_a_file(app: Application) ->
     people().await?;
     let file = || laravel::http::client::Attachment::from_data(vec![b'a'; 200_000], "notes.pdf");
 
-    // A stranger whose form proves nothing about where it comes from is refused by the admin
-    // at every address, before anything of the form is read: with a browser's word that it
-    // comes from elsewhere, and with a token that is nobody's. (The test's own client says
-    // `same-origin` unless it is told what to say.)
-    for path in [
-        "/admin/login",
-        "/admin/media/upload",
-        "/admin/media/upload/",
-        "/admin/media/bulk",
-    ] {
+    // At an address that was not made for files, a form with a file in it is answered from its
+    // headers, whoever sends it and whatever it says of where it comes from: the admin takes
+    // no such form there (415). The sign-in, a list's action, the address a new record is
+    // sent to.
+    let cy = enter(&app, "Cy").await;
+    for path in ["/admin/login", "/admin/media/bulk", "/admin/media"] {
+        app.post(path).attach("file", file()).await.assert_status(415);
+        app.post(path)
+            .header("sec-fetch-site", "cross-site")
+            .attach("file", file())
+            .await
+            .assert_status(415);
+        app.post(path)
+            .with_cookies_from(&cy)
+            .attach("file", file())
+            .await
+            .assert_status(415);
+    }
+    // At the address for uploads, and at the same address with a slash after it, which the
+    // router reads as the same: a stranger whose form proves nothing about where it comes from
+    // is refused before anything of it is read, with a browser's word that it comes from
+    // elsewhere and with a token that is nobody's. (The test's own client says `same-origin`
+    // unless it is told what to say.)
+    for path in ["/admin/media/upload", "/admin/media/upload/"] {
         app.post(path)
             .header("sec-fetch-site", "cross-site")
             .attach("file", file())
@@ -334,28 +348,20 @@ async fn only_someone_who_may_upload_has_a_copy_take_a_file(app: Application) ->
             .attach("file", file())
             .await
             .assert_forbidden();
-    }
-    // A stranger whose browser says the form comes from this site: at the sign-in address the
-    // form is given up at what a form's text needs, and at the address for uploads nothing
-    // of it is read.
-    app.post("/admin/login").attach("file", file()).await.assert_status(413);
-    app.post("/admin/media/upload")
-        .attach("file", file())
-        .await
-        .assert_redirect_to("/admin/login");
-    // Someone signed in who may not upload, at either.
-    for name in ["Cy", "Sue"] {
-        let cookies = enter(&app, name).await;
-        app.post("/admin/media/upload")
-            .with_cookies_from(&cookies)
+        // A stranger whose browser says the form comes from this site is sent to sign in.
+        app.post(path)
             .attach("file", file())
             .await
-            .assert_forbidden();
-        app.post("/admin/media/bulk")
-            .with_cookies_from(&cookies)
-            .attach("file", file())
-            .await
-            .assert_status(413);
+            .assert_redirect_to("/admin/login");
+        // Someone signed in who may not upload.
+        for name in ["Cy", "Sue"] {
+            let cookies = enter(&app, name).await;
+            app.post(path)
+                .with_cookies_from(&cookies)
+                .attach("file", file())
+                .await
+                .assert_forbidden();
+        }
     }
     assert_nothing_stored().await;
 
