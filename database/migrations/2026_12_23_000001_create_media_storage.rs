@@ -30,12 +30,14 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("served_from").length(700);
             // The access key and its secret, encrypted with the application's key.
             table.text("keys");
-            // Whether new files go here. No more than one row says so; when none does, the
-            // environment decides, as it does on a new installation.
-            table.boolean("current");
+            // Whether new files go here: yes, or empty. The column is unique, and an empty one
+            // equals no other, so no two rows can say yes whatever writes them. When none does,
+            // the environment decides, as it does on a new installation.
+            table.boolean("current").nullable();
             // When new files last began to go here.
             table.timestamp("since").nullable();
             table.timestamps();
+            table.unique(["current"]);
         })
         .await?;
     tx.schema()

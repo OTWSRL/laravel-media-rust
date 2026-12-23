@@ -68,7 +68,8 @@ pub(crate) struct Place {
     /// The access key and its secret, encrypted. Never shown, never logged.
     #[serde(skip)]
     pub(crate) keys: String,
-    pub(crate) current: bool,
+    /// Whether new files go here: `Some(true)`, or nothing. The table lets one row say so.
+    pub(crate) current: Option<bool>,
     pub(crate) since: Option<Timestamp>,
     pub(crate) created_at: Timestamp,
     pub(crate) updated_at: Timestamp,
@@ -172,6 +173,10 @@ impl Place {
         }
     }
 
+    pub(crate) fn takes_new_files(&self) -> bool {
+        self.current == Some(true)
+    }
+
     pub(crate) fn is_bucket(&self) -> bool {
         self.kind == BUCKET
     }
@@ -272,7 +277,7 @@ impl Places {
 
     /// The place new files go to, or `None` where the environment decides.
     pub(crate) fn current(&self) -> Option<&Place> {
-        self.rows.iter().find(|place| place.current)
+        self.rows.iter().find(|place| place.takes_new_files())
     }
 
     /// The disk of the bucket `place`, built once for a request.

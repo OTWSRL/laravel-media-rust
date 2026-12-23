@@ -164,7 +164,7 @@ struct Kept {
     public_url: String,
     served_from: String,
     keys: String,
-    current: bool,
+    current: Option<bool>,
 }
 
 async fn kept() -> Vec<Kept> {
@@ -584,7 +584,7 @@ async fn a_bucket_is_saved_only_when_the_test_of_exactly_what_is_saved_passes(ap
     let id = bucket_added(&app, &adas, FIRST, &folder).await;
     let saved = kept().await;
     assert_eq!(saved.len(), 1);
-    assert_eq!((saved[0].kind.as_str(), saved[0].current), ("bucket", true));
+    assert_eq!((saved[0].kind.as_str(), saved[0].current), ("bucket", Some(true)));
     assert_eq!(saved[0].served_from, format!("{}/{FIRST}/{folder}/", store()));
     assert_eq!(in_the_bucket(FIRST, &folder).await, Vec::<String>::new());
 
@@ -944,14 +944,20 @@ async fn a_file_stays_where_it_was_stored_when_new_files_go_elsewhere(app: Appli
         format!("{}/{FIRST}/{first_folder}/", store())
     );
     // No more than one place takes new files at any moment.
-    assert_eq!(kept().await.iter().filter(|place| place.current).count(), 1);
+    assert_eq!(
+        kept().await.iter().filter(|place| place.current == Some(true)).count(),
+        1
+    );
 
     // Back to the first bucket, and back to the environment.
     act(&app, &adas, "use", &[&first.to_string()]).await.assert_redirect();
     let back = uploaded(&app, &arts, "first-again.png", &files::png(20, 16)).await;
     assert_eq!(item(back).await.unwrap().storage, Some(first));
     act(&app, &adas, "use", &["environment"]).await.assert_redirect();
-    assert_eq!(kept().await.iter().filter(|place| place.current).count(), 0);
+    assert_eq!(
+        kept().await.iter().filter(|place| place.current == Some(true)).count(),
+        0
+    );
     let last = uploaded(&app, &arts, "environment-again.png", &files::png(20, 16)).await;
     assert_eq!(item(last).await.unwrap().storage, None);
     assert_eq!(media_of(last).await.unwrap().disk, "public");
@@ -1346,7 +1352,6 @@ async fn a_copy_that_did_not_save_a_bucket_names_it_when_it_first_reads_the_plac
             public_url: "https://cdn.example.com",
             served_from: "https://cdn.example.com/site/",
             keys: "written by another copy",
-            current: false,
             created_at: now,
             updated_at: now,
         })
@@ -1365,6 +1370,71 @@ async fn a_copy_that_did_not_save_a_bucket_names_it_when_it_first_reads_the_plac
     again.assert_ok();
     assert!(policy(&again).contains(named));
     assert!(policy(&visit(&app, &adas, "/admin").await).contains(named));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn no_two_places_take_new_files_whatever_writes_the_table(app: Application) -> laravel::Result<()> {
+    let _ = &app;
+    let now = laravel::now().timestamp();
+    let place = |bucket: &'static str, current: Option<bool>| {
+        db::table("media_storage").insert(db::values! {
+            kind: "bucket",
+            service: "other",
+            bucket: bucket,
+            region: "us-east-1",
+            endpoint: "https://storage.example.com",
+            path_style: true,
+            folder: "",
+            public_url: "",
+            served_from: "",
+            keys: "",
+            current: current,
+            created_at: now,
+            updated_at: now,
+        })
+    };
+    // Any number of places take none, and one takes them.
+    place("first", None).await?;
+    place("second", None).await?;
+    place("third", Some(true)).await?;
+    // A second one is refused by the table itself, on every database.
+    assert!(place("fourth", Some(true)).await.is_err());
+    assert_eq!(rows("media_storage").await, 3);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn an_open_session_alone_changes_nothing_of_where_files_are_kept(app: Application) -> laravel::Result<()> {
+    use laravel::time::ToSpan;
+
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    // Signing in was typing the password. A quarter of an hour on, it wasn't typed lately.
+    app.travel(16.minutes());
+    let form = bucket_form("some-bucket", "", "AKIAEXAMPLEKEY", "a-secret-nobody-has");
+    for (what, answer) in [
+        ("a new bucket", add(&app, &adas, &form).await),
+        ("a changed bucket", change(&app, &adas, 1, &form).await),
+        ("this server's disk, chosen", act(&app, &adas, "use", &["disk"]).await),
+        ("a test", act(&app, &adas, "test", &["disk"]).await),
+        ("a removal", act(&app, &adas, "remove", &["1"]).await),
+        (
+            "the form",
+            app.get("/admin/media-settings/new").with_cookies_from(&adas).await,
+        ),
+        (
+            "a place's screen",
+            app.get("/admin/media-settings/disk/edit")
+                .with_cookies_from(&adas)
+                .await,
+        ),
+    ] {
+        assert_eq!(answer.header("location"), Some("/admin/confirm"), "{what}");
+    }
+    assert_eq!(rows("media_storage").await, 0);
 
     Ok(())
 }

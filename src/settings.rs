@@ -269,7 +269,7 @@ async fn held() -> laravel::Result<BTreeMap<Option<i64>, u64>> {
 }
 
 /// What the list says of the place new files go to, and of every other.
-fn takes_new_files(current: bool, since: Option<Timestamp>, zone: &Zone) -> String {
+fn new_files_say(current: bool, since: Option<Timestamp>, zone: &Zone) -> String {
     match (current, since) {
         (true, Some(since)) => format!("Stored here since {}", zone.shown(since)),
         (true, None) => "Stored here".to_owned(),
@@ -298,23 +298,26 @@ async fn still_allowed<U: AdminUser>(arrived: &Actor) -> laravel::Result<()> {
 }
 
 /// Makes `chosen` the place new files go to, or, with `None`, hands the choice back to the
-/// environment. Inside a transaction: no moment has two places that say so.
+/// environment. Inside a transaction, with every place held first: two people who choose at
+/// once go one after the other, and no moment has two places that say so. The table itself
+/// lets no second row say so either.
 async fn store_new_files_in(chosen: Option<i64>) -> laravel::Result<()> {
     let now = laravel::now().timestamp();
+    let held: Vec<Place> = Place::query().order_by(Place::id.asc()).lock_for_update().get().await?;
+    // Chosen again, the place that takes new files goes on taking them since when it did.
+    if chosen.is_some_and(|id| held.iter().any(|place| place.id == id && place.takes_new_files())) {
+        return Ok(());
+    }
     let others = Place::query().filter(Place::current.eq(true));
-    let others = match chosen {
-        Some(id) => others.filter(Place::id.ne(id)),
-        None => others,
-    };
     update!(others {
-        current: false,
+        current: None::<bool>,
         updated_at: now,
     })
     .await?;
     if let Some(id) = chosen {
-        let chosen = Place::query().filter(Place::id.eq(id)).filter(Place::current.eq(false));
+        let chosen = Place::query().filter(Place::id.eq(id));
         update!(chosen {
-            current: true,
+            current: Some(true),
             since: Some(now),
             updated_at: now,
         })
@@ -396,7 +399,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                 .cell("folder", "")
                 .cell("served", "")
                 .cell("files", files(None))
-                .cell("new", takes_new_files(places.current().is_none(), None, &zone)),
+                .cell("new", new_files_say(places.current().is_none(), None, &zone)),
             Row::new(THIS_SERVER)
                 .cell("place", "This server's disk")
                 .cell("folder", "")
@@ -404,8 +407,8 @@ impl<U: AdminUser> Resource for Storage<U> {
                 .cell("files", this_server.map_or(0, |place| files(Some(place.id))))
                 .cell(
                     "new",
-                    takes_new_files(
-                        this_server.is_some_and(|place| place.current),
+                    new_files_say(
+                        this_server.is_some_and(Place::takes_new_files),
                         this_server.and_then(|place| place.since),
                         &zone,
                     ),
@@ -423,7 +426,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                     .cell("folder", &place.folder)
                     .cell("served", &place.served_from)
                     .cell("files", files(Some(place.id)))
-                    .cell("new", takes_new_files(place.current, place.since, &zone)),
+                    .cell("new", new_files_say(place.takes_new_files(), place.since, &zone)),
             );
         }
         let total = rows.len() as u64;
@@ -600,7 +603,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                     public_url: bucket.public_url.clone(),
                     served_from: proven.served_from.clone(),
                     keys: sealed.clone(),
-                    current: false,
+                    current: None::<bool>,
                 })
                 .await?;
                 if use_now {
@@ -839,7 +842,7 @@ async fn choose<U: AdminUser>(arrived: Actor, id: String) -> laravel::Result<Not
                                 public_url: "",
                                 served_from: "",
                                 keys: "",
-                                current: false,
+                                current: None::<bool>,
                             })
                             .await?
                             .id
@@ -883,7 +886,7 @@ async fn remove<U: AdminUser>(arrived: Actor, ids: Vec<i64>) -> laravel::Result<
             let lately = laravel::now().timestamp().as_second() - KEPT_AFTER_USE;
             if held
                 .iter()
-                .any(|place| place.current || place.updated_at.as_second() > lately)
+                .any(|place| place.takes_new_files() || place.updated_at.as_second() > lately)
             {
                 return Ok(Err(
                     "A storage that takes new files, or took them until a moment ago, can't be removed: an upload may \
