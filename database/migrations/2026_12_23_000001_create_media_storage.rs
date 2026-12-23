@@ -11,6 +11,9 @@ use laravel::db::Transaction;
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("media_storage", |table| {
+            // As the library's first table: the table names its character set, where a
+            // database of MySQL or MariaDB would otherwise give it its own.
+            table.charset("utf8mb4");
             table.id();
             // `disk`, this server's disk, or `bucket`.
             table.string("kind").length(20);

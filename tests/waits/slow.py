@@ -209,6 +209,10 @@ def nobody_waits_for_a_file_on_its_way(store):
     mark = uuid.uuid4().hex[:6]
     theirs = w.uploaded(editor, f"Editors {mark}.pdf")
     title = w.item(theirs)
+    # Two more files of the editor's, for a save of a title and for a deletion: each holds
+    # Spatie's row of its file, beside the rows the upload on its way is writing.
+    renamed, doomed = w.uploaded(editor, f"Editors second {mark}.pdf"), w.uploaded(editor, f"Editors third {mark}.pdf")
+    gone = []
     honest = {
         "an editor's library page": (lambda: w.call(editor, "GET", "/admin/media", inertia=True, timeout=90), (200,)),
         "a stranger's sign-in page": (lambda: w.call(w.client(), "GET", "/admin/login", timeout=90), (200,)),
@@ -217,8 +221,16 @@ def nobody_waits_for_a_file_on_its_way(store):
         "an editor's save of their own file": (
             lambda: w.call(editor, "PUT", f"/admin/media/{theirs}/edit",
                            [("values[title]", title), ("values[caption]", uuid.uuid4().hex)], timeout=90), (302, 303)),
+        "an editor's save of a file's title": (
+            lambda: w.call(editor, "PUT", f"/admin/media/{renamed}/edit",
+                           [("values[title]", f"Renamed {uuid.uuid4().hex[:6]}")], timeout=90), (302, 303)),
+        "an editor's deletion of a file": (
+            lambda: w.call(editor, "POST", "/admin/media/bulk",
+                           [("action", "delete"), ("ids[]", gone[-1] if gone else doomed)], timeout=90), (302, 303)),
     }
     alone = {what: timed(request) for what, (request, _) in honest.items()}
+    # The control deleted the third file: the deletion beside the upload has another.
+    gone.append(w.uploaded(editor, f"Editors fourth {mark}.pdf"))
     newest = int(w.sql("select coalesce(max(id), 0) from media_items"))
     answers = {}
     since = store.passed
@@ -266,6 +278,7 @@ def nobody_waits_for_a_file_on_its_way(store):
     w.holds(scenario, "that deletion does not wait for the file", small.get("refused", (None, 9))[1] < 3,
             str(small.get("refused")))
     w.check(scenario, "the editor's file afterwards", w.item(theirs), title)
+    w.check(scenario, "the files the editor deleted, alone and beside the upload", (w.item(doomed), w.item(gone[-1])), (None, None))
     w.holds(scenario, "connections of the database the site holds while the file is on its way: the upload's, and at "
                       "most one beside it", out <= 2, str(out))
     w.check(scenario, "the upload itself", answers.get("upload", (None, 0))[0], 201)

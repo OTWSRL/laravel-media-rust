@@ -135,6 +135,25 @@ async fn in_a_database_of_three_bytes(app: &Application) -> laravel::Result<()> 
 
     // The library's own table keeps every character, whatever the database's own set is.
     assert_eq!(character_set_of("media_items").await?, "utf8mb4");
+    // So does the table of the places an administrator saves, which was made there like every
+    // other table of the package. Its one unique column lets one row say that new files go to
+    // it, and no second.
+    assert_eq!(character_set_of("media_storage").await?, "utf8mb4");
+    let now = laravel::now().timestamp();
+    let place = |bucket: &'static str| {
+        laravel::db::values! {
+            kind: "bucket", service: "other", bucket: bucket, region: "", endpoint: "https://storage.example.com",
+            path_style: true, folder: "a 😀 folder", public_url: "", served_from: "", keys: "", current: true,
+            created_at: now, updated_at: now,
+        }
+    };
+    laravel::db::table("media_storage").insert(place("one")).await?;
+    assert!(
+        laravel::db::table("media_storage").insert(place("two")).await.is_err(),
+        "two places say that new files go to them"
+    );
+    assert_eq!(rows("media_storage").await, 1);
+    laravel::db::table("media_storage").delete().await?;
     let id = uploaded(app, &arts, NAME, &files::png(20, 20)).await;
     assert_eq!(item(id).await.expect("the item").title, "party 😀 photo");
     save(
