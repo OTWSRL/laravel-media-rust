@@ -9,7 +9,9 @@
 #
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
 # the library in a real bucket, the test of changes that wait on each of those three (the
-# example site on 127.0.0.1:8963, started and stopped by tests/waits/waits.sh), the test of a
+# example site on 127.0.0.1:8963, started and stopped by tests/waits/waits.sh), the test of the
+# places two administrators change at once on each of those three (the same site and port,
+# tests/waits/places.sh), the test of a
 # store that is slow on each of the four databases (the same site and port, and a proxy in front
 # of the store on 127.0.0.1:9963, started and stopped by tests/waits/slow.sh), the largest
 # deletions against the site with half a thread's stack (tests/waits/depth.sh), the browser
@@ -318,6 +320,14 @@ packed_crate
 for server in postgres mysql mariadb; do
     step "Changes that wait, on $server"
     ./tests/waits/waits.sh "$server"
+done
+
+# Two administrators at the places at once, and a change of the places whose sender loses the
+# right while it waits: the Media Settings screen against the same site, with the test servers'
+# store named as a service of the operator's own.
+for server in postgres mysql mariadb; do
+    step "The places an administrator chooses, on $server"
+    ./tests/waits/places.sh "$server"
 done
 
 # A store that takes seconds to take a file: what everyone else gets meanwhile, and what becomes

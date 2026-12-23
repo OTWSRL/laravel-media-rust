@@ -17,5 +17,8 @@
 # The test of a slow store runs the application in a folder of its own.
 /tests/waits/.run-slow
 
+# The test of the places on a server runs the application in a folder of its own.
+/tests/waits/.run-places
+
 # The test of how deep a deletion goes runs the application in a folder of its own.
 /tests/waits/.run-depth

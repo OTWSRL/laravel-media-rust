@@ -12,8 +12,11 @@ What is asked:
   to enter the admin taken from their role, signing out, every session of theirs ended. Beside
   each a control that waited the same way and went through.
 - An upload whose sender hangs up keeps its place among the uploads on their way until it is done.
-- One person's changes, all at once and against each other, while a manager saves that person:
-  every one is answered.
+- Changes of the same files, all at once and against each other, while a manager saves their
+  author: every one is answered.
+- One person has two changes on their way in a copy: beside a deletion of two hundred files,
+  ten or more of twelve saves of the same person are refused at the door, at most one waits for
+  a row, and everyone else is answered; a turn is given back however its change ends.
 - A size that a worker writes while its file is being deleted is not left in the store.
 - A change that is refused holds nothing: an author's deletion and an author's save of an
   editor's file are refused while the rows they would need are held, and the editor's own save
@@ -268,6 +271,19 @@ def sent_and_hung_up(session, name, content):
     head = (f"POST /admin/media/upload HTTP/1.1\r\nHost: 127.0.0.1:8963\r\nContent-Type: {kind}\r\n"
             f"Content-Length: {len(body)}\r\nAccept: application/json\r\nOrigin: {BASE}\r\n"
             f"Sec-Fetch-Site: same-origin\r\nCookie: {cookies}\r\n\r\n").encode()
+    connection = socket.create_connection(("127.0.0.1", 8963), timeout=30)
+    connection.sendall(head + body)
+    return connection
+
+
+def sent_and_hung_up_with(session, method, path, form):
+    """Sends a form whole and answers with its connection, still open: the sender has not read
+    an answer, and hangs up when the connection is closed."""
+    body = urllib.parse.urlencode(form, doseq=True).encode()
+    cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in session.jar)
+    head = (f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:8963\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+            f"Content-Length: {len(body)}\r\nOrigin: {BASE}\r\nSec-Fetch-Site: same-origin\r\n"
+            f"Cookie: {cookies}\r\n\r\n").encode()
     connection = socket.create_connection(("127.0.0.1", 8963), timeout=30)
     connection.sendall(head + body)
     return connection
@@ -608,16 +624,20 @@ DEADLOCKS = {
 
 
 def changes_at_once_are_each_answered(admin):
-    """One person's changes, all at once and against each other, while a manager saves that
-    person on the Users screen: two uploads, two saves of one file, two deletions that name
-    the same file, the newest file and files that aren't there. Each change holds the rows of
+    """Changes of the same files, all at once and against each other, while a manager saves
+    their author on the Users screen: the author's two uploads and two saves of one file, and
+    an editor's two deletions that name the same file, the newest file and files that aren't
+    there. Two changes a person: a copy lets one person have two on their way and refuses a
+    third at the door, which `one_persons_changes_at_once_leave_everyone_else_answered` asks.
+    Each change holds the rows of
     the files it changes and Spatie's rows for them, in that order, and nobody's own row: the
     changes wait for each other and are each answered, none with an error. The servers end no
     deadlock here since no change holds the person's row; the count is printed, and a deadlock
     that is made on purpose is in `a_change_the_server_ends_to_break_a_deadlock_is_run_again`."""
     scenario = "changes at once"
     author = "author@example.test"
-    arts = [sign_in(author) for _ in range(6)]
+    arts = [sign_in(author) for _ in range(4)]
+    eves = [sign_in("editor@example.test") for _ in range(2)]
     person = user(author)
     ended_before = int(sql(DEADLOCKS) or 0)
     statuses = {"upload": {}, "save": {}, "delete": {}, "manager": {}}
@@ -657,9 +677,9 @@ def changes_at_once_are_each_answered(admin):
             ("upload", lambda: upload(arts[1], f"At once {turn} {second[0]}", second[1]), second),
             ("save", lambda: call(arts[2], "PUT", f"/admin/media/{kept}/edit", [("values[title]", f"Saved {turn} a")])),
             ("save", lambda: call(arts[3], "PUT", f"/admin/media/{kept}/edit", [("values[title]", f"Saved {turn} b")])),
-            ("delete", lambda: call(arts[4], "POST", "/admin/media/bulk",
+            ("delete", lambda: call(eves[0], "POST", "/admin/media/bulk",
                                     [("action", "delete"), ("ids[]", both), ("ids[]", newer), ("ids[]", 900000000 + turn)])),
-            ("delete", lambda: call(arts[5], "POST", "/admin/media/bulk",
+            ("delete", lambda: call(eves[1], "POST", "/admin/media/bulk",
                                     [("action", "delete"), ("ids[]", both), ("ids[]", 800000000 + turn)])),
         ]
         threads = [threading.Thread(target=one, args=request, daemon=True) for request in requests]
@@ -726,28 +746,37 @@ def files_of(media):
     return sorted(found)
 
 
-def one_persons_changes_at_once_leave_everyone_else_answered():
-    """The flood for what a change holds. A deletion holds the rows of its files from its first
-    statement to its end, and whoever changes one of them meanwhile waits for it, with one of
-    the site's ten connections of the database. So the most one person can make others wait is
-    the longest change there is, with as many of their own requests waiting on it as they like:
-    an author deletes two hundred files of their own in one request (the most a request names)
-    and at the same moment sends thirty saves of one of them, thirty saves of another file of
-    theirs and twenty deletions of a third. Meanwhile an editor's page, a stranger's sign-in
-    page and another author's upload are each answered, within the seconds the deletion takes;
-    each of the author's requests is answered, none with an error; nothing waits at the server
-    afterwards; and the two hundred removals the deletion queued are then worked off.
+ANOTHER_CHANGE = "two other changes of yours are still on their way"
 
-    What it shows, and prints: the person's requests that wait for the deletion's rows take
-    every connection the site has left, so everyone else waits about as long as the deletion
-    takes. That is bounded by the longest change there is, which is this one, and nothing in
-    the library makes it less: the README says so."""
-    scenario = "one person's flood"
-    arts = [sign_in("author@example.test") for _ in range(6)]
+
+def refused_at_the_door(session):
+    """Whether the change this session sent last was refused because two of the person's own
+    were on their way: said by the form it is sent back to, or by the notice of an action."""
+    props = call(session, "GET", "/admin", inertia=True).json()["props"]
+    return ANOTHER_CHANGE in json.dumps(props.get("errors")) + json.dumps(props.get("admin", {}).get("notice"))
+
+
+def one_persons_changes_at_once_leave_everyone_else_answered():
+    """A change that waits for a row another change holds waits with one of the site's ten
+    connections of the database. One person's deletion of two hundred files (the most a request
+    names) with saves of those files beside it once took them all, and everyone else's request
+    waited for a connection until the deletion had ended. So a copy lets one person have two
+    changes on their way, counted at the door of every change, and answers a third at once, with
+    words of its own and with nothing asked of the database.
+
+    An author deletes two hundred files of their own in one request. Once the deletion holds
+    their rows, twelve saves of those files arrive from the same author at once. Asked: at most
+    one of them waits for a row at any moment, so the author has no more than two connections
+    out; ten or more of the twelve are told that two changes of theirs are on their way; an
+    editor's page, a stranger's sign-in page, another author's save and another author's upload
+    are answered meanwhile; the deletion deletes the two hundred; nothing waits afterwards, and
+    the removals the deletion queued are worked off."""
+    scenario = "one person's changes at once"
+    author = "author@example.test"
+    arts = [sign_in(author) for _ in range(13)]
     other, editor = sign_in("author2@example.test"), sign_in("editor@example.test")
     mark = uuid.uuid4().hex[:6]
-    kept = uploaded(arts[0], f"Flooded {mark}.pdf")
-    twice = uploaded(arts[0], f"Flooded too {mark}.pdf")
+    theirs = uploaded(other, f"Beside {mark}.pdf")
     many = [uploaded(arts[number % 6], f"Many {mark} {number}.pdf") for number in range(200)]
 
     def timed(request):
@@ -759,74 +788,159 @@ def one_persons_changes_at_once_leave_everyone_else_answered():
         return status, round(time.time() - started, 2)
 
     neighbours = {
-        "an editor's library page": (lambda: call(editor, "GET", "/admin/media", inertia=True, timeout=90), 200),
-        "a stranger's sign-in page": (lambda: call(client(), "GET", "/admin/login", timeout=90), 200),
-        "another author's upload": (lambda: upload(other, f"Beside {uuid.uuid4().hex[:6]}.png", png(50, 50), timeout=90), 201),
+        "an editor's library page": (lambda: call(editor, "GET", "/admin/media", inertia=True, timeout=90), (200,)),
+        "a stranger's sign-in page": (lambda: call(client(), "GET", "/admin/login", timeout=90), (200,)),
+        "another author's save": (lambda: call(other, "PUT", f"/admin/media/{theirs}/edit",
+                                               [("values[title]", f"Beside {mark} {uuid.uuid4().hex[:4]}")], timeout=90),
+                                  (302, 303)),
+        "another author's upload": (lambda: upload(other, f"Beside {uuid.uuid4().hex[:6]}.png", png(50, 50), timeout=90),
+                                    (201,)),
     }
     alone = {what: timed(request) for what, (request, _) in neighbours.items()}
     before, ended_before = waiting(), int(sql(DEADLOCKS) or 0)
-    theirs, beside, most = [], {}, [0]
+    answers, beside, most = {}, {}, [0]
     over = threading.Event()
 
     def watch():
         while not over.is_set():
             most[0] = max(most[0], waiting() - before)
 
-    floods = [lambda: call(arts[0], "POST", "/admin/media/bulk",
-                           [("action", "delete")] + [("ids[]", key) for key in many], timeout=180)]
-    for number in range(30):
-        floods.append(lambda n=number: call(arts[n % 6], "PUT", f"/admin/media/{many[0]}/edit",
-                                            [("values[title]", f"Going {n}")], timeout=180))
-        floods.append(lambda n=number: call(arts[n % 6], "PUT", f"/admin/media/{kept}/edit",
-                                            [("values[title]", f"Flooded {mark} {n}")], timeout=180))
-    for number in range(20):
-        floods.append(lambda n=number: call(arts[n % 6], "POST", "/admin/media/bulk",
-                                            [("action", "delete"), ("ids[]", twice)], timeout=180))
-    senders = [threading.Thread(target=lambda request=request: theirs.append(timed(request)), daemon=True)
-               for request in floods]
+    # The deletion is kept on its way for as long as the test needs: Spatie's row of one of its
+    # files is held here, and the deletion, which holds its two hundred files' rows by then,
+    # waits for it. The server is asked that it waits.
+    blocker = hold_row("media", media_of(many[-1]))
+    deleting = threading.Thread(target=lambda: answers.update(deletion=timed(lambda: call(
+        arts[0], "POST", "/admin/media/bulk", [("action", "delete")] + [("ids[]", key) for key in many], timeout=180))),
+        daemon=True)
+    deleting.start()
+    on_its_way = until_waiting(before + 1, "a deletion of two hundred files that is on its way")
     watching = threading.Thread(target=watch, daemon=True)
     watching.start()
-    for sender in senders:
-        sender.start()
-    time.sleep(0.2)
+
+    def save(number):
+        answers[number] = timed(lambda: call(arts[1 + number], "PUT", f"/admin/media/{many[number]}/edit",
+                                             [("values[title]", f"Going {mark} {number}")], timeout=180))
+        answers[f"refused {number}"] = refused_at_the_door(arts[1 + number])
+
+    saving = [threading.Thread(target=save, args=(number,), daemon=True) for number in range(12)]
     asking = [threading.Thread(target=lambda what=what, request=request: beside.update({what: timed(request)}), daemon=True)
               for what, (request, _) in neighbours.items()]
-    for thread in asking:
+    for thread in saving + asking:
         thread.start()
-    for thread in asking + senders:
+    # Everyone else is answered while the deletion is still on its way, and so are the saves
+    # that were refused. Twenty seconds for it, on a machine that may be busy.
+    deadline = time.time() + 20
+    while time.time() < deadline and (len(beside) < len(neighbours)
+                                      or sum(1 for number in range(12) if f"refused {number}" in answers) < 10):
+        time.sleep(0.05)
+    meanwhile = {what: beside.get(what) for what in neighbours}
+    refused_meanwhile = sum(1 for number in range(12) if answers.get(f"refused {number}"))
+    still_on_its_way = "deletion" not in answers
+    # Asked of the server while nothing moves: the deletion waits for the row held here, and
+    # whichever of the person's saves was let in waits for a row of the deletion's.
+    most[0] = max(most[0], waiting() - before)
+    blocker.release()
+    for thread in saving + asking + [deleting]:
         thread.join(timeout=300)
     over.set()
     watching.join(timeout=60)
+    holds(scenario, "the deletion was on its way while the others were sent, so something was tested",
+          on_its_way and still_on_its_way)
+    deletion = answers.get("deletion", (None, 0))
+    holds(scenario, "the deletion went through", deletion[0] in (302, 303), str(deletion))
+    check(scenario, "what is left of the two hundred files",
+          sql(f"select count(*) from media_items where title like 'Many {mark} %' or title like 'Going {mark} %'"), "0")
+    refused = sum(1 for number in range(12) if answers.get(f"refused {number}"))
+    holds(scenario, "ten or more of the twelve saves were told at once that two changes of theirs are on their way",
+          refused_meanwhile >= 10, f"{refused_meanwhile} of 12 while the deletion was on its way, {refused} in all")
+    holds(scenario, "each of the twelve was answered, none with an error",
+          all(answers.get(number, (None, 0))[0] in (302, 303, 404) for number in range(12)),
+          str(sorted({str(answers.get(number, (None, 0))[0]) for number in range(12)})))
+    # The deletion, which waits for the row held here, and at most one save that waits for a
+    # row of the deletion's: the person has no more than two connections out.
+    holds(scenario, "the person had no more than two changes on their way, each with one connection", most[0] <= 2,
+          f"{most[0]} statements waited at once")
     for what, (_, wanted) in neighbours.items():
+        answered = meanwhile.get(what)
+        holds(scenario, f"{what} is answered while the deletion is on its way", answered is not None,
+              "it waited until the deletion had ended")
         status, took = beside.get(what, (None, 0))
-        check(scenario, f"{what}, beside the flood", status, wanted)
-        holds(scenario, f"{what} is answered within ten seconds", took < 10, f"{took} s, and {alone[what][1]} s alone")
-    count = {status: [status for status, _ in theirs].count(status) for status in sorted({str(s) for s, _ in theirs})}
-    # A save of a file that has gone meanwhile finds no such file; everything else went through.
-    holds(scenario, "each of the person's 81 requests was answered, none with an error",
-          len(theirs) == 81 and all(status in (302, 303, 404) for status, _ in theirs), str(count))
-    holds(scenario, "none of them took a minute", max(took for _, took in theirs) < 60,
-          f"the longest took {max(took for _, took in theirs)} s")
-    # The requests are answered. What the server says of waiting statements is a moment old,
-    # so it is given a few seconds to say that nothing waits any more.
+        holds(scenario, f"{what}, beside them, is answered as ever", status in wanted, str(status))
+        holds(scenario, f"{what} takes no more than three seconds over its time alone", took < alone[what][1] + 3,
+              f"{took} s, and {alone[what][1]} s alone")
     deadline = time.time() + 10
     while waiting() - before > 0 and time.time() < deadline:
         time.sleep(0.2)
     check(scenario, "what waits at the server afterwards", waiting() - before, 0)
-    check(scenario, "the two hundred files, and the file twenty deletions named",
-          (sql(f"select count(*) from media_items where title like 'Many {mark} %' or title like 'Going %'"), item(twice)),
-          ("0", None))
-    holds(scenario, "the file that was saved thirty times has one of the thirty titles",
-          str(item(kept)).startswith(f"Flooded {mark} "), str(item(kept)))
+
+    # A turn is given back however its change ended: done, refused at the door, refused behind
+    # the rows, or with its sender gone. The same person's next two changes are let in at once
+    # (they wait for a row this test holds), and a third is refused; another person's change
+    # beside them is not counted with theirs.
+    for round_of, what in enumerate(["after the flood", "after two that were refused behind their rows",
+                                     "after two whose sender hung up"]):
+        first, second = uploaded(arts[0], f"Turns {mark} {round_of} a.pdf"), uploaded(arts[0], f"Turns {mark} {round_of} b.pdf")
+        held = [hold_row("media_items", first), hold_row("media_items", second)]
+        base = waiting()
+        waited = {}
+        connections = []
+        if round_of == 2:
+            # Sent whole, and the sender gone before any answer: the changes run to their end.
+            for key in (first, second):
+                connections.append(sent_and_hung_up_with(arts[0], "PUT", f"/admin/media/{key}/edit",
+                                                         [("values[title]", f"Hung up {mark}")]))
+        else:
+            for number, key in enumerate((first, second)):
+                threading.Thread(target=lambda n=number, k=key: waited.update({n: call(
+                    arts[1 + n], "PUT", f"/admin/media/{k}/edit", [("values[title]", f"Waited {mark} {n}")])}),
+                    daemon=True).start()
+        both_wait = until_waiting(base + 2, f"two changes of one person that wait, {what}")
+        for connection in connections:
+            connection.close()
+        third = call(arts[3], "PUT", f"/admin/media/{first}/edit", [("values[title]", "A third")])
+        holds(scenario, f"{what}: two changes of the person are let in, and a third is refused at once",
+              both_wait and third.status in (302, 303) and refused_at_the_door(arts[3]), str(third.status))
+        theirs_too = timed(lambda: call(other, "PUT", f"/admin/media/{theirs}/edit",
+                                        [("values[title]", f"Beside {mark} {round_of}")]))
+        holds(scenario, f"{what}: another person's change beside them is saved, and waits for nothing",
+              theirs_too[0] in (302, 303) and not refused_at_the_door(other) and theirs_too[1] < 5, str(theirs_too))
+        check(scenario, f"{what}: what the third change left of the title", item(first), f"Turns {mark} {round_of} a")
+        if round_of == 1:
+            # Refused behind their rows: the person may no longer upload once the rows are let go.
+            admin = sign_in("admin@example.test")
+            role_of(author, admin, "subscriber")
+        for hold in held:
+            hold.release()
+        deadline = time.time() + 30
+        while (len(waited) < 2 and round_of != 2 or waiting() - base > 0) and time.time() < deadline:
+            time.sleep(0.1)
+        if round_of == 1:
+            holds(scenario, "the two that waited were refused once the person had no right",
+                  sorted(answer.status for answer in waited.values()) == [403, 403],
+                  str([answer.status for answer in waited.values()]))
+            role_of(author, admin, "author")
+            arts = [sign_in(author) for _ in range(13)]
+        if round_of == 2:
+            # The two whose sender left ran to their end, and are done when their titles are saved.
+            deadline = time.time() + 30
+            while (item(first), item(second)) != (f"Hung up {mark}",) * 2 and time.time() < deadline:
+                time.sleep(0.1)
+            check(scenario, "the changes whose sender hung up", (item(first), item(second)), (f"Hung up {mark}",) * 2)
+    after = uploaded(arts[0], f"Turns {mark} last.pdf")
+    saved = call(arts[0], "PUT", f"/admin/media/{after}/edit", [("values[title]", f"Saved {mark} at last")])
+    holds(scenario, "afterwards the person's change is let in as ever",
+          saved.status in (302, 303) and not refused_at_the_door(arts[0]) and item(after) == f"Saved {mark} at last",
+          str(item(after)))
+
     queued = sql("select count(*) from jobs")
     started = time.time()
     rest = worker("--queue=media,default,media-sizes", "--stop-when-empty")
     rest.wait(timeout=300)
     check(scenario, "work left, and work that failed", (sql("select count(*) from jobs"), sql("select count(*) from failed_jobs")),
           ("0", "0"))
-    print(f"One person's flood on {SERVER}: the longest of their 81 requests took {max(took for _, took in theirs)} s; "
-          f"at most {most[0]} statements waited for a row at once; the server ended "
-          f"{int(sql(DEADLOCKS) or 0) - ended_before} deadlocks; meanwhile "
+    print(f"One person's changes at once on {SERVER}: the deletion of 200 files took {deletion[1]} s; {refused} of the "
+          f"person's twelve saves beside it were refused at the door; at most {most[0]} statements waited for a row at "
+          f"once; the server ended {int(sql(DEADLOCKS) or 0) - ended_before} deadlocks; meanwhile "
           + "; ".join(f"{what} {beside[what][1]} s ({alone[what][1]} s alone)" for what in neighbours)
           + f"; a worker then took {round(time.time() - started, 1)} s for the {queued} jobs it had queued.")
 
@@ -1029,11 +1143,12 @@ def a_title_saved_while_a_size_is_written_down_is_saved():
 
 
 def titles_saved_while_sizes_are_made_are_each_saved():
-    """Four new pictures, and a worker that makes their sizes while three sessions of an editor
-    save each picture's title again and again: every save is answered as saved."""
+    """Four new pictures, and a worker that makes their sizes while two sessions of an editor
+    save each picture's title again and again: every save is answered as saved. Two, since a
+    copy lets one person have two changes on their way at once."""
     scenario = "titles saved while sizes are made"
     arts = sign_in("author@example.test")
-    eves = [sign_in("editor@example.test") for _ in range(3)]
+    eves = [sign_in("editor@example.test") for _ in range(2)]
     mark = uuid.uuid4().hex[:6]
     keys = [uploaded(arts, f"Storm {mark} {number}.png", png(900 + number, 700)) for number in range(4)]
     seen = {}
@@ -1050,8 +1165,10 @@ def titles_saved_while_sizes_are_made_are_each_saved():
                 except OSError as error:
                     status = type(error).__name__
                 seen[status] = seen.get(status, 0) + 1
+                if refused_at_the_door(eves[number]):
+                    seen["refused at the door"] = seen.get("refused at the door", 0) + 1
 
-    savers = [threading.Thread(target=saver, args=(number,), daemon=True) for number in range(3)]
+    savers = [threading.Thread(target=saver, args=(number,), daemon=True) for number in range(2)]
     for thread in savers:
         thread.start()
     making = worker("--queue=media-sizes", "--stop-when-empty")

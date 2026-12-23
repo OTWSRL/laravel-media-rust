@@ -260,12 +260,17 @@ def nobody_waits_for_a_file_on_its_way(store):
     threads = [threading.Thread(target=lambda n=number: small.update({n: timed(lambda: w.call(
         author, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", 900000000 + n)], timeout=90))}), daemon=True)
         for number in range(14)]
-    threads.append(threading.Thread(target=lambda: small.update(refused=timed(lambda: w.call(
-        author, "POST", "/admin/media/bulk",
-        [("action", "delete"), ("ids[]", theirs)] + [("ids[]", newest + more) for more in range(1, 6)], timeout=90))),
-        daemon=True))
     for thread in threads:
         thread.start()
+    # The fourteen first, and the fifteenth once they are answered: a copy lets one person have
+    # two changes on their way, and this one is asked what it is answered when it is let in.
+    for thread in threads:
+        thread.join(timeout=300)
+    threads = [threading.Thread(target=lambda: small.update(refused=timed(lambda: w.call(
+        author, "POST", "/admin/media/bulk",
+        [("action", "delete"), ("ids[]", theirs)] + [("ids[]", newest + more) for more in range(1, 6)], timeout=90))),
+        daemon=True)]
+    threads[0].start()
     time.sleep(1.0)
     out = int(w.sql(OUT) or 0)
     beside = {}
