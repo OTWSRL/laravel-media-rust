@@ -837,6 +837,7 @@ def a_strangers_form_with_a_file_is_written_nowhere():
     address, where no proxy stands in front."""
     scenario = "a stranger's form with a file"
     copies = containers("web")
+    began = time.time()
     doors = [("through the load balancer", 8961)] + [(f"at the copy on {own_address(copy)[-4:]}", int(own_address(copy)[-4:]))
                                                      for copy in copies]
     for label, size in [("256 kB", 256 * 1024), ("10 MB", 10 * 1024 * 1024)]:
@@ -859,12 +860,18 @@ def a_strangers_form_with_a_file_is_written_nowhere():
                 seen, answer = half_sent(path, dict(headers, **{"Content-Type": kind}), body,
                                          lambda: [tmp_of(copy)[1] for copy in copies], port=port, wait=0.4)
                 said = answer.status if answer is not None else "closed"
-                holds(scenario, f"{label}, {what}, {door}: it is not taken, and nothing fails",
-                      said not in (200, 201, 500, 502), str(said))
+                # A copy refuses such a form before it has arrived, and closes. Through the load
+                # balancer that answer is sometimes lost, and the load balancer says 502 itself
+                # (see `one_persons_uploads_hold_no_more_than_their_places`). A copy never does.
+                lost = said == 502 and port == 8961 and "nginx" in answer.headers.get("Server", "")
+                holds(scenario, f"{label}, {what}, {door}: it is not taken, and no copy fails",
+                      said not in (200, 201, 500, 502) or lost, str(said))
                 check(scenario, f"{label}, {what}, {door}: kilobytes in the copies' temporary folders while it arrives",
                       seen, [0] * len(copies))
     for copy in copies:
         check(scenario, "a copy's temporary folder afterwards, in kilobytes", kept_over(copy, 0), 0)
+        said = [line for line in logged(copy, began).splitlines() if "ERROR" in line]
+        check(scenario, "errors a copy wrote into its log meanwhile", said[:2], [])
     check(scenario, "items a stranger left", sql("select count(*) from media_items where title like 'stranger%'"), "0")
 
 
