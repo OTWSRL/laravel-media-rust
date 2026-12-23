@@ -763,7 +763,7 @@ nginx is still handing such a body on when the copy answers and closes, and now 
 and tells the sender `502` in its place. That is what a stranger, and someone who may not add files, may see where
 the copy said `403`, `415` or sent them to sign in: in two runs of the two-copy test between one in nine and one
 in seven of their refused uploads (368 of 3,243 in the first, 922 of 6,820 in the second), and 14 and 12 of the
-300 forms held back at the sign-in.
+300 forms held back at the sign-in; on a machine busy with other work, 23 and 34 of the 300.
 
 **What a person sees when no place is free, through a proxy.** An upload from someone who may add files that
 finds no place among the uploads on their way is answered the same way: `429` at once, the body unread, the
