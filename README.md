@@ -429,7 +429,7 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   has a character that would end a source), the application starts all the same, and the log says so once, as a
   warning with the admin's reason: `Media: the admin's pages can't be told where the library's pictures come
   from`. Until the disk's public address (`AWS_URL`) is one that can be named, the library's pictures don't show
-  in the admin's pages; the files, their addresses and the site's own pages are as they were.
+  in the admin's pages.
 
 What several copies cost, as Spatie's library works:
 
@@ -540,11 +540,12 @@ such a request as a failure of the copy that answered it must be told not to: wi
 copies. Otherwise anyone can take every copy out of use by sending uploads, and visitors are answered 502.
 
 One thing nginx can't be told: it is still handing the upload's body on when the copy answers and closes, and it
-sometimes loses that answer and tells the sender `502` in its place. In the two-copy test that happened to about
-one in four of the uploads that a copy turned away with `429` because their sender had two on their way already,
-and to none that was taken. The admin's page sends one file at a time, so a person meets it only with uploads
-running in three windows at once: the third is then told "could not be uploaded", where without a proxy it would
-have been sent again by itself. The test counts each such `502` against a line in nginx's own log.
+sometimes loses that answer and tells the sender `502` in its place. In the runs of the two-copy test that
+happened to between none and a quarter of the uploads that a copy turned away with `429` because their sender had
+two on their way already (0 of 16, 2 of 36, 3 of 24, 4 of 16), and to no upload that was taken. The admin's page
+sends one file at a time, so a person meets it only with uploads running in three windows at once: the third is
+then told "could not be uploaded", where without a proxy it would have been sent again by itself. The test counts
+each such `502` against a line in nginx's own log.
 
 `tests/stack/nginx.conf` and `tests/stack/compose.yml` are a whole example of this, with two copies and a worker,
 and `./test-all.sh` runs them and attacks what they say. One thing to know of them: in the moment after a copy has
