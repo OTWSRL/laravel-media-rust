@@ -372,7 +372,8 @@ def both_copies_take_uploads_and_show_each_others(art):
 def the_worker_makes_the_sizes_and_the_store_serves_them(art):
     scenario = "sizes"
     sent = png(1600, 1200)
-    before = int(sql("select count(*) from jobs") or 0)
+    # The worker first ends what earlier uploads left it, so that what waits afterwards is this upload's.
+    until(f"{scenario}: the worker had nothing left to do", lambda: sql("select count(*) from jobs") == "0")
     answer = upload(art, "From The Camera.PNG", sent)
     check(scenario, "the upload", answer.status, 201)
     if answer.status != 201:
@@ -384,7 +385,6 @@ def the_worker_makes_the_sizes_and_the_store_serves_them(art):
     check(scenario, "its measures", (row["file"]["width"], row["file"]["height"]), (1600, 1200))
     holds(scenario, "its address is the store's, in this run's folder", row["file"]["url"].startswith(FOLDER), row["file"]["url"])
     check(scenario, "the sizes the upload itself made", row["file"]["sizes"], [])
-    holds(scenario, "the upload left work in the queue", int(sql("select count(*) from jobs") or 0) >= before)
 
     def sized():
         found = [row for row in rows_of(art) if row["id"] == item]
@@ -605,8 +605,26 @@ def the_load_balancer_keeps_nothing_it_does_not_hand_on():
 
 def a_file_as_large_as_the_library_takes_goes_through(art):
     scenario = "a large file"
+    proxy = containers("proxy")[0]
     sent = b"%PDF-1.4\n" + b"\n" * (9 * 1024 * 1024) + b"%%EOF\n"
-    answer = upload(art, "Nine Megabytes.pdf", sent)
+    # Sent in two halves, with a look at the load balancer between them: an upload is handed on
+    # as it arrives, so while it is on its way the load balancer holds no file of it.
+    body, kind = multipart("Nine Megabytes.pdf", sent)
+    connection = http.client.HTTPConnection("127.0.0.1", 8961, timeout=120)
+    connection.putrequest("POST", "/admin/media/upload")
+    for key, value in {"Content-Type": kind, "Content-Length": str(len(body)), "Accept": "application/json",
+                       "Origin": BASE, "Sec-Fetch-Site": "same-origin",
+                       "Cookie": "; ".join(f"{cookie.name}={cookie.value}" for cookie in art.jar)}.items():
+        connection.putheader(key, value)
+    connection.endheaders()
+    half = len(body) // 2
+    connection.send(body[:half])
+    time.sleep(1)
+    check(scenario, "what the load balancer holds while an upload is on its way", files_in(proxy), [])
+    connection.send(body[half:])
+    taken = connection.getresponse()
+    answer = Answer(taken.status, taken.headers, taken.read())
+    connection.close()
     check(scenario, "an author's upload of 9 MB through the load balancer", answer.status, 201)
     if answer.status == 201:
         status, kind, body = fetched(answer.json()["row"]["file"]["url"])

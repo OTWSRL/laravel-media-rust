@@ -470,8 +470,9 @@ answered it must be told not to: with nginx, `max_fails=0` on the copies. Otherw
 of use by sending uploads, and visitors are answered 502.
 
 `tests/stack/nginx.conf` and `tests/stack/compose.yml` are a whole example of this, with two copies and a worker,
-and `./test-all.sh` runs them and attacks what they say. A request that is handed to a copy in the two seconds
-after it has gone is answered 504 there; the next one goes to a copy that is left.
+and `./test-all.sh` runs them and attacks what they say. One thing to know of them: in the moment after a copy has
+gone, a request the load balancer still hands to it waits two seconds and goes to another copy, or is answered 504.
+Within seconds the load balancer stops naming the copy.
 
 ## What a request costs
 

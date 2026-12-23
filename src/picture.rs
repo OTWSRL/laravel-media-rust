@@ -460,6 +460,26 @@ mod tests {
     }
 
     #[test]
+    fn of_a_png_and_a_webp_these_chunks_are_kept_and_no_other() {
+        let png: Vec<&str> = PNG_KEEPS
+            .iter()
+            .map(|kind| std::str::from_utf8(&kind[..]).unwrap())
+            .collect();
+        assert_eq!(
+            png,
+            [
+                "IHDR", "PLTE", "IDAT", "IEND", "tRNS", "gAMA", "cHRM", "sRGB", "iCCP", "pHYs", "acTL", "fcTL", "fdAT",
+                "cICP", "mDCV", "cLLI"
+            ]
+        );
+        let webp: Vec<&str> = WEBP_KEEPS
+            .iter()
+            .map(|id| std::str::from_utf8(&id[..]).unwrap())
+            .collect();
+        assert_eq!(webp, ["VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF", "ICCP"]);
+    }
+
+    #[test]
     fn the_end_of_a_jpeg_is_found_past_a_number_of_lines() {
         // Scan data, the segment that says how many lines there were, and the end.
         assert_eq!(

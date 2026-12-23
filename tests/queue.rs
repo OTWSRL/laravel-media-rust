@@ -395,3 +395,27 @@ async fn with_the_sync_queue_a_picture_that_cant_be_decoded_is_taken_like_any_ot
 
     Ok(())
 }
+
+/// What the README warns of: Spatie's own console command for clearing a kind of owner works on
+/// Spatie's table. Run against the library's items, it removes their files and Spatie's rows,
+/// and the library's own rows stay, each an item with no file. The screens still answer.
+#[laravel::test(app = queued)]
+async fn spaties_clear_command_removes_the_files_and_leaves_the_librarys_rows(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let id = uploaded(&app, &arts, "kept.pdf", &files::pdf()).await;
+
+    app.command("media-library:clear media_item --force")
+        .await
+        .assert_successful();
+    work(&app).await;
+
+    assert!(media_of(id).await.is_none());
+    assert_eq!(stored_files().await, Vec::<String>::new());
+    assert!(item(id).await.is_some(), "the library's row went with Spatie's");
+    let list = page(&app, &arts, "/admin/media?mode=list").await;
+    assert_eq!(titles(&list), ["kept"]);
+
+    Ok(())
+}
