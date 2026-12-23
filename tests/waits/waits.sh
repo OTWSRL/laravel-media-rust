@@ -48,6 +48,8 @@ bin=$(cd ../../site && "$here/../../e2e/build.sh" media-site)
 # The application's folder: made new each time, so nothing in it is left from another run.
 rm -rf "$run"
 mkdir -p "$run/storage/app/public"
+# Eight places for uploads on their way, where a copy has four unless told: the test fills the
+# four turns a copy has for looking at uploads and needs a fifth upload let in to wait for one.
 cat > "$run/.env" <<ENV
 APP_NAME="Media Site"
 APP_ENV=local
@@ -63,6 +65,7 @@ CACHE_STORE=database
 QUEUE_CONNECTION=database
 MAIL_MAILER=log
 BCRYPT_ROUNDS=4
+ADMIN_UPLOADS_AT_ONCE=8
 ENV
 cd "$run"
 

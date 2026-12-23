@@ -8,8 +8,9 @@ waits for it, and the server itself is asked whether it waits: nothing here slee
 What is asked:
 
 - A person who is changed while their change waits is refused, and nothing is changed: a role
-  taken away, a new password, a right over other people's files taken from their role. Beside each
-  a control that waited the same way and went through.
+  taken away, a new password, a right over other people's files taken from their role, the right
+  to enter the admin taken from their role, signing out, every session of theirs ended. Beside
+  each a control that waited the same way and went through.
 - A size that a worker writes while its file is being deleted is not left in the store.
 
 The test accounts' password comes in WAITS_PASSWORD, made up by the script. It is never printed.
@@ -257,6 +258,36 @@ def may(role, admin, capability, holds_it):
     saved_by_the_form(admin, f"/admin/roles/{key}/edit", {"can_" + capability: "1" if holds_it else ""})
 
 
+def signed_out(session):
+    """Signs the person out, as their own click does: the session they came in on is ended."""
+    answer = call(session, "POST", "/admin/logout")
+    if answer.status not in (302, 303, 409):
+        raise RuntimeError(f"signing out was answered {answer.status}")
+
+
+def sessions_ended(email):
+    """Ends every session of a person's, as whoever runs the site does it in the database."""
+    sql(f"delete from sessions where user_id = '{user(email)}'")
+    left = sql(f"select count(*) from sessions where user_id = '{user(email)}'")
+    if left != "0":
+        raise RuntimeError(f"{left} sessions of {email} are still stored")
+
+
+def changes_of(email, role, admin):
+    """What can become of a person while a change of theirs waits: each as what is done, how it
+    is undone, and what it is called. `session` is the session the waiting change came in on."""
+    return [
+        (lambda session: role_of(email, admin, "subscriber"), lambda: role_of(email, admin, role),
+         "their role was taken away"),
+        (lambda session: password_of(email, admin, PASSWORD + "-new"), lambda: password_of(email, admin, PASSWORD),
+         "their password was changed"),
+        (lambda session: may(role, admin, "access_admin", False), lambda: may(role, admin, "access_admin", True),
+         "their role lost the right to enter the admin"),
+        (lambda session: signed_out(session), lambda: None, "they signed out"),
+        (lambda session: sessions_ended(email), lambda: None, "every session of theirs was ended"),
+    ]
+
+
 def item(key):
     """An item's title, or None when it is gone."""
     said = sql(f"select title from media_items where id = {int(key)}")
@@ -292,12 +323,7 @@ def a_save_and_a_delete_that_waited_are_refused_once_the_person_changed(admin):
     """The file's row is held; a save, then a delete, waits for it; the person is changed
     meanwhile; the row is let go. Each must be refused, with the file as it was."""
     author = "author@example.test"
-    for change, undo, what in [
-        (lambda: role_of(author, admin, "subscriber"), lambda: role_of(author, admin, "author"),
-         "their role was taken away"),
-        (lambda: password_of(author, admin, PASSWORD + "-new"), lambda: password_of(author, admin, PASSWORD),
-         "their password was changed"),
-    ]:
+    for change, undo, what in changes_of(author, "author", admin):
         for action in ["save", "delete"]:
             scenario = f"{action}, while {what}"
             arts = sign_in(author)
@@ -310,7 +336,7 @@ def a_save_and_a_delete_that_waited_are_refused_once_the_person_changed(admin):
             held, thread, answered, waits = behind_a_held_row(key, request)
             try:
                 if waits:
-                    change()
+                    change(arts)
             finally:
                 answer = let_go(held, thread, answered)
                 undo()
@@ -367,36 +393,32 @@ def a_save_and_a_delete_that_only_waited_go_through():
 
 
 def uploads_that_wait_for_their_turn(admin):
-    """A copy looks at four uploads at a time. Four of an editor's are held where they write
-    their rows, so a fifth, an author's, waits for its turn after it was let in. The author is
-    changed meanwhile, and the fifth must be refused when its turn comes. The fifth waits inside
-    the site, not at the server: the server is asked that the four wait, and the fifth is then
-    given two seconds to arrive, which is the one wait here that no server can be asked about."""
-    author = "author@example.test"
-    for change, undo, what in [
-        (None, None, "nothing changed (the control)"),
-        (lambda: role_of(author, admin, "subscriber"), lambda: role_of(author, admin, "author"),
-         "their role was taken away"),
-        (lambda: password_of(author, admin, PASSWORD + "-new"), lambda: password_of(author, admin, PASSWORD),
-         "their password was changed"),
-    ]:
+    """A copy looks at four uploads at a time. Two authors' uploads, two each, which is what one
+    person may have on their way, are held where they write their rows, so a fifth, an
+    editor's, waits for its turn after it was let in. The editor is changed meanwhile, and the
+    fifth must be refused when its turn comes. The fifth waits inside the site, not at the
+    server: the server is asked that the four wait, and the fifth is then given two seconds to
+    arrive, which is the one wait here that no server can be asked about."""
+    editor = "editor@example.test"
+    for change, undo, what in [(None, None, "nothing changed (the control)")] + changes_of(editor, "editor", admin):
         scenario = f"an upload, while {what}"
         mark = uuid.uuid4().hex[:6]
-        arts, eves = sign_in(author), sign_in("editor@example.test")
+        eves = sign_in(editor)
+        holders = [sign_in("author@example.test"), sign_in("author2@example.test")]
         held = hold_writes_to("media_items")
         before = waiting()
         answers = {}
-        four = [threading.Thread(target=lambda n=number: answers.update({n: upload(eves, f"Turn {mark} {n}.pdf", PDF)}),
-                                 daemon=True) for number in range(4)]
+        four = [threading.Thread(target=lambda n=number: answers.update(
+                    {n: upload(holders[n % 2], f"Turn {mark} {n}.pdf", PDF)}), daemon=True) for number in range(4)]
         for thread in four:
             thread.start()
         waits = until_waiting(before + 4, "four uploads that hold every turn")
-        fifth = threading.Thread(target=lambda: answers.update(fifth=upload(arts, f"Fifth {mark}.pdf", PDF)), daemon=True)
+        fifth = threading.Thread(target=lambda: answers.update(fifth=upload(eves, f"Fifth {mark}.pdf", PDF)), daemon=True)
         fifth.start()
         time.sleep(2)
         try:
             if waits and change:
-                change()
+                change(eves)
         finally:
             held.release()
             for thread in four + [fifth]:
