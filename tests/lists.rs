@@ -203,6 +203,14 @@ async fn the_list_is_shown_a_page_at_a_time_and_a_file_is_on_one_page_only(app: 
             assert_eq!(ids.len(), if paged == 3 { 10 } else { 40 }, "{query}, page {paged}");
             seen.extend(ids);
         }
+        // Files of one title stand in the order of their keys, turned round with the list: an
+        // order a database doesn't choose by itself.
+        if query.contains("order=desc") {
+            let keys: Vec<i64> = seen.iter().map(|id| id.parse().unwrap()).collect();
+            let (first, second) = keys.split_at(45);
+            assert!(first.windows(2).all(|pair| pair[0] > pair[1]), "{query}: {first:?}");
+            assert!(second.windows(2).all(|pair| pair[0] > pair[1]), "{query}: {second:?}");
+        }
         seen.sort();
         seen.dedup();
         assert_eq!(seen.len(), 90, "{query}: a file was on two pages, or on none");

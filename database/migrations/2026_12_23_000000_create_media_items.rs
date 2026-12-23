@@ -33,6 +33,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 
             // The counts behind the two filters are read from this index alone.
             table.index(["month", "kind"]);
+            // The list sorted by title reads a page from this one, and not the whole table. The
+            // list by date needs none: keys grow with time.
+            table.index(["title"]);
             table.index(["uploader_id"]);
         })
         .await
