@@ -126,17 +126,21 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
     // row and their grants. The item. Then Spatie's own four: the owner's other media (there
     // are none), its row, the row again with where the file went, and the media as it stands.
     // A picture with sizes adds what its queue writes; this one has none.
+    //
+    // MySQL can't hand back a row it wrote, so there each of the two rows that are written is
+    // read after it: two more.
+    let upload_runs = UPLOAD + if driver() == "mysql" { 2 } else { 0 };
     queries.take();
     let plain = uploaded(&app, &eves, "plain.png", &files::png(8, 8)).await;
     let ran = queries.take();
-    assert_eq!(ran.len(), UPLOAD, "an upload ran:\n  {}", ran.join("\n  "));
+    assert_eq!(ran.len(), upload_runs, "an upload ran:\n  {}", ran.join("\n  "));
     // However many files there already are: the next one costs the same.
     for number in 0..20 {
         uploaded(&app, &eves, &format!("more-{number}.png"), &files::png(8, 8)).await;
     }
     queries.take();
     uploaded(&app, &eves, "later.png", &files::png(8, 8)).await;
-    assert_eq!(queries.take().len(), UPLOAD);
+    assert_eq!(queries.take().len(), upload_runs);
 
     // A refused upload writes nothing and reads nothing but who is asking.
     queries.take();

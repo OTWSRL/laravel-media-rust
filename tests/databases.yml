@@ -1,0 +1,72 @@
+# What the tests run on besides SQLite and a folder: three database servers, and MinIO, an
+# S3-compatible store. `./test-all.sh` asks for all four running and healthy, says how to start
+# them, and never starts, stops or removes one itself:
+#
+#   ./tests/servers.sh up      start them, with a key for the store made up for the occasion
+#   ./tests/servers.sh down    remove them, with everything they hold
+#
+# The ports are written here and nowhere else is asked: no variable moves them.
+#
+# The database servers hold nothing but test rows and take no password. The store takes the
+# key and the secret `servers.sh` made up, which live in its container and nowhere else: the
+# tests ask the container for them. Each port is published on this machine's own address,
+# 127.0.0.1, so nothing on the network reaches it. That is not "this machine only": another
+# container on the same Docker engine reaches the port through the engine's gateway. Keep
+# nothing in these servers that a container you run shouldn't read, and remove them when the
+# tests are done.
+#
+# Each health check asks over the network, on 127.0.0.1. While an image sets itself up it runs a
+# server that answers on its socket only, and a check through the socket would say "ready" then.
+name: media-tests
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports: ["127.0.0.1:54961:5432"]
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 1s
+      retries: 60
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+    ports: ["127.0.0.1:33961:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysql", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 90
+
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+    ports: ["127.0.0.1:33962:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mariadb", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 90
+
+  # MinIO, an S3-compatible store: the release of 21 December 2026 as Chainguard builds it,
+  # named by its digest. MinIO's own images are no longer on Docker Hub or quay.io. Its files
+  # are kept in memory and go with the container.
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:bfa661bc333439608b9b8c84e97db9c9129345c03f200de971f75ab80f97f01b
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MEDIA_TESTS_STORE_KEY:?Start the servers with ./tests/servers.sh up}
+      MINIO_ROOT_PASSWORD: ${MEDIA_TESTS_STORE_SECRET:?Start the servers with ./tests/servers.sh up}
+    ports:
+      - "127.0.0.1:9961:9000"
+      - "127.0.0.1:9962:9001"
+    tmpfs: ["/data:uid=65532,gid=65532"]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 1s
+      retries: 60

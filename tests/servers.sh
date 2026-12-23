@@ -1,0 +1,66 @@
+#!/bin/sh
+# Starts, or removes, what the tests run on besides SQLite and a folder: PostgreSQL, MySQL,
+# MariaDB and MinIO, the Compose project `media-tests` of tests/databases.yml.
+#
+#   ./tests/servers.sh up      start them and make the store's two buckets
+#   ./tests/servers.sh down    remove them, with everything they hold
+#
+# `./test-all.sh` uses them and never starts or removes them: that is this script's, run by a
+# person. `up` starts only where nothing of the project exists, and `down` removes the
+# project by its name on its own command line, whatever a shell set for Compose.
+#
+# The store's key and secret are made up here, at each `up`, and handed to its container
+# through the environment. They are written nowhere: whoever needs them asks the container.
+set -eu
+unset CDPATH
+for name in $(env | sed -n 's/^\(COMPOSE_[A-Za-z0-9_]*\)=.*/\1/p'); do
+    unset "$name"
+done
+cd "$(dirname "$0")/.."
+PROJECT=media-tests
+compose() { docker compose --env-file /dev/null -p "$PROJECT" -f tests/databases.yml "$@"; }
+
+case "${1:-}" in
+    up)
+        theirs=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")
+        if [ -n "$theirs" ]; then
+            echo "Containers of the Compose project \`$PROJECT\` are already here:" >&2
+            docker ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '  {{.Names}} ({{.Status}})' >&2
+            echo "Use them as they are, or remove them first with: ./tests/servers.sh down" >&2
+            exit 1
+        fi
+        random() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+        MEDIA_TESTS_STORE_KEY="tests$(random 6)"
+        MEDIA_TESTS_STORE_SECRET=$(random 20)
+        export MEDIA_TESTS_STORE_KEY MEDIA_TESTS_STORE_SECRET
+        compose up -d --wait
+        # Two buckets whose files anyone may read by their address and nobody may list: what a
+        # public bucket of a site's uploads is. One for the Rust tests, one for the two copies.
+        # The store's own tool is told the key through its environment, inside the container.
+        for bucket in media-tests media-stack; do
+            docker exec "$PROJECT-minio-1" sh -c '
+                export MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000"
+                mc mb --quiet --ignore-existing "store/$1" >/dev/null || exit 1
+                printf "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":[\"*\"]},\"Action\":[\"s3:GetObject\"],\"Resource\":[\"arn:aws:s3:::%s/*\"]}]}" "$1" > /tmp/read-by-address.json
+                mc anonymous set-json /tmp/read-by-address.json "store/$1" >/dev/null
+            ' sh "$bucket"
+        done
+        echo "PostgreSQL 54961, MySQL 33961, MariaDB 33962 and MinIO 9961 are up, on 127.0.0.1."
+        ;;
+    down)
+        # The file asks for the two values even to remove what it describes.
+        MEDIA_TESTS_STORE_KEY=unused MEDIA_TESTS_STORE_SECRET=unused
+        export MEDIA_TESTS_STORE_KEY MEDIA_TESTS_STORE_SECRET
+        compose down --volumes
+        left=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT")
+        if [ -n "$left" ]; then
+            echo "Still here: $left" >&2
+            exit 1
+        fi
+        echo "Nothing of \`$PROJECT\` is left."
+        ;;
+    *)
+        echo "usage: ./tests/servers.sh up|down" >&2
+        exit 2
+        ;;
+esac

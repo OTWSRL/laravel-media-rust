@@ -314,3 +314,22 @@ pub fn png_then_an_archive() -> Vec<u8> {
 
     bytes
 }
+
+/// A GIF whose first picture is whole and whose rest is a page: a picture to whoever reads
+/// its header and its first frame, and no GIF to whoever reads it to its end.
+pub fn gif_that_turns_into_a_page() -> Vec<u8> {
+    let mut bytes = gif(20, 20);
+    // Without the byte that ends a GIF, what follows is read as its next block.
+    assert_eq!(bytes.pop(), Some(0x3b));
+    bytes.extend_from_slice(b"<html><body><script>alert(document.domain)</script></body></html>");
+
+    bytes
+}
+
+/// A GIF cut off in the middle of its picture.
+pub fn gif_cut_short() -> Vec<u8> {
+    let mut bytes = gif(60, 60);
+    bytes.truncate(bytes.len() * 2 / 3);
+
+    bytes
+}

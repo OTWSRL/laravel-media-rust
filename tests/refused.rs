@@ -257,6 +257,10 @@ async fn a_file_that_is_two_things_at_once_is_refused_or_stored_as_the_picture_a
         ("both.jpg", files::page_that_begins_as_a_jpeg()),
         ("both.png", files::page_that_begins_as_a_png()),
         ("both.html", files::page_that_begins_as_a_gif()),
+        // A GIF with a whole first picture and a page after it: its header says nothing
+        // against it, and its blocks, walked to the end, do.
+        ("later.gif", files::gif_that_turns_into_a_page()),
+        ("short.gif", files::gif_cut_short()),
     ] {
         let refused = upload(&app, &arts, name, &bytes).await;
         assert_eq!(refused.status().as_u16(), 422, "{name}: {}", refused.text());
