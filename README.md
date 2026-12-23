@@ -219,11 +219,12 @@ not counted here, since the admin counts them with places of their own.
 `tests/waits/waits.py` asks it on the three servers: an author's deletion of two hundred files is kept on its way,
 and twelve saves of those files arrive from the same author. Eleven are refused at the door, one waits for a row, so
 the author has two connections out; an editor's page, a stranger's sign-in page, another author's save and another
-author's upload are answered meanwhile in 0.01 to 0.04 s on each of the three, where they take 0.01 to 0.02 s alone
-(the example site built for development, on an M2 Max busy with other work). With the count taken out, the same test found ten statements
-waiting on PostgreSQL and the editor's page answered after 21.9 s, when the deletion had been let go. What honest people lose: someone
-who sends a third change while two of their own are still running, from a second window or by clicking three rows'
-"Delete permanently" in a row, is told to send it again.
+author's upload are answered meanwhile in under a tenth of a second on each of the three (0.01 to 0.07 s in the runs
+that were kept, where they take 0.01 to 0.02 s alone; the example site built for development, on an M2 Max busy
+with other work). With the count taken out, the same test found ten statements waiting on PostgreSQL and the
+editor's page answered after 21.9 s, when the deletion had been let go. What honest people lose: someone who sends
+a third change while two of their own are still running, from a second window or by clicking three rows' "Delete
+permanently" in a row, is told to send it again.
 
 Two changes of the same files wait for each other and meet in no deadlock. Where the database ends a change to
 break one all the same (another program of the application that holds the same rows in another order; the places
@@ -652,9 +653,12 @@ network; the folder is added to it), the access key ID and the secret access key
   listed with its title and its name and without its file, and says that its storage can't be reached. It takes no
   page from anyone: the grid, the table, the chooser and the file's own screen answer as ever, with every other
   file. It can be deleted from the library; nothing here can reach its file, which stays at its address, and both
-  the answer and the log say so. A place whose row the program can't read (a row with no date, a text where a yes
-  or no belongs) is said in the list of places and in the log; until it is put right in the database no file is
-  stored anywhere and no place is changed, since that row may be the one that says where new files go.
+  the answer and the log say so. A file is listed so too when its place's row is there and no address can be
+  written of it: a public address that is none, or a bucket put in front of the host of a service whoever runs the
+  site named, whose address would name a host nobody named. A place whose row the program can't read (a row with
+  no date, a text where a yes or no belongs) is said in the list of places and in the log; until it is put right
+  in the database no file is stored anywhere and no place is changed, since that row may be the one that says where
+  new files go.
 - **Each file stays where it was stored.** Choosing another place changes where new files go and moves nothing.
   Each item records the place that holds its file, and Spatie's library records the file under a disk named for
   that place (`media-storage-7`), through its own `DiskProvider`: no row of Spatie's is written by hand. Which
@@ -746,8 +750,8 @@ are as long as they were with no place at all.
   the admin's own bound, so that the header fits what stands in front of the application. Before a bucket is saved
   or changed, the library asks the admin whether the address its files are served from fits beside every other
   place's; when it doesn't, the form refuses it and says that the address is too long to be named beside the
-  others. Twelve places with an address of a bucket and a folder fit; of eleven with a public address of some 290
-  characters and a folder of some 190, the third is refused (`tests/storage.rs`). A public address and a folder that
+  others. Twelve places with an address of a bucket and a folder fit; of eleven with a public address of some 280
+  characters and a folder of some 185, the third is refused (`tests/storage.rs`). A public address and a folder that
   each fit their box and are longer than 500 characters together are told that.
 
 ## The editor
