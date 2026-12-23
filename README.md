@@ -476,9 +476,10 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   pictures of that size held 40,560 kB. `tests/stack/compose.yml` gives each copy 96 MB, and `./test-all.sh` sends
   one person's 24 uploads of 10 MB at once there, then keeps twenty connections up for 25 seconds with such an
   upload each and keeps further ones coming, while someone else uploads files of 3 MB: the folders hold no more
-  than the sum, the first person is taken (`201`) or told to come back (`429`) every time, and the other is taken
-  every time. Raise either setting and the folder has to grow with it. An upload that finds no place is told to
-  come back once its body has gone by, read and dropped, and the admin's page sends it again by itself.
+  than the sum, the first person is taken (`201`) or turned away (`429`, or the proxy's `502` in its place: "A
+  proxy in front") every time, and the other is taken every time, within the tries the admin's page makes. Raise either setting and the folder has to grow with it. An upload that finds no place is told to
+  come back (`429`) at once, with its body unread, and the admin's page sends it again by itself, up to six
+  times over half a minute.
   An upload is run to its end even when its sender hangs up, and it keeps its place until then, so a file a copy
   still holds is still counted (`tests/waits/waits.py`). Only someone who may upload can have a copy write to the
   folder: a form with a file in it is read only when a header proves where it comes from, and at the address for
@@ -701,6 +702,9 @@ is no upload (2 MB unless set), and a file's size at the address for uploads and
 ```nginx
 # Everywhere: a body is handed on as it arrives, and nothing of it is written here.
 proxy_request_buffering off;
+# With these two the line above holds for a body that declares no length as well.
+proxy_http_version 1.1;
+proxy_set_header Connection "";
 # What the application itself takes of a body that is no upload.
 client_max_body_size 2m;
 
@@ -733,11 +737,18 @@ nginx is still handing such a body on when the copy answers and closes, and now 
 and tells the sender `502` in its place. That is what a stranger, and someone who may not add files, may see where
 the copy said `403`, `415` or sent them to sign in: in two runs of the two-copy test between one in nine and one
 in seven of their refused uploads (368 of 3,243 in the first, 922 of 6,820 in the second), and 14 and 12 of the
-300 forms held back at the sign-in. Nobody who may add files is told so: an upload of theirs that finds no place is
-answered `429` once its body has gone by, read and dropped by the copy, so there is an answer to hand back. In
-the same runs one author's 24 uploads of 10 MB at once, twenty connections kept up with such an upload each and
-four senders that kept whole uploads coming for 25 seconds were answered `201` 8 times and `429` 201 and 211
-times, with no line about an upload in nginx's log, and an editor's uploads meanwhile were each taken.
+300 forms held back at the sign-in.
+
+**What a person sees when no place is free, through a proxy.** An upload from someone who may add files that
+finds no place among the uploads on their way is answered the same way: `429` at once, the body unread, the
+connection closed. Nothing waits for a body that will not be taken, so nothing of it can be made to pile up. Behind
+nginx the person's browser is then told `429`, or, when nginx lost that answer, nginx's own `502`. The admin's page
+treats the two alike, and a connection that was lost while the file was being sent as well: it keeps the line
+with its bar and sends the file again by itself, five more times over half a minute, and only then says that the
+site had no place. The two-copy test holds that: one author's 24 uploads of 10 MB at once, twenty connections
+kept up with such an upload each and four senders that keep whole uploads coming for 25 seconds are each answered
+`201`, `429`, or a `502` for which nginx's own log has a line, never an error of a copy's; an editor's uploads
+meanwhile, sent as the page sends them, are each taken within the page's six tries; and both copies go on.
 
 `tests/stack/nginx.conf` and `tests/stack/compose.yml` are a whole example of this, with two copies and a worker,
 and `./test-all.sh` runs them and attacks what they say. One thing to know of them: in the moment after a copy has

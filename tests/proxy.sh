@@ -6,8 +6,10 @@
 # tests/stack/nginx.conf, which the two-copy test runs and attacks. So what is tested here is
 # what is taught there only while the two agree. The lines that matter are compared: every
 # `location` and its pattern, each `client_max_body_size` and `proxy_request_buffering` with
-# where it stands (everywhere, or in which location), and `max_fails` on the copies. Comments,
-# spaces and every other line are each file's own.
+# where it stands (everywhere, or in which location), the two lines without which a body that
+# declares no length is kept all the same (`proxy_http_version`, and the `Connection` header
+# handed on), and `max_fails` on the copies. Comments, spaces and every other line are each
+# file's own.
 #
 # It reads the two files and writes nothing. ./tests/proxied.sh tests it on changed copies.
 set -eu
@@ -46,7 +48,7 @@ said() {
         }
         where != "" && /\{$/ { depth++ }
         where != "" && /^\}/ { depth--; if (depth == 0) where = ""; next }
-        /^(client_max_body_size|proxy_request_buffering)[ \t]/ {
+        /^(client_max_body_size|proxy_request_buffering|proxy_http_version)[ \t]/ || /^proxy_set_header[ \t]+Connection[ \t]/ {
             gsub(/[ \t]+/, " ")
             print (where == "" ? "everywhere" : "in the location " where) ": " $0
         }

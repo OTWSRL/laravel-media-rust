@@ -131,26 +131,33 @@ def kept_over(container, before, seconds=5):
         time.sleep(0.2)
 
 
-def half_sent(path, headers, body, look, port=8961, wait=1):
+def half_sent(path, headers, body, look, port=8961, wait=1, in_pieces=False):
     """Sends the first half of a request's body, waits, calls `look`, sends the rest, and
     answers with what `look` said and the answer. The answer is None when the connection was
-    closed on the sender before it had sent everything and read an answer."""
+    closed on the sender before it had sent everything and read an answer. With `in_pieces` the
+    body declares no length: it is sent in pieces of 32 kB, each with its own length in front."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=120)
     seen = None
+
+    def pieces(part):
+        return b"".join(f"{len(part[at:at + 32768]):x}\r\n".encode() + part[at:at + 32768] + b"\r\n"
+                        for at in range(0, len(part), 32768))
+
     try:
         connection.putrequest("POST", path)
-        for key, value in dict(headers, **{"Content-Length": str(len(body))}).items():
+        length = {"Transfer-Encoding": "chunked"} if in_pieces else {"Content-Length": str(len(body))}
+        for key, value in dict(headers, **length).items():
             connection.putheader(key, value)
         connection.endheaders()
         half = len(body) // 2
         try:
-            connection.send(body[:half])
+            connection.send(pieces(body[:half]) if in_pieces else body[:half])
         except OSError:
             pass
         time.sleep(wait)
         seen = look()
         try:
-            connection.send(body[half:])
+            connection.send(pieces(body[half:]) + b"0\r\n\r\n" if in_pieces else body[half:])
         except OSError:
             pass
         taken = connection.getresponse()
@@ -228,17 +235,22 @@ def upload_once(session, name, content, at=None, timeout=60):
     return send(session, request, timeout=timeout)
 
 
-# How long the admin's page waits before it sends a file again that found no place among the
-# uploads on their way (429): five more tries over half a minute.
+# How long the admin's page waits before it sends a file again: five more tries over half a
+# minute, after it was told that there is no place among the uploads on their way (429), after a
+# proxy's 502, and after a connection that was lost while the file was being sent.
 AGAIN_AFTER = [1, 2, 4, 8, 16]
 
 
 def upload(session, name, content, at=None, timeout=60):
-    """Sends one file to the library as the upload screen does: a file that is told there is no
-    place for it at the moment is sent again after a wait, as the page sends it again."""
+    """Sends one file to the library as the upload screen does: six tries at the most."""
     for wait in AGAIN_AFTER + [None]:
-        answer = upload_once(session, name, content, at=at, timeout=timeout)
-        if answer.status != 429 or wait is None:
+        try:
+            answer = upload_once(session, name, content, at=at, timeout=timeout)
+        except (OSError, http.client.HTTPException):
+            if wait is None:
+                raise
+            answer = None
+        if wait is None or (answer is not None and answer.status not in (429, 502)):
             return answer
         time.sleep(wait)
 
@@ -776,6 +788,22 @@ def the_load_balancer_keeps_no_body_at_any_address():
           not answer.location.endswith("/admin"), str(answer and answer.status))
     check(scenario, "what the load balancer holds afterwards, in kilobytes over before", kept_over(proxy, before), 0)
 
+    # The same of bodies that declare no length, sent in pieces: spoken to in HTTP's older way,
+    # a copy can't be handed such a body as it arrives, and the load balancer keeps it whole
+    # first. A stranger's text to the sign-in, and a stranger's form with a file of 9 MB to the
+    # address for uploads.
+    form, kind = multipart("in-pieces.pdf", b"%PDF-1.4\n" + b"\n" * (9 * 1024 * 1024) + b"%%EOF\n")
+    for what, path, said, body in (("a text of 1.9 MB", "/admin/login", "application/json", text),
+                                   ("a form with a file of 9 MB", "/admin/media/upload", kind, form)):
+        seen, answer = half_sent(path, {"Content-Type": said, "Accept": "application/json"}, body,
+                                 lambda: (kilobytes_in(proxy) - before, [tmp_of(copy)[1] for copy in copies]),
+                                 in_pieces=True)
+        check(scenario, f"what the load balancer and the copies hold of {what} that declares no length, on its way",
+              seen, (0, [0] * len(copies)))
+        holds(scenario, f"{what} that declares no length is not taken", answer is None or answer.status not in (200, 201),
+              str(answer and answer.status))
+        check(scenario, "what the load balancer holds afterwards, in kilobytes over before", kept_over(proxy, before), 0)
+
     # A signed-in editor's saves, sent as the admin's page sends a form (JSON), each longer than
     # the 64 kB a proxy with a small limit took: they reach the application, and what becomes
     # of them is the application's to say. A note of 190 kB is kept, since a note's text may
@@ -911,13 +939,15 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
     admin counts uploads at the door: two a person, four a copy. One author sends 24 uploads of
     10 MB at once, then keeps twenty connections up for 25 seconds, each with an upload that is
     all but there, and keeps further uploads of 10 MB coming all that time, while an editor
-    uploads files of 3 MB. Everyone is answered 201, or 429 (come back): nobody an error, the
-    load balancer's 502 or a closed connection. The copies' temporary folders never hold more
-    than the README's sum.
+    uploads files of 3 MB as the admin's page does. The copies' temporary folders never hold
+    more than the README's sum.
 
-    An upload that finds no place is answered once its body has gone by, read and dropped by
-    the copy, so the load balancer has an answer to hand back. Before the admin did that, it
-    answered at once and closed, and the load balancer told some of those senders 502.
+    An upload that finds no place is answered 429 at once, and the copy closes with the body
+    unread: nothing waits for a body that will not be taken. The load balancer is still handing
+    that body on, and now and then it loses the answer and says 502 in its place. So the author
+    is answered 201, 429, or a 502 that the load balancer's own log has a line for: never a 500,
+    never an error of a copy's. The editor's uploads are sent as the page sends them, again
+    after a 429 or a 502, six tries at the most, and each is taken. No copy is taken out.
 
     What is stored is bounded, since the test's store keeps its files in memory: the uploads
     that keep coming find every place of the author's taken by the connections kept up, so
@@ -944,6 +974,13 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
         except (OSError, http.client.HTTPException) as error:
             return type(error).__name__
 
+    def as_the_page(session, name, content):
+        try:
+            answer = upload(session, name, content, timeout=180)
+            return answer.status if answer is not None else "no answer"
+        except (OSError, http.client.HTTPException) as error:
+            return type(error).__name__
+
     watching = threading.Thread(target=watch, daemon=True)
     watching.start()
     began = time.time()
@@ -955,7 +992,7 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
     for sender in flood:
         sender.start()
     while any(sender.is_alive() for sender in flood):
-        editors.append(told(eve, "Honest meanwhile.pdf", honest))
+        editors.append(as_the_page(eve, "Honest meanwhile.pdf", honest))
         time.sleep(0.5)
     for sender in flood:
         sender.join(timeout=200)
@@ -983,7 +1020,7 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
     for sender in more:
         sender.start()
     while time.time() < until_then:
-        editors.append(told(eve, "Honest meanwhile.pdf", honest))
+        editors.append(as_the_page(eve, "Honest meanwhile.pdf", honest))
         time.sleep(1)
     for sender in kept + more:
         sender.join(timeout=200)
@@ -991,21 +1028,26 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
     over.set()
     watching.join(timeout=10)
     count = lambda answers: {status: answers.count(status) for status in sorted(set(answers), key=str)}
-    # What the load balancer wrote into its own log about handing an upload on: nothing.
+    # What the load balancer wrote into its own log about an upload it could not hand on to the
+    # end: a line for each answer of its own.
     lost = [line for line in logged(proxy, began).splitlines() if "upstream" in line and "/admin/media/upload" in line]
-    check(scenario, "lines in the load balancer's log about an upload it could not hand on or answer", lost[:2], [])
-    holds(scenario, "the author was taken (201) or told to come back (429) every time",
-          set(authors) <= {201, 429}, str(count(authors)))
-    holds(scenario, "of 24 at once, some were taken and most were told to come back",
-          at_once.count(201) >= 2 and at_once.count(429) >= 12, str(count(at_once)))
+    holds(scenario, "the author was taken (201), told to come back (429) or told 502 by the load balancer, every time",
+          set(authors) <= {201, 429, 502}, str(count(authors)))
+    holds(scenario, "each 502 is the load balancer's own: its log has a line for it",
+          authors.count(502) <= len(lost), f"{authors.count(502)} answers, {len(lost)} lines")
+    holds(scenario, "of 24 at once, some were taken and most were turned away",
+          at_once.count(201) >= 2 and at_once.count(429) + at_once.count(502) >= 12, str(count(at_once)))
     # Two places a person in each of two copies: at most four connections hold an upload.
-    holds(scenario, "of the twenty connections kept up, sixteen or more were told to come back",
-          authors[len(at_once):len(at_once) + 20].count(429) >= 16, str(count(authors[len(at_once):len(at_once) + 20])))
-    holds(scenario, "the uploads that kept coming were each told to come back, with their bodies gone by",
-          len(coming) >= 20 and set(coming) == {429}, str(count(coming)))
+    turned_away = authors[len(at_once):len(at_once) + 20]
+    holds(scenario, "of the twenty connections kept up, sixteen or more were turned away",
+          turned_away.count(429) + turned_away.count(502) >= 16, str(count(turned_away)))
+    holds(scenario, "the uploads that kept coming were each turned away",
+          len(coming) >= 20 and set(coming) <= {429, 502}, str(count(coming)))
     # About one a second for half a minute; how many exactly is the machine's pace.
-    holds(scenario, "the editor was answered 201 every time: the author's uploads took none of the editor's places",
+    holds(scenario, "the editor's uploads, sent as the page sends them, were each taken within its six tries",
           len(editors) >= 10 and set(editors) == {201}, str(count(editors)))
+    check(scenario, "how many web copies run afterwards", len(containers("web")), 2)
+    check(scenario, "a visitor's page afterwards", call(client(), "GET", "/up").status, 200)
     for copy in copies:
         said = [line for line in logged(copy, began).splitlines() if "ERROR" in line]
         check(scenario, "errors a copy wrote into its log meanwhile", said[:2], [])
