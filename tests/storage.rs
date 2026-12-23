@@ -265,7 +265,7 @@ async fn empty(bucket: &str, folder: &str) {
 
 /// Every line the package and the admin logged, at every level: the level, where it was
 /// written, and its `field=value` pairs.
-static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LOGGED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 struct KeepsTheLog;
 
@@ -293,7 +293,12 @@ impl Subscriber for KeepsTheLog {
     fn event(&self, event: &Event<'_>) {
         let mut line = format!("{} {} ", event.metadata().level(), event.metadata().target());
         event.record(&mut Line(&mut line));
-        LOGGED.lock().unwrap_or_else(PoisonError::into_inner).push(line);
+        // With the thread that wrote it: a test's requests are answered on the test's own thread.
+        let thread = std::thread::current().name().unwrap_or_default().to_owned();
+        LOGGED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((thread, line));
     }
 
     fn enter(&self, _: &Id) {}
@@ -307,8 +312,29 @@ fn keep_the_log() {
     ONCE.call_once(|| tracing::subscriber::set_global_default(KeepsTheLog).expect("no other log is installed"));
 }
 
+/// Every line that was logged, whichever test of this file made it be written: what is read
+/// to find a secret in no line at all.
 fn logged() -> Vec<String> {
-    LOGGED.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    LOGGED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|(_, line)| line.clone())
+        .collect()
+}
+
+/// The lines this test's own requests wrote. The tests of this file run side by side, each
+/// with a database of its own in which the first person and the first storage have the key 1:
+/// a line is another test's as soon as it is found by such a key alone.
+fn logged_here() -> Vec<String> {
+    let here = std::thread::current().name().unwrap_or_default().to_owned();
+    LOGGED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|(thread, _)| *thread == here)
+        .map(|(_, line)| line.clone())
+        .collect()
 }
 
 /// Every query run since the last `take`.
@@ -486,7 +512,7 @@ async fn an_address_that_leads_inside_or_is_not_plain_https_is_refused_and_nothi
     assert_eq!(answers[0], answers[1]);
     assert!(answers[0].1.contains(inside), "{}", answers[0].1);
     // Which of the two it was is in the log, for whoever runs the site.
-    let log = logged();
+    let log = logged_here();
     for (host, which) in [
         (
             "storage.localhost",
@@ -875,7 +901,7 @@ async fn keys_saved_under_another_application_key_are_said_to_be_unreadable_and_
     assert!(said.contains("Media Settings"), "{said}");
     // And the log has it, for whoever runs the site, with who was refused.
     assert!(
-        logged().iter().any(|line| line.starts_with("WARN ")
+        logged_here().iter().any(|line| line.starts_with("WARN ")
             && line.contains("the library's storage can't be used at this moment")
             && line.contains("KeysUnreadable")),
         "the reason is in no line of the log"
@@ -1112,7 +1138,7 @@ async fn a_file_stays_where_it_was_stored_when_new_files_go_elsewhere(app: Appli
         .update(db::values! { storage: second })
         .await?;
     keep_the_log();
-    let before = logged().len();
+    let before = logged_here().len();
     let removed = act(&app, &adas, "remove", &[&third.to_string()]).await;
     let said = notice(&app, &removed, "/admin/media-settings").await.to_string();
     assert!(said.contains("Storage removed"), "{said}");
@@ -1126,7 +1152,7 @@ async fn a_file_stays_where_it_was_stored_when_new_files_go_elsewhere(app: Appli
         .value("id")
         .await?
         .expect("Ada");
-    let log: Vec<String> = logged().into_iter().skip(before).collect();
+    let log: Vec<String> = logged_here().into_iter().skip(before).collect();
     for (change, with) in [
         ("storages were removed", format!("storages=[{third}]")),
         ("a storage's settings were saved", format!("storage={first} ")),
@@ -2572,7 +2598,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
     );
     // Why no address could be written for the fifth is a line of the log, one line whatever the
     // row holds.
-    let said: Vec<String> = logged()
+    let said: Vec<String> = logged_here()
         .into_iter()
         .filter(|line| line.contains("no address could be written for a file"))
         .collect();
@@ -2653,7 +2679,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
         assert!(self::item(item).await.is_some() && self::item(fine).await.is_some());
         assert!(media_of(item).await.is_some() && media_of(fine).await.is_some());
         assert!(
-            logged().iter().any(|line| line.starts_with("WARN ")
+            logged_here().iter().any(|line| line.starts_with("WARN ")
                 && line.contains("the library's storage can't be used at this moment")
                 && line.contains(&format!("storage=Some({place})"))),
             "the log does not say which storage"
@@ -2683,7 +2709,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
     }
     assert_eq!(fetched(&gone_at).await.0, 200, "the file of the place that is gone");
     assert!(
-        logged().iter().any(|line| line.starts_with("WARN ")
+        logged_here().iter().any(|line| line.starts_with("WARN ")
             && line.contains("whose storage is no longer among the library's")
             && line.contains(&format!("storages=[{gone_place}]"))),
         "the log does not say that a file was left"
@@ -2889,7 +2915,7 @@ async fn a_removal_inside_a_request_is_sent_to_no_place_whose_address_leads_insi
     let place = bucket_added(&app, &adas, FIRST, &folder).await;
     let item = uploaded(&app, &arts, "kept.pdf", &files::pdf()).await;
     led_inside(place, FIRST).await?;
-    let before = logged().len();
+    let before = logged_here().len();
 
     // Here queued work is run where it is queued: the removal runs inside the request, once
     // the rows are gone for good. It asks first whether the place may be connected to at this
@@ -2904,7 +2930,7 @@ async fn a_removal_inside_a_request_is_sent_to_no_place_whose_address_leads_insi
         "{said}"
     );
     assert!(self::item(item).await.is_none());
-    let log: Vec<String> = logged().into_iter().skip(before).collect();
+    let log: Vec<String> = logged_here().into_iter().skip(before).collect();
     assert!(
         log.iter().any(|line| line.starts_with("ERROR ")
             && line.contains("could not be removed from its storage")
@@ -2938,12 +2964,12 @@ async fn a_workers_removal_is_sent_to_no_place_whose_address_leads_inside(app: A
     // The name led to the internet when the file was deleted, and leads inside when the worker
     // gets to the removal.
     led_inside(place, FIRST).await?;
-    let before = logged().len();
+    let before = logged_here().len();
     let _ = app.command(&format!("{WORKER} --stop-when-empty --sleep=0")).await;
 
     // The job asked whether the place may be connected to, was told no, and failed with that:
     // it is kept to be tried again, and nothing was sent to the address.
-    let log: Vec<String> = logged().into_iter().skip(before).collect();
+    let log: Vec<String> = logged_here().into_iter().skip(before).collect();
     assert!(
         log.iter().any(|line| line.contains("The job failed")
             && line.contains(&format!(

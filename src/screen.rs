@@ -1072,7 +1072,7 @@ impl<U: AdminUser> Resource for Library<U> {
                                 "Media: a file was deleted from the library and could not be removed from its storage: \
                                  it is left there, at its address"
                             );
-                            // Nothing, for a disk that is no place of the screen's.
+                            // The place's key, or 0 for a disk that is no place of the screen's.
                             taken.left.push(place::place_of(&media.disk).unwrap_or(0));
                         }
                     }
@@ -1081,8 +1081,13 @@ impl<U: AdminUser> Resource for Library<U> {
                 Err(error) => return Err(error),
             };
             let Deleted {
-                items: deleted, left, ..
+                items: deleted,
+                mut left,
+                ..
             } = deleted;
+            // Each storage once, however many of its files were left and whoever found it so.
+            left.sort_unstable();
+            left.dedup();
             if !deleted.is_empty() {
                 tracing::info!(
                     actor = %arrived.id,
