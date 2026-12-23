@@ -1,0 +1,21 @@
+OTW Media for Laravel Rust
+Copyright 2026 OTW SRL
+
+This program is free software; you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation; either version 2 of the
+License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+General Public License, in the file LICENSE, for more details.
+
+This crate is built with OTW Admin for Laravel Rust, which is under the same licence because the
+editor it ships for formatted text, TinyMCE, is.
+
+Files are stored and pictures resized by Spatie's media library for Laravel Rust
+(spatie-laravel-medialibrary), which is under the MIT licence.
+
+Some of the crates this one is built with are under the Apache License 2.0 alone, which the Free
+Software Foundation holds compatible with version 3 of the GNU General Public License and not with
+version 2. A program built from this crate and those is therefore distributed under version 3 or
+later, as "any later version" allows.

@@ -1,0 +1,72 @@
+[package]
+name = "otwdesign-laravel-media"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "The media library for OTW Admin, the WordPress-style admin panel for Laravel Rust"
+readme = "README.md"
+license = "GPL-2.0-or-later"
+keywords = ["laravel", "admin", "cms", "media", "uploads"]
+categories = ["web-programming"]
+include = ["/src/", "/database/migrations/", "/build.rs", "/README.md", "/LICENSE", "/NOTICE", "!.DS_Store"]
+
+# The crate asks Laravel for its backend-neutral `database` feature, which builds only once
+# some crate picks a driver. An application does; a build of the crate alone has to.
+[package.metadata.docs.rs]
+features = ["laravel/database-sqlite"]
+
+[lib]
+name = "otwdesign_media"
+
+[dependencies]
+# Says what a file is from its first bytes: the same crate, at the same version, that Spatie's
+# media library decides a stored file's type with. Its readers for ZIP and compound files tell
+# an office document from a plain archive, and those for MP4 and Matroska sound from film.
+file-format = { version = "0.29", features = ["reader-cfb", "reader-ebml", "reader-mp4", "reader-zip"] }
+# Walks a GIF's blocks without decoding its pictures. Already built for Spatie's conversions.
+gif = { version = "0.14", default-features = false, features = ["std"] }
+# Reads a picture's width, height and orientation from its header. Already built for Spatie's
+# conversions, with these formats, so naming it adds nothing to a build.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+# Takes a JPEG, PNG or WebP apart into its segments and writes it again, without decoding the
+# picture: how the place a photo was taken is removed from it.
+img-parts = "0.4.2"
+laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["database"] }
+# The admin this package adds its screens to. Here it is its repository, cloned beside this one;
+# a published crate asks for the version, which cargo puts in the path's place.
+otwdesign-laravel-admin = { version = "0.2.0", path = "../laravel-admin-rust" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Stores every file, makes every smaller size and keeps the `media` table. Held to the exact
+# release this package was tested with: its patch releases change its API.
+spatie-laravel-medialibrary = "=0.1.14"
+tracing = "0.1"
+
+[dev-dependencies]
+# Every driver, so that the same tests run on each database: `MEDIA_TEST_DATABASE_URL` picks one.
+# `s3` for the tests that keep their files in a bucket: `MEDIA_TEST_S3` names it.
+laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = [
+    "inertia",
+    "minijinja",
+    "database-sqlite",
+    "database-postgres",
+    "database-mysql",
+    "s3",
+] }
+futures-util = "0.3"
+# The tests make their own pictures, and put into them what a camera would.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+img-parts = "0.4.2"
+serde_json = "1"
+spatie-laravel-permission = "=0.1.7"
+# Makes the ZIP an office document is.
+zip = { version = "9.8", default-features = false, features = ["deflate"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+# `site` is a small application that hosts the admin and this package: the one `e2e/serve.sh`
+# starts, and the one the two-copy test builds into a container.
+[workspace]
+members = ["site"]

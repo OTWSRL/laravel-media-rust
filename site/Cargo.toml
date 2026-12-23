@@ -1,0 +1,30 @@
+[package]
+name = "media-site"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+license = "GPL-2.0-or-later"
+publish = false
+
+# A Laravel application's library is always named `app`.
+[lib]
+name = "app"
+
+[features]
+# The database driver that is compiled in. Every one unless another is chosen: the application
+# runs on each database in turn. A container picks one: `--no-default-features --features postgres,s3`.
+default = ["sqlite", "postgres", "mysql", "s3"]
+sqlite = ["laravel/database-sqlite"]
+postgres = ["laravel/database-postgres"]
+mysql = ["laravel/database-mysql"]
+# Files in an S3-compatible bucket: MEDIA_DISK=s3.
+s3 = ["laravel/s3"]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["inertia", "minijinja"] }
+otwdesign-laravel-admin = { path = "../../laravel-admin-rust" }
+otwdesign-laravel-media = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+spatie-laravel-medialibrary = "=0.1.14"
+spatie-laravel-permission = "=0.1.7"
+tracing = "0.1"

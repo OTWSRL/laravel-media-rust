@@ -1,0 +1,199 @@
+//! The media library for the WordPress-style admin panel for Laravel Rust: WordPress's Media
+//! screens, uploads, and the "Add Media" button of the editor.
+//!
+//! Add the provider after the admin's own in `src/app.rs`, naming the application's user type:
+//!
+//! ```ignore
+//! .with_providers(|providers| {
+//!     providers.add(otwdesign_admin::service_provider::<User>());
+//!     providers.add(otwdesign_media::service_provider::<User>());
+//! })
+//! ```
+//!
+//! Files are stored, and pictures resized, by Spatie's media library
+//! (`spatie-laravel-medialibrary`), whose provider comes along. This package adds the list of
+//! what was uploaded, the rules for what may be, and the screens.
+
+mod actor;
+pub mod capability;
+mod config;
+mod intake;
+mod item;
+mod kinds;
+mod name;
+mod picture;
+mod screen;
+mod shown;
+mod sizes;
+mod when;
+
+use std::fmt;
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use laravel::config::{Config, Env};
+use laravel::container::{Container, Registrar};
+use laravel::foundation::{Providers, ServiceProvider};
+use otwdesign_admin::{Admin, AdminUser, Attachment, RegistersAdmin};
+use spatie_medialibrary::{MediaLibrary, ModelRef};
+
+pub use config::MediaConfig;
+pub use item::{Item, TABLE};
+pub use kinds::Kind;
+pub use screen::Library;
+pub use sizes::OWNER;
+
+laravel::db::migrations!(fn migrations = "database/migrations");
+
+/// What an application adds to Spatie's media library before this package adds its own.
+type Configure = Arc<dyn Fn(&mut MediaLibrary) + Send + Sync>;
+
+/// The package's service provider, for an application whose users are `U`.
+pub struct MediaServiceProvider<U> {
+    configure: Option<Configure>,
+    user: PhantomData<fn() -> U>,
+}
+
+impl<U> fmt::Debug for MediaServiceProvider<U> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MediaServiceProvider")
+            .field("configures", &self.configure.is_some())
+            .finish()
+    }
+}
+
+/// The package's service provider, for an application whose users are `U`: the same type the
+/// admin's provider is given.
+#[must_use]
+pub fn service_provider<U: AdminUser>() -> MediaServiceProvider<U> {
+    MediaServiceProvider {
+        configure: None,
+        user: PhantomData,
+    }
+}
+
+impl<U> MediaServiceProvider<U> {
+    /// Sets up Spatie's media library for the application's own models: their collections,
+    /// their conversions, a path generator.
+    ///
+    /// An application has one media library, and this package builds it: from Spatie's
+    /// settings, then with what is given here, then with the library's own collections and
+    /// sizes. So an application that uses Spatie's media library for more than this package
+    /// registers its own here, and doesn't put a `MediaLibrary` of its own into the container,
+    /// which would take this one's place.
+    ///
+    /// ```ignore
+    /// providers.add(otwdesign_media::service_provider::<User>().library(|library| {
+    ///     library.register_conversion("Article", Conversion::new("card").fit(Fit::Crop, 600, 400));
+    /// }));
+    /// ```
+    #[must_use]
+    pub fn library(mut self, configure: impl Fn(&mut MediaLibrary) + Send + Sync + 'static) -> Self {
+        self.configure = Some(Arc::new(configure));
+        self
+    }
+}
+
+/// Puts the application's one media library into the container. It is a provider of its own,
+/// added after Spatie's, because Spatie's provider puts one there too, built from the settings
+/// alone, and the later of two takes the place.
+struct BuildsTheLibrary(Option<Configure>);
+
+impl ServiceProvider for BuildsTheLibrary {
+    fn register(&self, app: &mut Registrar) {
+        let configure = self.0.clone();
+        app.singleton(move |app| {
+            let configure = configure.clone();
+            async move {
+                let mut library = MediaLibrary::from_config(app.config());
+                if let Some(configure) = configure {
+                    configure(&mut library);
+                }
+                sizes::register(&mut library);
+
+                Ok(library)
+            }
+        });
+    }
+}
+
+impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
+    /// Spatie's provider comes along, and runs once even when the application adds it too. The
+    /// admin's provider does not come along: the application adds it itself, with the
+    /// middleware it wants on the admin.
+    fn providers(&self, providers: &mut Providers) {
+        providers.add(spatie_medialibrary::service_provider());
+        providers.add(BuildsTheLibrary(self.configure.clone()));
+    }
+
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.discover(env!("CARGO_CRATE_NAME"), env);
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        // The largest file is Spatie's setting, as Spatie's own provider read it.
+        let largest = app.config().section::<spatie_medialibrary::Config>().max_file_size;
+        let admin = app.admin();
+        capability::register(admin);
+        admin.resource(Library::<U>::new(largest)).icon("media").order(10);
+        admin.library(screen::SLUG);
+        app.migrations().add(migrations());
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        let settings = app.config().section::<MediaConfig>();
+        if when::Zone::named(&settings.timezone).is_none() {
+            return Err(laravel::Error::msg(format!(
+                "MEDIA_TIMEZONE is `{}`, which is no time zone's name. Name one from the time zone database, such \
+                 as `Europe/Rome`, or leave it unset for UTC.",
+                settings.timezone
+            )));
+        }
+        let library = app.resolve::<MediaLibrary>().await?;
+        if !sizes::registered(&library) {
+            return Err(laravel::Error::msg(
+                "The application put a media library of its own into the container, in the place of the one the \
+                 Media package builds: pictures would be kept in no smaller size. Set Spatie's media library up \
+                 through `otwdesign_media::service_provider().library(..)` instead.",
+            ));
+        }
+        // The admin's pages show the library's pictures. When those are served from another
+        // site (a bucket, a content delivery network), the admin is told which.
+        let mut disks = vec![library.config.disk.clone()];
+        disks.extend(library.config.conversions_disk.clone());
+        let admin = app.resolve::<Admin>().await?;
+        for disk in disks {
+            if let Some(origin) = shown::origin_of(&library, &disk).await? {
+                admin.pictures_from(&origin).map_err(laravel::Error::msg)?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+/// The file an item of the library stands for, as a page shows it: its address, its type, its
+/// title and alternative text, and for a picture its width, its height and the smaller sizes
+/// that are made of it. `None` when there is no such item.
+///
+/// It is how an application's own pages read the library: a post's featured image, a download
+/// link. Everything in it is text to escape where it is printed.
+///
+/// # Errors
+///
+/// Fails when the database or the disk's settings can't be read.
+pub async fn attachment(id: i64) -> laravel::Result<Option<Attachment>> {
+    let Some(item) = Item::find(id).await? else {
+        return Ok(None);
+    };
+    let library = laravel::resolve::<MediaLibrary>().await?;
+    let stored = library.get_media(&ModelRef::new(OWNER, id), "*").await?;
+    let Some(media) = stored.first() else {
+        return Ok(None);
+    };
+
+    Ok(Some(
+        shown::attachment(&library, &shown::Facts::of(&item), media).await?,
+    ))
+}

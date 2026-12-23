@@ -1,0 +1,372 @@
+//! A host application for the tests: its own users table, the admin, and this package.
+#![allow(dead_code)]
+
+pub mod files;
+
+use futures_util::StreamExt;
+use laravel::auth::{Authenticatable, RememberToken};
+use laravel::db::{Builder, Condition, Order};
+use laravel::foundation::ApplicationBuilder;
+use laravel::hash::PasswordHash;
+use laravel::http::client::Attachment;
+use laravel::model::{self, create, model, update};
+use laravel::testing::TestResponse;
+use laravel::testing::prelude::*;
+use otwdesign_admin::{AdminUser, NewUser, UserChanges, UserColumn};
+use otwdesign_media::Item;
+use serde_json::Value;
+use spatie_medialibrary::{Media, MediaLibrary, ModelRef};
+use spatie_permission::{HasRoles, PermissionRegistrar};
+
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
+pub const PASSWORD: &str = "correct-horse-battery";
+
+#[model(table = "accounts")]
+#[derive(Authenticatable)]
+pub struct Account {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+    /// The application's own mark, which neither the admin nor this package reads.
+    pub staff: bool,
+}
+
+impl AdminUser for Account {
+    fn admin_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn admin_email(&self) -> String {
+        self.email.clone()
+    }
+
+    async fn admin_create(new: NewUser) -> laravel::Result<Self> {
+        create!(Account {
+            name: new.name,
+            email: new.email,
+            password: new.password,
+            staff: false,
+        })
+        .await
+    }
+
+    async fn admin_update(mut self, changes: UserChanges) -> laravel::Result<()> {
+        update!(self {
+            name: changes.name,
+            email: changes.email
+        })
+        .await?;
+        if let Some(password) = changes.password {
+            update!(self { password: password }).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn admin_delete(self) -> laravel::Result<()> {
+        self.delete().await
+    }
+
+    fn admin_users() -> Builder<Self> {
+        Self::query()
+    }
+
+    fn admin_search(search: &str) -> Option<Condition> {
+        Some(Self::name.contains(search) | Self::email.contains(search))
+    }
+
+    fn admin_order(column: UserColumn, descending: bool) -> Option<Order> {
+        Some(match (column, descending) {
+            (UserColumn::Name, false) => Self::name.asc(),
+            (UserColumn::Name, true) => Self::name.desc(),
+            (UserColumn::Email, false) => Self::email.asc(),
+            (UserColumn::Email, true) => Self::email.desc(),
+        })
+    }
+}
+
+/// An account with the role `role`, or with none when `role` is empty. The roles and the
+/// capabilities are installed first, as `admin:install` does it.
+pub async fn account_as(name: &str, role: &str) -> laravel::Result<Account> {
+    otwdesign_admin::install().await?;
+    let account = create!(Account {
+        name: name,
+        email: format!("{}@example.test", name.to_lowercase()),
+        password: PASSWORD,
+        staff: false,
+    })
+    .await?;
+    if !role.is_empty() {
+        account.assign_role(role).await?;
+    }
+
+    Ok(account)
+}
+
+/// One account of each of WordPress's roles, named for its role.
+pub struct People {
+    pub administrator: Account,
+    pub editor: Account,
+    pub author: Account,
+    pub contributor: Account,
+    pub subscriber: Account,
+}
+
+pub async fn people() -> laravel::Result<People> {
+    Ok(People {
+        administrator: account_as("Ada", "administrator").await?,
+        editor: account_as("Eve", "editor").await?,
+        author: account_as("Art", "author").await?,
+        contributor: account_as("Cy", "contributor").await?,
+        subscriber: account_as("Sue", "subscriber").await?,
+    })
+}
+
+/// A role named `name` that holds `capabilities`, made through Spatie as an application would.
+pub async fn role_with(name: &str, capabilities: &[&str]) -> laravel::Result<()> {
+    otwdesign_admin::install().await?;
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let role = registrar.find_or_create_role(name, "web", None).await?;
+    registrar
+        .role(&role)
+        .await?
+        .give_permissions_to(capabilities.iter().copied())
+        .await
+}
+
+/// The names of the permissions the role `name` holds.
+pub async fn held_by_role(name: &str) -> laravel::Result<Vec<String>> {
+    let registrar = laravel::resolve::<PermissionRegistrar>().await?;
+    let role = registrar.find_role(name, "web", None).await?;
+    let held = registrar.role(&role).await?.permissions().await?;
+
+    Ok(held.iter().map(|permission| permission.name.clone()).collect())
+}
+
+/// The database the tests run on: SQLite in memory, or the server that
+/// `MEDIA_TEST_DATABASE_URL` names, such as `mysql://root@127.0.0.1:33961/media_tests`. On a
+/// server, the framework gives each running test a copy of that database of its own.
+pub fn database() -> (String, String) {
+    match std::env::var("MEDIA_TEST_DATABASE_URL") {
+        Ok(url) if !url.is_empty() => {
+            let connection = match url.split("://").next().unwrap_or_default() {
+                "postgresql" => "postgres",
+                scheme => scheme,
+            };
+            (connection.to_owned(), url)
+        }
+        _ => ("sqlite".to_owned(), "sqlite::memory:".to_owned()),
+    }
+}
+
+/// Which database the tests run on: `sqlite`, `postgres`, `mysql` or `mariadb`.
+pub fn driver() -> String {
+    database().0
+}
+
+/// A host with a database, its users, the admin and this package. Queued work is run where it
+/// is queued, so a test finds a picture's sizes made as soon as it is uploaded.
+pub fn bare() -> ApplicationBuilder {
+    let (connection, url) = database();
+
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", &connection)
+        .with_env("DATABASE_URL", &url)
+        .with_env("QUEUE_CONNECTION", "sync")
+        .with_migrations(migrations())
+        .refresh_database()
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<Account>>();
+        })
+        .with_providers(|providers| {
+            providers.add(otwdesign_admin::service_provider::<Account>());
+            providers.add(otwdesign_media::service_provider::<Account>());
+        })
+}
+
+pub fn create() -> Application {
+    bare().create()
+}
+
+/// The same host, with a worker's queue in the database: what is queued waits there.
+pub fn queued() -> Application {
+    bare().with_env("QUEUE_CONNECTION", "database").create()
+}
+
+/// Signs in at the admin and returns the response whose cookies carry the session.
+pub async fn enter(app: &Application, name: &str) -> TestResponse {
+    let entered = app
+        .post("/admin/login")
+        .form([
+            ("email", format!("{}@example.test", name.to_lowercase())),
+            ("password", PASSWORD.to_owned()),
+        ])
+        .await;
+    entered.assert_redirect();
+
+    entered
+}
+
+/// The asset version an Inertia client of the admin sends, read from a first visit.
+pub async fn admin_version(app: &Application) -> String {
+    let first = app.get("/admin/login").await;
+    first.assert_ok();
+    let html = first.text();
+    let start = html.find("\"version\":\"").expect("the page object carries a version") + 11;
+    let end = html[start..].find('"').unwrap() + start;
+
+    html[start..end].replace("\\/", "/")
+}
+
+/// An admin page as the Inertia client receives it, whatever its status.
+pub async fn visit(app: &Application, session: &TestResponse, path: &str) -> TestResponse {
+    let version = admin_version(app).await;
+
+    app.get(path)
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .with_cookies_from(session)
+        .await
+}
+
+/// An admin page's props.
+pub async fn page(app: &Application, session: &TestResponse, path: &str) -> Value {
+    let response = visit(app, session, path).await;
+    response.assert_ok();
+
+    response.json()["props"].clone()
+}
+
+/// Uploads one file to the library, as the upload screen does.
+pub async fn upload(app: &Application, session: &TestResponse, name: &str, bytes: &[u8]) -> TestResponse {
+    app.post("/admin/media/upload")
+        .with_cookies_from(session)
+        .attach("file", Attachment::from_data(bytes.to_vec(), name))
+        .await
+}
+
+/// Uploads a file that is taken, and answers with the key of the item it became.
+pub async fn uploaded(app: &Application, session: &TestResponse, name: &str, bytes: &[u8]) -> i64 {
+    let taken = upload(app, session, name, bytes).await;
+    assert_eq!(taken.status().as_u16(), 201, "{name}: {}", taken.text());
+
+    taken.json()["row"]["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .unwrap_or_else(|| panic!("{name}: no row in {}", taken.text()))
+}
+
+/// What a refused upload was told.
+pub fn refusal(refused: &TestResponse) -> String {
+    assert_eq!(refused.status().as_u16(), 422, "{}", refused.text());
+
+    refused.json()["error"].as_str().unwrap_or_default().to_owned()
+}
+
+/// A form's fields as the admin's page sends them: `title` goes as `values[title]`.
+pub fn form(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(key, value)| (format!("values[{key}]"), (*value).to_owned()))
+        .collect()
+}
+
+/// Saves an item through its edit screen, without saying what the form showed.
+pub async fn save(app: &Application, session: &TestResponse, id: i64, pairs: &[(&str, &str)]) -> TestResponse {
+    app.put(format!("/admin/media/{id}/edit"))
+        .with_cookies_from(session)
+        .form(form(pairs))
+        .await
+}
+
+/// Runs the bulk action `action` on the items `ids`.
+pub async fn bulk(app: &Application, session: &TestResponse, action: &str, ids: &[i64]) -> TestResponse {
+    let mut sent = vec![("action".to_owned(), action.to_owned())];
+    sent.extend(ids.iter().map(|id| ("ids[]".to_owned(), id.to_string())));
+
+    app.post("/admin/media/bulk")
+        .with_cookies_from(session)
+        .form(sent)
+        .await
+}
+
+/// What the last action said, read from the page it sent the person to.
+pub async fn notice(app: &Application, after: &TestResponse, path: &str) -> Value {
+    page(app, after, path).await["admin"]["notice"].clone()
+}
+
+/// Every file on the disk the library keeps its files on, by its path.
+pub async fn stored_files() -> Vec<String> {
+    let disk = laravel::storage::disk("public").expect("the public disk");
+    let mut found: Vec<String> = disk
+        .all_files("")
+        .map(|file| file.expect("a file's path"))
+        .collect()
+        .await;
+    found.sort();
+
+    found
+}
+
+/// What the stored file at `path` holds.
+pub async fn stored_bytes(path: &str) -> Vec<u8> {
+    let disk = laravel::storage::disk("public").expect("the public disk");
+
+    disk.get(path).await.expect("a stored file").to_vec()
+}
+
+/// How many rows a table holds.
+pub async fn rows(table: &'static str) -> u64 {
+    laravel::db::table(table).count().await.expect("a count")
+}
+
+/// The item `id` as the table has it now, or `None` when it is gone.
+pub async fn item(id: i64) -> Option<Item> {
+    Item::find(id).await.expect("an item")
+}
+
+/// The media Spatie's library holds for the item `id`.
+pub async fn media_of(id: i64) -> Option<Media> {
+    let library = laravel::resolve::<MediaLibrary>().await.expect("the media library");
+    let stored = library
+        .get_media(&ModelRef::new(otwdesign_media::OWNER, id), "*")
+        .await
+        .expect("the item's media");
+
+    stored.into_iter().next()
+}
+
+/// That nothing of an upload was kept anywhere: no item, no media, no file, no queued work.
+pub async fn assert_nothing_stored() {
+    assert_eq!(rows("media_items").await, 0, "an item was stored");
+    assert_eq!(rows("media").await, 0, "a media row was stored");
+    assert_eq!(stored_files().await, Vec::<String>::new(), "a file was stored");
+    assert_eq!(rows("jobs").await, 0, "work was queued");
+}
+
+/// The titles of a list page's rows, in the order shown.
+pub fn titles(props: &Value) -> Vec<String> {
+    props["rows"]
+        .as_array()
+        .expect("a list has rows")
+        .iter()
+        .map(|row| row["cells"]["title"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The titles of the rows shown without a way into their edit screen.
+pub fn locked(props: &Value) -> Vec<String> {
+    props["rows"]
+        .as_array()
+        .expect("a list has rows")
+        .iter()
+        .filter(|row| row["locked"] == true)
+        .map(|row| row["cells"]["title"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}

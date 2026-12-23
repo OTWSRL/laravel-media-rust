@@ -1,0 +1,39 @@
+//! One row for each file of the library, as WordPress keeps one `attachment` post for each. The
+//! library's screens search, sort and filter this table and nothing else. The file itself, and
+//! its smaller sizes, belong to Spatie's media library, in its own `media` table: each row here
+//! owns exactly one row there.
+
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create("media_items", |table| {
+            table.id();
+            table.string("title");
+            // The text that stands in for a picture where it can't be seen.
+            table.string("alt");
+            table.text("caption");
+            table.text("description");
+            // The file's name as it is stored: lowercase letters, digits, `-` and `_`, one dot
+            // and an ending from the list of types the library takes.
+            table.string("file_name").length(191);
+            table.string("mime_type").length(100);
+            // What the "All media items" filter goes by: image, audio, video, document, spreadsheet.
+            table.string("kind").length(20);
+            table.big_integer("size");
+            // A picture's width and height in pixels, as a browser draws it.
+            table.integer("width").nullable();
+            table.integer("height").nullable();
+            // The application's user who uploaded it. No foreign key: the users' table is the
+            // application's, and this package doesn't know its name when the table is made.
+            table.big_integer("uploader_id");
+            // The year and month it was uploaded in, as 202612: what "All dates" goes by.
+            table.integer("month");
+            table.timestamps();
+
+            // The counts behind the two filters are read from this index alone.
+            table.index(["month", "kind"]);
+            table.index(["uploader_id"]);
+        })
+        .await
+}
