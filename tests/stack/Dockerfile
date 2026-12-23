@@ -23,9 +23,17 @@ COPY laravel-media-rust laravel-media-rust
 WORKDIR /src/laravel-media-rust
 # The registry and the build folder are kept between builds in the builder's cache, and are in
 # no layer of the image. `--locked`: the versions are the lock file's, or the build stops.
+#
+# cargo knows what changed by the files' times, and a file copied in keeps the time it had on
+# the machine it came from, which can be older than what the kept build folder was built from:
+# a tree checked out from an older commit, or another tree altogether, would then be linked
+# from the newer one's work. So the two crates' own files are given this moment's time:
+# whenever this step runs, both are compiled from what was copied in, and only the crates they
+# depend on are reused. The kept build folder itself is left as it is.
 RUN --mount=type=cache,id=media-tests-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=media-tests-target,target=/src/laravel-media-rust/target \
-    cargo build --locked --profile stack -p media-site --no-default-features --features postgres,s3 \
+    find /src/laravel-admin-rust /src/laravel-media-rust -path /src/laravel-media-rust/target -prune -o -type f -exec touch {} + \
+    && cargo build --locked --profile stack -p media-site --no-default-features --features postgres,s3 \
     && cp target/stack/media-site /media-site
 
 FROM debian:trixie-slim
