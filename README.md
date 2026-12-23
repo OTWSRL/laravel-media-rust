@@ -625,10 +625,10 @@ network; the folder is added to it), the access key ID and the secret access key
   folder with the keys, read back with them, read once more with no key at the address browsers will load it from,
   and deleted. The form says which step failed, in its own words; nothing the service answered is shown. "Test
   connection" runs the same test for a saved bucket, and so does "Store new files here" before it chooses one.
-  The steps end within sixteen seconds together, each within five, and the removal of the test's file then has six
-  seconds of its own, also after a step was cut: a service that takes the file and answers nothing more is told
-  "took too long" by the screen, well inside the thirty seconds a request has, and its file is removed
-  (`tests/storage.rs`, against such a service).
+  The steps end within twelve seconds together, each within five, and the removal of the test's file then has six
+  seconds of its own, also after a step was cut: a service that takes the file and answers nothing more, and one
+  that answers each request after four and a half seconds, are told "took too long" by the screen, well inside the
+  thirty seconds a request has, and the test's file is removed (`tests/storage.rs`, against such services).
 - **The files have to be readable by everyone at the address they are served from**: either everyone may read the
   bucket, or its folder, or a public address in front of it serves it to everyone. A bucket that nobody may read
   without a key can't be a place in this version, and the third step says so: the library writes plain addresses

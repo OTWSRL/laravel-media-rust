@@ -119,8 +119,22 @@ pub(crate) async fn attachment_if_reachable(
     if !crate::place::reachable(&media.disk).await? || !crate::place::reachable(&media.conversions_disk).await? {
         return Ok(None);
     }
+    match attachment(library, item, media).await {
+        Ok(shown) => Ok(Some(shown)),
+        // A place whose row is there, and of which no disk can be made all the same: a row
+        // written from outside the screen may say anything. Its files are shown without their
+        // file, as those of a place that is gone, and the log says why.
+        Err(error) if crate::place::place_of(&media.disk).is_some() => {
+            tracing::warn!(
+                disk = %media.disk,
+                reason = %error,
+                "Media: no address could be written for a file kept in a storage of the Media Settings screen"
+            );
 
-    Ok(Some(attachment(library, item, media).await?))
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

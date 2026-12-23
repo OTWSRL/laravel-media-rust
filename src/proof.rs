@@ -27,7 +27,7 @@ use crate::reach::{self, Refused, Rules};
 /// How long the test's steps may take together, the looking up of names included. With the
 /// removal's own time after it, the test is over well inside the thirty seconds the framework
 /// gives a request, and the person reads this module's words and not a bare refusal.
-const STEPS: Duration = Duration::from_secs(16);
+const STEPS: Duration = Duration::from_secs(12);
 
 /// How long one attempt at a request of the test may take, in seconds, and so how long one
 /// step may: a step ends when an attempt's time is over, whatever the client would try next.
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn the_whole_test_and_its_removal_fit_the_time_a_request_has_with_room() {
         // The framework ends a request after thirty seconds.
-        assert!(STEPS + REMOVAL <= Duration::from_secs(24));
+        assert!(STEPS + REMOVAL <= Duration::from_secs(20));
         assert!(ATTEMPT < STEPS);
     }
 }

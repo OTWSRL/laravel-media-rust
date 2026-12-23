@@ -21,7 +21,10 @@ What is asked:
   and nothing of it is written over theirs.
 - With eleven places there and a twelfth being added, another place is added meanwhile: the one
   that waited is refused, and there are twelve.
-- One administrator has two changes of the places on their way, and a third is refused at once.
+- A place whose address fitted beside the others when its form was sent, and no longer fits when
+  it is written, since another place's address grew meanwhile, is refused.
+- One administrator has two changes of the places on their way, and a third is refused at once,
+  whichever change of the places it is.
 
 The store's key and secret come in MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET and the test
 accounts' password in WAITS_PASSWORD; none is printed.
@@ -238,12 +241,13 @@ def a_save_over_someone_elses_is_refused(admin):
     w.sql("delete from media_storage")
 
 
-def planted(number):
+def planted(number, served_from=""):
     """A place as another copy saved it, written into the table: a statement for it."""
     return ("insert into media_storage (kind, service, bucket, region, endpoint, path_style, folder, public_url, "
             "served_from, " + ("\"keys\"" if w.SERVER == "postgres" else "`keys`") + ", what, used, created_at, updated_at) values "
-            f"('bucket', 'other', 'planted', 'us-east-1', 'https://storage.example.com', {TRUE}, 'p{number}', '', '', "
-            f"'written by another copy', 'https://storage.example.com planted p{number}', {TRUE}, current_timestamp, current_timestamp)")
+            f"('bucket', 'other', 'planted', 'us-east-1', 'https://storage.example.com', {TRUE}, 'p{number}', '', "
+            f"'{served_from}', 'written by another copy', 'https://storage.example.com planted p{number}', {TRUE}, "
+            "current_timestamp, current_timestamp)")
 
 
 def no_more_than_twelve_places_where_it_is_written(admin):
@@ -273,6 +277,36 @@ def no_more_than_twelve_places_where_it_is_written(admin):
     w.sql("delete from media_storage")
 
 
+def a_place_that_no_longer_fits_when_it_is_written_is_refused(admin):
+    """One answer of the admin names 1,024 bytes of picture sources. Three places are there, each
+    with an address of 236 bytes; a fourth of that length fits beside them and a fifth does not.
+    The fourth is being added, and waits; another place of that length is saved meanwhile."""
+    scenario = "a place whose address no longer fits when it is written"
+    w.sql("delete from media_storage")
+    long_address = lambda number: f"https://cdn.example.com/{number}{'a' * 210}/"
+    for number in range(3):
+        w.sql(planted(number, long_address(number)))
+    first = int(w.sql("select min(id) from media_storage"))
+    folder = f"{FOLDER}/" + "b" * (200 - len(FOLDER) - 1)
+    theirs = w.Held(f"select id from media_storage where id = {first} for update", planted(3, long_address(3)))
+    answered = {}
+    thread = threading.Thread(target=lambda: answered.update(answer=add(admin, folder)), daemon=True)
+    before = w.waiting()
+    thread.start()
+    waits = w.until_waiting(before + 1, scenario)
+    theirs.release(keep=True)
+    thread.join(timeout=120)
+    w.holds(scenario, "the one that waited was answered", waits and "answer" in answered)
+    w.check(scenario, "the place that waited", place(folder), None)
+    w.holds(scenario, "it is told that its address is too long to be named beside the others",
+            "too long to be named beside the other storages" in said(admin), said(admin)[:200])
+    # The control: with three such places there and nobody else saving, the fourth fits.
+    w.sql("delete from media_storage where folder = 'p3'")
+    w.holds(scenario, "with three there and nobody else saving, the fourth is added",
+            add(admin, folder).status in (302, 303) and place(folder) is not None, said(admin)[:200])
+    w.sql("delete from media_storage")
+
+
 def one_administrator_has_two_changes_of_the_places_on_their_way(admin, second):
     scenario = "one administrator's changes of the places at once"
     w.sql("delete from media_storage")
@@ -286,9 +320,22 @@ def one_administrator_has_two_changes_of_the_places_on_their_way(admin, second):
     for thread in two:
         thread.start()
     both_wait = w.until_waiting(before + 2, scenario)
-    third = act(sessions[2], "use", ["environment"])
-    w.holds(scenario, "two are let in, and a third is refused at once, with the reason",
-            both_wait and third.status in (302, 303) and w.ANOTHER_CHANGE in said(sessions[2]), said(sessions[2])[:200])
+    w.holds(scenario, "two changes of one administrator are let in", both_wait)
+    # A third is refused at once, with the reason, whichever change of the places it is: each
+    # is counted at its own door.
+    thirds = [
+        ("a place chosen", lambda: act(sessions[2], "use", ["environment"])),
+        ("a bucket added", lambda: add(sessions[2], f"{FOLDER}/third-{uuid.uuid4().hex[:6]}")),
+        ("a bucket changed", lambda: change(sessions[2], base, f"{STORE}/{BUCKET}")),
+        ("this server's disk chosen", lambda: the_disk(sessions[2])),
+        ("a bucket removed", lambda: act(sessions[2], "remove", [base])),
+    ]
+    state = table()
+    for what, send in thirds:
+        third = send()
+        w.holds(scenario, f"{what}, as a third change, is refused at once, with the reason",
+                third.status in (302, 303) and w.ANOTHER_CHANGE in said(sessions[2]), said(sessions[2])[:200])
+    w.check(scenario, "the table after the five that were refused", table(), state)
     # Someone else's change of the places is not counted with theirs: it waits for the row.
     theirs = {}
     other = threading.Thread(target=lambda: theirs.update(answer=act(second, "use", ["environment"])), daemon=True)
@@ -315,6 +362,7 @@ def main():
         second = a_change_that_waited_is_refused_once_its_sender_lost_the_right(admin, second)
         a_save_over_someone_elses_is_refused(admin)
         no_more_than_twelve_places_where_it_is_written(admin)
+        a_place_that_no_longer_fits_when_it_is_written_is_refused(admin)
         one_administrator_has_two_changes_of_the_places_on_their_way(admin, second)
     finally:
         w.role_of(SECOND, w.sign_in(ADMIN), "editor")

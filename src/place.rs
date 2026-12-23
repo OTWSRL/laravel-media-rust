@@ -441,13 +441,19 @@ pub(crate) async fn held() -> laravel::Result<Places> {
 
 /// Whether a file recorded on the disk named `name` has an address a page can show: always,
 /// for a disk that is no place of the screen's; for a place, when the table holds it as a
-/// bucket. A file whose place is gone is shown without its file, and takes no page with it.
+/// bucket whose address is one the rules take. A file whose place is gone, or is written as
+/// the screen would not have saved it, is shown without its file, and takes no page with it.
 pub(crate) async fn reachable(name: &str) -> laravel::Result<bool> {
     let Some(key) = pinned_key(name) else {
         return Ok(true);
     };
+    let rules = Rules::of_application();
 
-    Ok(places().await?.find(key).is_some_and(Place::is_bucket))
+    // A bucket whose address the rules take as it is written: an address is written for no other.
+    Ok(places()
+        .await?
+        .find(key)
+        .is_some_and(|place| place.is_bucket() && place.as_bucket().connects_to(&rules).is_ok()))
 }
 
 /// The key of the place a file recorded on the disk named `name` lies in, when it is one of
@@ -629,17 +635,12 @@ pub(crate) async fn remove_files(media: &Media) -> laravel::Result<()> {
     files.sort();
     files.dedup();
     for (disk, path) in files {
-        if let Some(key) = pinned_key(disk) {
-            // A place the table no longer holds: nothing here can reach the file. The deletion
-            // that found it so has said it, to the person and in the log.
-            if places().await?.removal_from(key, &Rules::of_application()) == Removal::Gone {
-                continue;
-            }
-            if let Err(why) = usable(key).await? {
-                return Err(laravel::Error::msg(format!(
-                    "the files of a deleted item are left in the storage `{disk}`, which is not connected to: {why:?}"
-                )));
-            }
+        if let Some(key) = pinned_key(disk)
+            && let Err(why) = usable(key).await?
+        {
+            return Err(laravel::Error::msg(format!(
+                "the files of a deleted item are left in the storage `{disk}`, which is not connected to: {why:?}"
+            )));
         }
         let resolved = resolved(disk, &theirs).await?;
         let path = match &resolved.prefix {
