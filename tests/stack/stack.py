@@ -111,6 +111,45 @@ def files_in(container, folder="/tmp"):
     return [line for line in done.stdout.splitlines() if line.strip()]
 
 
+def kilobytes_in(container, folder="/tmp"):
+    """How much a container's folder holds, in kilobytes, as its file system counts it. A list of
+    the files there would miss what matters: nginx takes a body's file out of the folder the
+    moment it has made it, and goes on writing to it. The file system counts it all the same."""
+    done = docker("exec", container, "df", "-k", folder)
+    return int(done.stdout.splitlines()[-1].split()[2])
+
+
+def kept_over(container, before, seconds=5):
+    """How many kilobytes more than `before` a container's /tmp holds, once it has had a moment
+    to let go of a request that was just answered."""
+    deadline = time.time() + seconds
+    while True:
+        over = kilobytes_in(container) - before
+        if over <= 0 or time.time() > deadline:
+            return over
+        time.sleep(0.2)
+
+
+def half_sent(path, headers, body, look):
+    """Sends the first half of a request's body, waits a second, calls `look`, sends the rest,
+    and answers with what `look` said and the status."""
+    connection = http.client.HTTPConnection("127.0.0.1", 8961, timeout=120)
+    try:
+        connection.putrequest("POST", path)
+        for key, value in dict(headers, **{"Content-Length": str(len(body))}).items():
+            connection.putheader(key, value)
+        connection.endheaders()
+        half = len(body) // 2
+        connection.send(body[:half])
+        time.sleep(1)
+        seen = look()
+        connection.send(body[half:])
+        taken = connection.getresponse()
+        return seen, Answer(taken.status, taken.headers, taken.read())
+    finally:
+        connection.close()
+
+
 class Answer:
     def __init__(self, status, headers, body):
         self.status = status
@@ -567,7 +606,8 @@ def refused_uploads_take_no_copy_out():
     holds(scenario, "a visitor asked many times meanwhile", sum(answers.values()) >= 100, str(answers))
     check(scenario, "what a visitor was answered while strangers sent refused uploads", answers, {200: answers.get(200, 0)})
     for container in containers("web"):
-        check(scenario, "a web copy's temporary folder afterwards", files_in(container), [])
+        check(scenario, "a web copy's temporary folder afterwards: its files, and its kilobytes",
+              (files_in(container), kept_over(container, 0)), ([], 0))
     check(scenario, "items the strangers left", sql("select count(*) from media_items where title like 'flood%'"), "0")
 
 
@@ -577,6 +617,7 @@ def the_load_balancer_keeps_nothing_it_does_not_hand_on():
     on as it arrives."""
     scenario = "the load balancer"
     proxy = containers("proxy")[0]
+    before = kilobytes_in(proxy)
     host = {"Content-Type": "application/x-www-form-urlencoded"}
     ten = b"a=" + b"b" * (10 * 1024 * 1024)
     pieces = [b"c" * 65536] * 160
@@ -585,11 +626,12 @@ def the_load_balancer_keeps_nothing_it_does_not_hand_on():
         status, headers = raw("POST", path, host, ten)
         check(scenario, f"10 MB sent to {path}, its length said", status, 413)
         holds(scenario, f"{path}: refused by the load balancer itself", "Server" in headers and "nginx" in headers.get("Server", ""), str(headers))
-        check(scenario, f"{path}: what the load balancer holds afterwards", files_in(proxy), [])
+        check(scenario, f"{path}: what the load balancer holds afterwards, in kilobytes over before", kept_over(proxy, before), 0)
         # The same with no length said: it is refused once more than the limit has arrived.
         status, headers = raw("POST", path, host, chunks=pieces)
         check(scenario, f"10 MB sent to {path} in pieces, no length said", status, 413)
-        check(scenario, f"{path}, in pieces: what the load balancer holds afterwards", files_in(proxy), [])
+        check(scenario, f"{path}, in pieces: what the load balancer holds afterwards, in kilobytes over before",
+              kept_over(proxy, before), 0)
     # A form the size of the admin's own is taken there.
     status, _ = raw("POST", "/admin/login", host, b"email=nobody%40example.test&password=" + b"x" * 2000)
     holds(scenario, "a form of two kilobytes is handed on", status not in (413, 502), str(status))
@@ -598,9 +640,10 @@ def the_load_balancer_keeps_nothing_it_does_not_hand_on():
     body, kind = multipart("stranger.pdf", b"%PDF-1.4\n" + b"\n" * (10 * 1024 * 1024))
     status, headers = raw("POST", "/admin/media/upload", {"Content-Type": kind}, body)
     holds(scenario, "a stranger's upload is refused", status != 201 and status != 413, str(status))
-    check(scenario, "what the load balancer holds after a stranger's upload", files_in(proxy), [])
+    check(scenario, "what the load balancer holds after a stranger's upload, in kilobytes over before", kept_over(proxy, before), 0)
     for container in containers("web"):
-        check(scenario, "what a web copy holds after a stranger's upload", files_in(container), [])
+        check(scenario, "what a web copy holds after a stranger's upload: its files, and its kilobytes",
+              (files_in(container), kept_over(container, 0)), ([], 0))
 
 
 def the_load_balancer_names_no_copy():
@@ -629,31 +672,30 @@ def a_file_as_large_as_the_library_takes_goes_through(art):
     scenario = "a large file"
     proxy = containers("proxy")[0]
     sent = b"%PDF-1.4\n" + b"\n" * (9 * 1024 * 1024) + b"%%EOF\n"
-    # Sent in two halves, with a look at the load balancer between them: an upload is handed on
-    # as it arrives, so while it is on its way the load balancer holds no file of it.
+    before = kilobytes_in(proxy)
+    # The look itself is tried first, on a form the load balancer does keep while it arrives
+    # (48 kB, at the address for signing in): it sees the half that has arrived.
+    seen, _ = half_sent("/admin/login", {"Content-Type": "application/x-www-form-urlencoded"}, b"a=" + b"b" * 48000,
+                        lambda: kilobytes_in(proxy) - before)
+    holds(scenario, "a form on its way is seen in what the load balancer holds", seen >= 8, f"{seen} kB")
+    check(scenario, "what the load balancer holds when that form has been answered, in kilobytes over before",
+          kept_over(proxy, before), 0)
+    # The upload, sent in two halves, with the same look between them: it is handed on as it
+    # arrives, so while it is on its way the load balancer holds nothing of it.
     body, kind = multipart("Nine Megabytes.pdf", sent)
-    connection = http.client.HTTPConnection("127.0.0.1", 8961, timeout=120)
-    connection.putrequest("POST", "/admin/media/upload")
-    for key, value in {"Content-Type": kind, "Content-Length": str(len(body)), "Accept": "application/json",
-                       "Origin": BASE, "Sec-Fetch-Site": "same-origin",
-                       "Cookie": "; ".join(f"{cookie.name}={cookie.value}" for cookie in art.jar)}.items():
-        connection.putheader(key, value)
-    connection.endheaders()
-    half = len(body) // 2
-    connection.send(body[:half])
-    time.sleep(1)
-    check(scenario, "what the load balancer holds while an upload is on its way", files_in(proxy), [])
-    connection.send(body[half:])
-    taken = connection.getresponse()
-    answer = Answer(taken.status, taken.headers, taken.read())
-    connection.close()
+    seen, answer = half_sent("/admin/media/upload",
+                             {"Content-Type": kind, "Accept": "application/json", "Origin": BASE, "Sec-Fetch-Site": "same-origin",
+                              "Cookie": "; ".join(f"{cookie.name}={cookie.value}" for cookie in art.jar)}, body,
+                             lambda: kilobytes_in(proxy) - before)
+    holds(scenario, "the load balancer holds nothing of an upload that is on its way", seen <= 64, f"{seen} kB of {len(body) // 2048} sent")
     check(scenario, "an author's upload of 9 MB through the load balancer", answer.status, 201)
     if answer.status == 201:
         status, kind, body = fetched(answer.json()["row"]["file"]["url"])
         check(scenario, "the file, fetched from the store", (status, kind, len(body)), (200, "application/pdf", len(sent)))
-    check(scenario, "what the load balancer holds afterwards", files_in(containers("proxy")[0]), [])
+    check(scenario, "what the load balancer holds afterwards, in kilobytes over before", kept_over(proxy, before), 0)
     for container in containers("web"):
-        check(scenario, "what a web copy holds afterwards", files_in(container), [])
+        check(scenario, "what a web copy holds afterwards: its files, and its kilobytes",
+              (files_in(container), kept_over(container, 0)), ([], 0))
 
 
 def clients_of_refused_sign_ins():
