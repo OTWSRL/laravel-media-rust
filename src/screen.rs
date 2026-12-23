@@ -12,7 +12,7 @@ use laravel::prelude::Request;
 use laravel::time::Timestamp;
 use otwdesign_admin::{
     Action, AdminUser, Attachment, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, Resource,
-    Row, Uploads, Values,
+    Row, UploadPlace, Uploads, Values,
 };
 use spatie_medialibrary::{ExactFileRemover, FileRemover, Media, MediaLibrary, MediaRecord, ModelRef};
 
@@ -535,8 +535,13 @@ impl<U: AdminUser> Resource for Library<U> {
             }
         };
         let file = file.clone();
+        // The upload's place among the uploads on their way, which the admin counts. The task
+        // below holds the file after the request is over, when its sender has hung up: it
+        // takes the place with it, so the file it still holds is still counted.
+        let place = UploadPlace::of(request);
 
         actor::to_the_end(async move {
+            let _place = place;
             let _turn = turn;
             // What the transaction wrote, kept beside its answer: when it has committed and
             // work that follows a commit then fails, the answer is that failure alone.

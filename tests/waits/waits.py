@@ -11,6 +11,9 @@ What is asked:
   taken away, a new password, a right over other people's files taken from their role, the right
   to enter the admin taken from their role, signing out, every session of theirs ended. Beside
   each a control that waited the same way and went through.
+- An upload whose sender hangs up keeps its place among the uploads on their way until it is done.
+- One person's changes, all at once and against each other, while a manager saves that person:
+  every one is answered, and a change the server ended to break a deadlock is run again.
 - A size that a worker writes while its file is being deleted is not left in the store.
 
 The test accounts' password comes in WAITS_PASSWORD, made up by the script. It is never printed.
@@ -19,6 +22,7 @@ It exits 1 if any check failed, and says which.
 import http.cookiejar
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -154,8 +158,10 @@ def client():
             return None
 
     jar = http.cookiejar.CookieJar()
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar),
-                                       NoRedirect)
+    session = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar),
+                                          NoRedirect)
+    session.jar = jar
+    return session
 
 
 def send(session, request, timeout=120):
@@ -184,14 +190,32 @@ def call(session, method, path, form=None, inertia=False):
     return send(session, request)
 
 
-def upload(session, name, content):
+def multipart(name, content):
     boundary = uuid.uuid4().hex
     body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
             f"Content-Type: application/octet-stream\r\n\r\n").encode() + content + f"\r\n--{boundary}--\r\n".encode()
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def upload(session, name, content, timeout=120):
+    body, kind = multipart(name, content)
     request = urllib.request.Request(BASE + "/admin/media/upload", data=body, method="POST")
-    request.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    request.add_header("Content-Type", kind)
     request.add_header("Accept", "application/json")
-    return send(session, request)
+    return send(session, request, timeout=timeout)
+
+
+def sent_and_hung_up(session, name, content):
+    """Sends an upload whole and answers with its connection, still open: the sender has not
+    read an answer, and hangs up when the connection is closed."""
+    body, kind = multipart(name, content)
+    cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in session.jar)
+    head = (f"POST /admin/media/upload HTTP/1.1\r\nHost: 127.0.0.1:8963\r\nContent-Type: {kind}\r\n"
+            f"Content-Length: {len(body)}\r\nAccept: application/json\r\nOrigin: {BASE}\r\n"
+            f"Sec-Fetch-Site: same-origin\r\nCookie: {cookies}\r\n\r\n").encode()
+    connection = socket.create_connection(("127.0.0.1", 8963), timeout=30)
+    connection.sendall(head + body)
+    return connection
 
 
 def sign_in(email, password=None):
@@ -439,6 +463,164 @@ def uploads_that_wait_for_their_turn(admin):
             check(scenario, "items the fifth left", stored, "1")
 
 
+def an_upload_whose_sender_hung_up_keeps_its_place_until_it_is_done():
+    """A person has two places among the uploads on their way. An upload is run to its end
+    whatever becomes of its sender, so it holds its file after the sender has hung up: its
+    place goes with it. Here writes to the library's table are held, an author's upload arrives
+    whole and waits there, and its sender hangs up. The author's next upload takes their
+    second place, and a third finds none. When the first has ended, both places are back."""
+    scenario = "an upload whose sender hung up"
+    author = "author@example.test"
+    arts = sign_in(author)
+    mark = uuid.uuid4().hex[:6]
+    held = hold_writes_to("media_items")
+    before = waiting()
+    answers = {}
+    second = None
+    try:
+        gone = sent_and_hung_up(arts, f"Hung up {mark}.pdf", PDF)
+        waits = until_waiting(before + 1, "an upload that waits to write its row")
+        gone.close()
+        # The site learns that the sender is gone when it next looks at the connection.
+        time.sleep(2)
+        second = threading.Thread(target=lambda: answers.update(second=upload(arts, f"Second {mark}.pdf", PDF)), daemon=True)
+        second.start()
+        waits = until_waiting(before + 2, "the same person's second upload, behind the first") and waits
+        if waits:
+            try:
+                answers["third"] = upload(arts, f"Third {mark}.pdf", PDF, timeout=10)
+            except OSError as error:
+                answers["third"] = type(error).__name__
+    finally:
+        held.release()
+        if second:
+            second.join(timeout=120)
+    third = answers.get("third")
+    check(scenario, "the third upload, while the first still holds its file",
+          third.status if hasattr(third, "status") else third, 429)
+    if hasattr(third, "status") and third.status == 429:
+        check(scenario, "when the third is told to come back", third.headers.get("Retry-After"), "1")
+    holds(scenario, "the second upload was taken", "second" in answers and answers["second"].status == 201,
+          str(answers.get("second") and answers["second"].status))
+    # The first was read whole, so it is stored, though nobody waited for its answer.
+    deadline = time.time() + 30
+    while time.time() < deadline and sql(f"select count(*) from media_items where title = 'Hung up {mark}'") != "1":
+        time.sleep(0.2)
+    check(scenario, "the upload whose sender hung up", sql(f"select count(*) from media_items where title = 'Hung up {mark}'"), "1")
+    check(scenario, "what the third left", sql(f"select count(*) from media_items where title = 'Third {mark}'"), "0")
+    # Both places are back: two more uploads of theirs wait together, and both are taken.
+    held = hold_writes_to("media_items")
+    before = waiting()
+    after = {}
+    two = [threading.Thread(target=lambda n=number: after.update({n: upload(arts, f"After {mark} {n}.pdf", PDF)}), daemon=True)
+           for number in range(2)]
+    try:
+        time.sleep(1)
+        for thread in two:
+            thread.start()
+        until_waiting(before + 2, "two uploads of the same person, once the places are back")
+    finally:
+        held.release()
+        for thread in two:
+            thread.join(timeout=120)
+    check(scenario, "two uploads afterwards", sorted(answer.status for answer in after.values()), [201, 201])
+
+
+# How each server is asked how many deadlocks it has ended since it started.
+DEADLOCKS = {
+    "postgres": f"select deadlocks from pg_stat_database where datname = '{DATABASE}'",
+    "mysql": "select count from information_schema.innodb_metrics where name = 'lock_deadlocks'",
+    "mariadb": "select variable_value from information_schema.global_status where variable_name = 'INNODB_DEADLOCKS'",
+}[SERVER]
+
+
+def changes_at_once_are_each_answered(admin):
+    """One person's changes, all at once and against each other, while a manager saves that
+    person on the Users screen: two uploads, two saves of one file, two deletions that name
+    the same file, the newest file and files that aren't there. Each change holds the rows it
+    changes and then the person's own row, a deletion holds Spatie's rows between the two, and
+    an upload writes next to what a deletion holds. Where the server ends one of them to break
+    a deadlock, the change is run again: every request is answered, and none with an error."""
+    scenario = "changes at once"
+    author = "author@example.test"
+    arts = [sign_in(author) for _ in range(6)]
+    person = user(author)
+    ended_before = int(sql(DEADLOCKS) or 0)
+    statuses = {"upload": {}, "save": {}, "delete": {}, "manager": {}}
+    unanswered = []
+    newest = [uploaded(arts[0], f"At once first {n}.pdf") for n in range(3)]
+    for turn in range(12):
+        kept, both, newer = newest
+        go = threading.Barrier(7)
+
+        def run(kind, request):
+            try:
+                go.wait(timeout=30)
+                answer = request()
+                statuses[kind][answer.status] = statuses[kind].get(answer.status, 0) + 1
+                return answer
+            except Exception as error:  # a reset connection or a time-out is no answer
+                unanswered.append(f"{kind}: {type(error).__name__}")
+                return None
+
+        taken = []
+
+        def one(kind, request):
+            answer = run(kind, request)
+            if kind == "upload" and answer is not None and answer.status == 201:
+                taken.append(int(answer.json()["row"]["id"]))
+
+        requests = [
+            ("upload", lambda: upload(arts[0], f"At once {turn} a.pdf", PDF)),
+            ("upload", lambda: upload(arts[1], f"At once {turn} b.png", png(40, 30))),
+            ("save", lambda: call(arts[2], "PUT", f"/admin/media/{kept}/edit", [("values[title]", f"Saved {turn} a")])),
+            ("save", lambda: call(arts[3], "PUT", f"/admin/media/{kept}/edit", [("values[title]", f"Saved {turn} b")])),
+            ("delete", lambda: call(arts[4], "POST", "/admin/media/bulk",
+                                    [("action", "delete"), ("ids[]", both), ("ids[]", newer), ("ids[]", 900000000 + turn)])),
+            ("delete", lambda: call(arts[5], "POST", "/admin/media/bulk",
+                                    [("action", "delete"), ("ids[]", both), ("ids[]", 800000000 + turn)])),
+        ]
+        threads = [threading.Thread(target=one, args=(kind, request), daemon=True) for kind, request in requests]
+
+        def manager():
+            try:
+                go.wait(timeout=30)
+                saved_by_the_form(admin, f"/admin/users/{person}/edit", {"name": f"Art Author {turn}", "password": ""})
+                statuses["manager"][302] = statuses["manager"].get(302, 0) + 1
+            except Exception as error:
+                unanswered.append(f"manager: {type(error).__name__}: {str(error)[:80]}")
+
+        threads.append(threading.Thread(target=manager, daemon=True))
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=120)
+        holds(scenario, f"turn {turn}: both uploads were taken", len(taken) == 2, str(statuses["upload"]))
+        check(scenario, f"turn {turn}: the files both deletions named", (item(both), item(newer)), (None, None))
+        holds(scenario, f"turn {turn}: the file that was saved twice has one of the two titles",
+              item(kept) in (f"Saved {turn} a", f"Saved {turn} b"), str(item(kept)))
+        if len(taken) != 2:
+            break
+        newest = [kept] + taken
+    check(scenario, "requests that got no answer", unanswered, [])
+    check(scenario, "what the uploads were answered", statuses["upload"], {201: 24})
+    holds(scenario, "every save and every deletion went through",
+          set(statuses["save"]) | set(statuses["delete"]) <= {302, 303}
+          and sum(statuses["save"].values()) == 24 and sum(statuses["delete"].values()) == 24,
+          f"saves {statuses['save']}, deletions {statuses['delete']}")
+    check(scenario, "the manager's saves of the person", statuses["manager"], {302: 12})
+    # An item and its file's record are written and deleted together, whatever was run again.
+    as_text = "cast(id as text)" if SERVER == "postgres" else "cast(id as char(20))"
+    check(scenario, "items without a record of their file, and records without an item",
+          (sql(f"select count(*) from media_items where {as_text} not in (select owner_id from media "
+               "where owner_kind = 'media_item')"),
+           sql("select count(*) from media where owner_kind = 'media_item' and owner_id not in "
+               f"(select {as_text} from media_items)")), ("0", "0"))
+    saved_by_the_form(admin, f"/admin/users/{person}/edit", {"name": "Art Author", "password": ""})
+    print(f"Changes at once on {SERVER}: the server ended {int(sql(DEADLOCKS) or 0) - ended_before} deadlocks, and each "
+          f"change it ended was run again.")
+
+
 def worker(*arguments):
     """Runs the site's queue worker as a program of its own, as a deployment does."""
     environment = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
@@ -501,6 +683,8 @@ def main():
     a_save_and_a_delete_that_waited_are_refused_once_the_person_changed(admin)
     an_editor_who_lost_a_right_over_others_files_is_refused(admin)
     uploads_that_wait_for_their_turn(admin)
+    an_upload_whose_sender_hung_up_keeps_its_place_until_it_is_done()
+    changes_at_once_are_each_answered(admin)
     a_size_written_while_its_file_is_deleted_is_not_left_in_the_store()
 
     if wrong:

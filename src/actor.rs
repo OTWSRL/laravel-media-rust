@@ -118,16 +118,55 @@ pub(crate) async fn names<U: AdminUser>(ids: &[i64]) -> laravel::Result<BTreeMap
 }
 
 /// How many times a change is tried before the database's refusal to go on is the answer.
-const ATTEMPTS: u32 = 3;
+const ATTEMPTS: u32 = 5;
+
+/// Whether the database ended a change so that it may be run again: to break a deadlock, for a
+/// serialization failure, or for a lock it could not get. They are the answers the framework's
+/// own transactions run again for, by the same numbers.
+///
+/// The framework knows them when they are the error itself. A statement that Spatie's library
+/// sent comes back inside Spatie's own error, so the causes are looked through here. A change
+/// that has committed is never run again, whatever went wrong after it: it would be made twice.
+fn may_be_run_again(error: &laravel::Error) -> bool {
+    const AGAIN: [u16; 3] = [1020, 1205, 1213];
+
+    if error.downcast_ref::<db::AfterCommitError>().is_some() {
+        return false;
+    }
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<db::DatabaseError>(),
+            Some(db::DatabaseError::Database(ended))
+                if matches!(
+                    ended.kind,
+                    db::ErrorKind::Deadlock | db::ErrorKind::SerializationFailure | db::ErrorKind::Busy | db::ErrorKind::Locked
+                ) || ended.mysql_errno.is_some_and(|number| AGAIN.contains(&number))
+        )
+    })
+}
 
 /// Runs a change in a transaction of its own, and runs it again from the start when the
 /// database ends it to break a deadlock. Tried again, it reads everything that decides it
 /// again: the items, and who is asking.
+///
+/// One person's changes can meet in a deadlock on MySQL and MariaDB: each holds the rows it
+/// changes and then the person's own row, a deletion holds Spatie's rows before that, and an
+/// upload writes its rows after it, next to rows a deletion may hold (`tests/waits/waits.py`
+/// runs them against each other).
 pub(crate) async fn change<T, F>(change: F) -> laravel::Result<T>
 where
     F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
 {
-    db::transaction_with_attempts(ATTEMPTS, change).await
+    for attempt in 1..ATTEMPTS {
+        match db::transaction(change.clone()).await {
+            Err(error) if may_be_run_again(&error) => {
+                tracing::debug!(attempt, reason = %error, "Media: a change was ended by the database and is run again");
+            }
+            answer => return answer,
+        }
+    }
+
+    db::transaction(change).await
 }
 
 /// Runs a change to its end, whatever becomes of the request that asked for it.
@@ -146,5 +185,26 @@ where
         Err(stopped) => Err(laravel::Error::msg(format!(
             "a change to the library stopped before its end: {stopped}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What ends a change for good. That a deadlock is run again, one met inside Spatie's
+    /// library too, is asked of the three servers (`tests/waits/waits.py`): the framework lets
+    /// nothing else make a server's own error.
+    #[test]
+    fn a_change_is_not_run_again_for_what_is_its_answer() {
+        for answer in [
+            laravel::Error::from(spatie_medialibrary::Error::Invalid("a file".into())),
+            laravel::Error::from(spatie_medialibrary::Error::NotFound(7)),
+            laravel::Error::from(std::io::Error::other("the store didn't answer")),
+            laravel::Error::from(db::DatabaseError::PoolTimedOut),
+            laravel::Error::msg("anything"),
+        ] {
+            assert!(!may_be_run_again(&answer), "{answer}");
+        }
     }
 }
