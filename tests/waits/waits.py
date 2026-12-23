@@ -15,6 +15,8 @@ What is asked:
 - One person's changes, all at once and against each other, while a manager saves that person:
   every one is answered, and a change the server ended to break a deadlock is run again.
 - A size that a worker writes while its file is being deleted is not left in the store.
+- Spatie's own command for clearing media, run as a program, takes the library's items with
+  their media.
 
 The test accounts' password comes in WAITS_PASSWORD, made up by the script. It is never printed.
 It exits 1 if any check failed, and says which.
@@ -707,6 +709,33 @@ def a_size_written_while_its_file_is_deleted_is_not_left_in_the_store():
     check(scenario, "what the store still holds of the deleted picture", files_of(media), [])
 
 
+def spaties_own_command_takes_the_items_with_their_media():
+    """Spatie's console command for clearing media, run as a program against the library's
+    items, as whoever runs a site might: it deletes their media, and each item goes with its
+    media in the same transaction. It is the last thing here: it empties the library."""
+    scenario = "Spatie's clear command"
+    arts = sign_in("author@example.test")
+    uploaded(arts, "Cleared one.pdf")
+    uploaded(arts, "Cleared two.png", png(40, 30))
+    holds(scenario, "the library has items", int(sql("select count(*) from media_items")) >= 2)
+    environment = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    done = subprocess.run([SITE, "media-library:clear", "media_item", "--force"], cwd=FOLDER, env=environment,
+                          capture_output=True, text=True, timeout=300)
+    check(scenario, "how the command ended", (done.returncode, done.stderr.strip()[-200:] if done.returncode else ""), (0, ""))
+    check(scenario, "items left, and records of their files left",
+          (sql("select count(*) from media_items"), sql("select count(*) from media where owner_kind = 'media_item'")), ("0", "0"))
+    listed = call(arts, "GET", "/admin/media/pick")
+    check(scenario, "what the library lists afterwards", (listed.status, listed.json().get("rows") if listed.status == 200 else None),
+          (200, []))
+    rest = worker("--queue=media,media-sizes,default", "--stop-when-empty")
+    rest.wait(timeout=300)
+    check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
+    left = []
+    for root, _, names in os.walk(os.path.join(FOLDER, "storage", "app", "public")):
+        left += [os.path.join(root, name) for name in names]
+    check(scenario, "files left in the store", len(left), 0)
+
+
 def main():
     admin = sign_in("admin@example.test")
     a_save_and_a_delete_that_only_waited_go_through()
@@ -716,6 +745,7 @@ def main():
     an_upload_whose_sender_hung_up_keeps_its_place_until_it_is_done()
     changes_at_once_are_each_answered(admin)
     a_size_written_while_its_file_is_deleted_is_not_left_in_the_store()
+    spaties_own_command_takes_the_items_with_their_media()
 
     if wrong:
         print(f"\n{len(wrong)} of {checked} checks failed on {SERVER}:")

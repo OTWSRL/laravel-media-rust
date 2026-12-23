@@ -26,8 +26,11 @@ tokio::task_local! {
 }
 
 /// Runs `deleting`, in which the library deletes the media of items it removes itself.
+///
+/// What it runs is put on the heap: Spatie's deletion is a deep chain of calls, and kept on
+/// the stack beside this mark it ran a program built without optimisation out of stack.
 pub(crate) async fn by_the_library<T>(deleting: impl Future<Output = T>) -> T {
-    THE_LIBRARY_IS_DELETING.scope((), deleting).await
+    THE_LIBRARY_IS_DELETING.scope((), Box::pin(deleting)).await
 }
 
 /// The item whose media was deleted, when the media was an item's: its key.
@@ -51,7 +54,9 @@ pub(crate) async fn the_item_goes_too(event: Event<MediaEvent>) -> laravel::Resu
     if THE_LIBRARY_IS_DELETING.try_with(|()| ()).is_ok() {
         return Ok(());
     }
-    Item::query().filter(Item::id.eq(id)).delete().await?;
+    // On the heap, for the same reason as in `by_the_library`: this runs deep inside Spatie's
+    // own deletion.
+    Box::pin(Item::query().filter(Item::id.eq(id)).delete()).await?;
     tracing::info!(item = %id, media = %event.media.id, "Media: an item was removed with its media, which was deleted outside the library's screen");
 
     Ok(())
