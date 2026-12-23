@@ -9,3 +9,10 @@
 
 # The test of changes that wait runs the application in a folder of its own.
 /tests/waits/.run
+
+# The lock of a whole ./test-all.sh run, and of a run that takes one over.
+/tests/.test-all.lock
+/tests/.test-all.lock.taking
+
+# The test of a slow store runs the application in a folder of its own.
+/tests/waits/.run-slow
