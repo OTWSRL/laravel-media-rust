@@ -1,18 +1,102 @@
 //! The worker's part, with the queue in the database as an application of several copies has
-//! it: an upload leaves work there and resizes nothing, the worker makes the sizes, and a
-//! deleted file's own files go when the worker has had its turn.
+//! it: an upload leaves work there and resizes nothing, the worker makes the sizes on a queue
+//! of their own, and a deleted file's own files go with the worker's next job, whatever else
+//! waits.
 
 mod common;
+
+use std::fmt::{Debug, Write};
+use std::sync::{Mutex, Once};
 
 use common::files;
 use common::*;
 use laravel::testing::prelude::*;
+use spatie_medialibrary::{Conversion, ImageProcessor};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
 
-/// Lets a worker take everything that is queued for the library, and stop.
+/// Lets a worker take everything that is queued for the library, as the README says to start
+/// one, and stop.
 async fn work(app: &Application) {
-    app.command("queue:work --queue=media --stop-when-empty --sleep=0")
+    app.command("queue:work --queue=media,media-sizes,default --stop-when-empty --sleep=0")
         .await
         .assert_successful();
+}
+
+/// The queue each waiting job is on, oldest first.
+async fn waiting() -> Vec<String> {
+    laravel::db::table("jobs")
+        .order_by("id")
+        .pluck("queue")
+        .await
+        .expect("the jobs")
+}
+
+/// Every warning the package logged, as `field=value` pairs.
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Keeps the package's warnings, for the whole test binary: a job runs on whichever thread
+/// takes it.
+struct Kept;
+
+struct Line<'a>(&'a mut String);
+
+impl Visit for Line<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl Subscriber for Kept {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event()
+            && metadata.target().starts_with("otwdesign_media")
+            && *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut line = String::new();
+        event.record(&mut Line(&mut line));
+        WARNINGS.lock().unwrap().push(line);
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+/// One test at a time reads the warnings: each has a database of its own, where the first
+/// media has the key 1.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Starts keeping the warnings, with none kept so far, for as long as what it returns is held.
+async fn keep_the_warnings() -> tokio::sync::MutexGuard<'static, ()> {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| tracing::subscriber::set_global_default(Kept).expect("no other log is installed"));
+    let held = ONE_AT_A_TIME.lock().await;
+    WARNINGS.lock().unwrap().clear();
+
+    held
+}
+
+/// The warnings logged so far that are about the media `id` and say `what`.
+fn warned(id: i64, what: &str) -> Vec<String> {
+    WARNINGS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains(&format!("media={id} ")) && line.contains(what))
+        .cloned()
+        .collect()
 }
 
 #[laravel::test(app = queued)]
@@ -27,8 +111,7 @@ async fn an_upload_leaves_the_resizing_in_the_queue_and_a_worker_does_it(app: Ap
     assert_eq!(rows("jobs").await, 3);
     assert_eq!(stored_files().await, std::slice::from_ref(&media.original_path));
     assert!(media.generated_conversions.is_empty());
-    let queues: Vec<String> = laravel::db::table("jobs").pluck("queue").await?;
-    assert!(queues.iter().all(|queue| queue == "media"), "{queues:?}");
+    assert_eq!(waiting().await, ["media-sizes"; 3]);
     // The library shows the picture meanwhile, with no smaller size to offer.
     let before = page(&app, &arts, "/admin/media").await;
     assert_eq!(before["rows"][0]["file"]["sizes"], serde_json::json!([]));
@@ -73,7 +156,7 @@ async fn a_deleted_files_own_files_go_with_the_workers_next_turn(app: Applicatio
     bulk(&app, &arts, "delete", &[id]).await.assert_redirect();
     // The rows are gone at once. The files are the worker's to remove, and one job says which.
     assert!(item(id).await.is_none() && media_of(id).await.is_none());
-    assert_eq!(rows("jobs").await, 1);
+    assert_eq!(waiting().await, ["media"]);
     assert_eq!(stored_files().await.len(), 6);
 
     work(&app).await;
@@ -107,6 +190,208 @@ async fn a_file_deleted_before_its_sizes_are_made_leaves_nothing_behind(app: App
     assert_eq!(rows("failed_jobs").await, 0);
     assert_eq!(rows("media").await, 0);
     assert_eq!(stored_files().await, Vec::<String>::new());
+
+    Ok(())
+}
+
+/// One person's pictures wait on the queue of the sizes. A file someone deletes meanwhile is
+/// gone from the store with the worker's very next job: its removal waits on another queue,
+/// which the worker takes first.
+#[laravel::test(app = queued)]
+async fn a_deleted_files_removal_is_the_workers_next_job_however_many_sizes_wait(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    people().await?;
+    let arts = enter(&app, "Art").await;
+    let eves = enter(&app, "Eve").await;
+    let doomed = uploaded(&app, &eves, "doomed.pdf", &files::pdf()).await;
+    let path = media_of(doomed).await.expect("the media").original_path;
+    // Forty sizes wait: an author's twenty pictures, of two sizes each.
+    let picture = files::png(320, 200);
+    for number in 0..20 {
+        uploaded(&app, &arts, &format!("mine-{number}.png"), &picture).await;
+    }
+    assert_eq!(rows("jobs").await, 40);
+
+    bulk(&app, &eves, "delete", &[doomed]).await.assert_redirect();
+    assert!(item(doomed).await.is_none());
+    assert!(
+        stored_files().await.contains(&path),
+        "the file went before the worker ran"
+    );
+    assert_eq!(rows("jobs").await, 41);
+
+    // One job, and no more.
+    app.command("queue:work --queue=media,media-sizes,default --max-jobs=1 --stop-when-empty --sleep=0")
+        .await
+        .assert_successful();
+
+    assert!(
+        !stored_files().await.contains(&path),
+        "the deleted file is still in the store after the worker's first job"
+    );
+    // Every size still waits: none was made before the removal.
+    assert_eq!(waiting().await, ["media-sizes"; 40]);
+    assert_eq!(stored_files().await.len(), 20);
+
+    work(&app).await;
+    assert_eq!(rows("jobs").await, 0);
+    assert_eq!(rows("failed_jobs").await, 0);
+    assert_eq!(stored_files().await.len(), 60);
+
+    Ok(())
+}
+
+/// A picture whose header is true and whose data no decoder makes a picture of is taken at the
+/// door, which reads headers. Its sizes can't be made, now or on any later try: each job ends
+/// at once, with a line in the log, and leaves nothing waiting and nothing failed.
+#[laravel::test(app = queued)]
+async fn a_picture_no_decoder_can_decode_ends_its_jobs_at_once_and_leaves_none_failed(
+    app: Application,
+) -> laravel::Result<()> {
+    let _warnings = keep_the_warnings().await;
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+
+    for (name, bytes, sizes) in [
+        // A PNG with a true header and no picture in its data.
+        ("no-picture.png", files::png_whose_data_is_no_picture(400, 300), 2),
+        // A PNG whose data ends before its picture does.
+        (
+            "short.png",
+            files::png_with_data(400, 300, 8, 2, &[0x78, 0x9c, 0x03, 0, 0, 0, 0, 0x01]),
+            2,
+        ),
+        // A JPEG of twelve bits a sample, as libjpeg-turbo writes one: no decoder here reads it.
+        ("twelve.jpg", files::fixture("twelve.jpg"), 2),
+    ] {
+        let id = uploaded(&app, &arts, name, &bytes).await;
+        assert_eq!(rows("jobs").await, sizes, "{name}");
+
+        // One pass of a worker that stops when nothing is ready: a job that failed and waits
+        // to be tried again would still be in the table.
+        work(&app).await;
+
+        assert_eq!(rows("jobs").await, 0, "{name}: a job waits to be tried again");
+        assert_eq!(rows("failed_jobs").await, 0, "{name}: a job was kept as failed");
+        // The picture stays, as it is, with no sizes; and each size said why once.
+        let media = media_of(id).await.expect("the media is still there");
+        assert!(media.generated_conversions.is_empty(), "{name}");
+        assert_eq!(
+            stored_files()
+                .await
+                .iter()
+                .filter(|path| **path == media.original_path)
+                .count(),
+            1
+        );
+        let said = warned(media.id, "can't be decoded");
+        assert_eq!(said.len() as u64, sizes, "{name}: {said:?}");
+        assert!(item(id).await.is_some(), "{name}");
+    }
+
+    Ok(())
+}
+
+/// A processor that fails as a store or a database that is away fails: with an error that
+/// says nothing about the picture.
+struct Away;
+
+impl ImageProcessor for Away {
+    fn supports(&self, _: &str) -> bool {
+        true
+    }
+
+    fn convert(&self, _: &[u8], _: &str, _: &Conversion) -> spatie_medialibrary::Result<Vec<u8>> {
+        Err(spatie_medialibrary::Error::Io(std::io::Error::other(
+            "the store is away",
+        )))
+    }
+}
+
+fn away() -> otwdesign_media::MediaServiceProvider<Account> {
+    otwdesign_media::service_provider::<Account>().library(|library| {
+        library.image_processor(Away);
+    })
+}
+
+fn queued_and_away() -> Application {
+    host(away()).with_env("QUEUE_CONNECTION", "database").create()
+}
+
+/// What may pass is tried again: only a picture that can't be decoded ends its job.
+#[laravel::test(app = queued_and_away)]
+async fn a_size_that_fails_for_another_reason_is_tried_again(app: Application) -> laravel::Result<()> {
+    let _warnings = keep_the_warnings().await;
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let id = uploaded(&app, &arts, "fine.png", &files::png(400, 300)).await;
+    let media = media_of(id).await.expect("the media");
+    assert_eq!(rows("jobs").await, 2);
+
+    work(&app).await;
+
+    // Both jobs are still there, each tried once and waiting for its next try.
+    let attempts: Vec<i64> = laravel::db::table("jobs").order_by("id").pluck("attempts").await?;
+    assert_eq!(attempts, [1, 1]);
+    assert_eq!(rows("failed_jobs").await, 0);
+    assert!(warned(media.id, "can't be decoded").is_empty());
+
+    Ok(())
+}
+
+fn in_the_request_and_away() -> Application {
+    host(away()).create()
+}
+
+/// Where the queue is `sync`, a size is made inside the upload's request, after the file is
+/// stored and recorded. When that fails, the file is in the library all the same, and the
+/// person is told so: not that the upload failed.
+#[laravel::test(app = in_the_request_and_away)]
+async fn an_upload_whose_file_is_kept_is_answered_as_kept_when_work_after_it_fails(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+
+    let taken = upload(&app, &arts, "kept.png", &files::png(400, 300)).await;
+
+    assert_eq!(taken.status().as_u16(), 201, "{}", taken.text());
+    let id: i64 = taken.json()["row"]["id"].as_str().unwrap().parse().unwrap();
+    let media = media_of(id).await.expect("the media");
+    assert!(item(id).await.is_some());
+    assert_eq!(stored_files().await, std::slice::from_ref(&media.original_path));
+
+    Ok(())
+}
+
+/// And a picture that can't be decoded is no failure there either: it is taken, and shown as it is.
+#[laravel::test(app = create)]
+async fn with_the_sync_queue_a_picture_that_cant_be_decoded_is_taken_like_any_other(
+    app: Application,
+) -> laravel::Result<()> {
+    let _warnings = keep_the_warnings().await;
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+
+    let taken = upload(
+        &app,
+        &arts,
+        "no-picture.png",
+        &files::png_whose_data_is_no_picture(400, 300),
+    )
+    .await;
+
+    assert_eq!(taken.status().as_u16(), 201, "{}", taken.text());
+    let list = page(&app, &arts, "/admin/media").await;
+    assert_eq!(titles(&list), ["no-picture"]);
+    assert_eq!(list["rows"][0]["file"]["sizes"], serde_json::json!([]));
+    assert_eq!(rows("failed_jobs").await, 0);
 
     Ok(())
 }

@@ -208,8 +208,10 @@ const SAVE: usize = 9;
 /// row, writes it and reads it back.
 const RENAME: usize = 4;
 /// What deleting one file runs. The admin's two. The filters' counts, which the admin asks
-/// for to know where to send the person afterwards. The item, held. The person again. Then
-/// Spatie's: the item's media, the media by its key, its row gone. And the item's row gone.
-const DELETE: usize = 10;
+/// for to know where to send the person afterwards. The item, held. Spatie's rows for it,
+/// held too, so that a size written meanwhile is not left in the store: one query however
+/// many files are deleted. The person again. Then Spatie's: the item's media, the media by
+/// its key, its row gone. And the item's row gone.
+const DELETE: usize = 11;
 /// What each further file adds to a deletion: Spatie's three.
 const EACH_DELETED: usize = 3;

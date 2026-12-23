@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::db::{self, Condition};
 use laravel::http::UploadedFile;
@@ -14,7 +14,7 @@ use otwdesign_admin::{
     Action, AdminUser, Attachment, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, Resource,
     Row, Uploads, Values,
 };
-use spatie_medialibrary::{Media, MediaLibrary, ModelRef};
+use spatie_medialibrary::{ExactFileRemover, FileRemover, Media, MediaLibrary, MediaRecord, ModelRef};
 
 use crate::actor::{self, Actor, Entered, Rights};
 use crate::capability::UPLOAD_FILES;
@@ -78,7 +78,8 @@ impl<U> Library<U> {
         Limits {
             max_bytes: self.largest,
             max_picture_bytes: self.largest.min(intake::MAX_PICTURE_BYTES),
-            max_pixels: settings.max_pixels,
+            // Never more than the worker's own decoder takes.
+            max_pixels: settings.max_pixels.min(crate::picture::MOST_PIXELS),
             resizes_every_picture: settings.imagemagick,
         }
     }
@@ -316,6 +317,62 @@ fn refused_by_the_store(error: &laravel::Error) -> bool {
     )
 }
 
+/// What a person is told when the site's database can't keep a character they sent.
+const NOT_KEPT_BY_THE_DATABASE: &str = "The site's database can't keep a character in this text, such as an emoji: \
+                                        nothing was saved. Take the character out and try again. Whoever runs the \
+                                        site can change its database to `utf8mb4`, which keeps every character.";
+
+/// Whether what went wrong is the database refusing a character, which a table whose
+/// character set is not `utf8mb4` does to a character of four bytes. The two answers that were
+/// seen to mean it, by their numbers: MariaDB's 1366, "Incorrect string value", and MySQL's
+/// 3988, "Conversion from collation ... impossible for parameter" (`tests/characters.rs`
+/// provokes each). The statements this package and Spatie's library send carry numbers as
+/// numbers, so 1366 is about a text here. Every other error of the database stays an error.
+fn a_character_the_database_cant_keep(error: &laravel::Error) -> bool {
+    const REFUSED_CHARACTER: [u16; 2] = [1366, 3988];
+
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<db::DatabaseError>(),
+            Some(db::DatabaseError::Database(refused))
+                if refused.mysql_errno.is_some_and(|number| REFUSED_CHARACTER.contains(&number))
+        )
+    })
+}
+
+/// Holds the rows Spatie's library keeps for the items `ids`, until the transaction ends.
+///
+/// Spatie's library reads a file's row without holding it, queues the removal of the files that
+/// reading names, and then deletes the row. A worker that wrote a size's file in between would
+/// leave it in the store, named by nothing. With the row held from before it is read, the
+/// worker's own look at the row waits: it then finds the row gone, and removes what it wrote.
+///
+/// The rows are held through Spatie's own model of its table, and nothing is written to them
+/// here. What they hold is handed back: which files each names, as they stand while held.
+async fn hold_media(ids: &[i64]) -> laravel::Result<Vec<Media>> {
+    let mut keys = Vec::with_capacity(ids.len());
+    for id in ids {
+        // The owner's key as Spatie's library stores it: its own type, written as JSON.
+        keys.push(serde_json::to_string(&ModelRef::new(OWNER, *id).id)?);
+    }
+    let held: Vec<MediaRecord> = MediaRecord::query()
+        .filter(MediaRecord::owner_kind.eq(OWNER))
+        .filter(MediaRecord::owner_id.is_in(keys))
+        .order_by(MediaRecord::id.asc())
+        .lock_for_update()
+        .get()
+        .await?;
+
+    Ok(held.into_iter().map(|record| record.data).collect())
+}
+
+/// What a deletion took away: the items, and Spatie's records of their files as they stood.
+#[derive(Debug, Clone, Default)]
+struct Deleted {
+    items: Vec<i64>,
+    media: Vec<Media>,
+}
+
 impl<U: AdminUser> Resource for Library<U> {
     fn slug(&self) -> &str {
         SLUG
@@ -480,11 +537,38 @@ impl<U: AdminUser> Resource for Library<U> {
 
         actor::to_the_end(async move {
             let _turn = turn;
-            let added = db::transaction(async |_| add::<U>(&entered, taken, &file).await).await;
+            // What the transaction wrote, kept beside its answer: when it has committed and
+            // work that follows a commit then fails, the answer is that failure alone.
+            let written = Arc::new(Mutex::new(None));
+            let added = db::transaction(async |_| {
+                let added = add::<U>(&entered, taken, &file).await?;
+                *written.lock().unwrap_or_else(PoisonError::into_inner) = Some(added.clone());
+
+                Ok(added)
+            })
+            .await;
             let (item, media) = match added {
                 Ok(added) => added,
                 Err(error) if refused_by_the_store(&error) => {
                     return Ok(Err(Invalid::form(intake::Refused::NotTaken.said(&sent, &limits))));
+                }
+                // The file is stored and recorded: the transaction committed. Something that
+                // runs after a commit failed, such as a size made inside the request where the
+                // queue is `sync`. The person is told what is true: the file is in the library.
+                Err(error) if error.downcast_ref::<db::AfterCommitError>().is_some() => {
+                    let Some(added) = written.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+                        return Err(error);
+                    };
+                    tracing::warn!(
+                        item = %added.0.id,
+                        reason = %error,
+                        "Media: a file was uploaded and is kept; work that follows its upload failed"
+                    );
+                    added
+                }
+                // Not committed: the database refused a character before anything was kept.
+                Err(error) if a_character_the_database_cant_keep(&error) => {
+                    return Ok(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE)));
                 }
                 Err(error) => return Err(error),
             };
@@ -605,7 +689,13 @@ impl<U: AdminUser> Resource for Library<U> {
         let values = values.clone();
 
         actor::to_the_end(async move {
-            let saved = actor::change(async |_| save::<U>(id, &entered, &values).await).await?;
+            let saved = match actor::change(async |_| save::<U>(id, &entered, &values).await).await {
+                Ok(saved) => saved,
+                Err(error) if a_character_the_database_cant_keep(&error) => {
+                    return Ok(Some(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE))));
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(actor) = saved {
                 tracing::info!(actor = %actor, item = %id, "Media: a file's details were saved");
             }
@@ -628,7 +718,40 @@ impl<U: AdminUser> Resource for Library<U> {
         let ids: Vec<i64> = ids.into_iter().collect();
 
         actor::to_the_end(async move {
-            let deleted = actor::change(async |_| delete::<U>(&entered, &ids).await).await?;
+            // What the transaction took away, kept beside its answer: see below.
+            let taken = Arc::new(Mutex::new(Deleted::default()));
+            let done = actor::change(async |_| {
+                let deleted = delete::<U>(&entered, &ids).await?;
+                *taken.lock().unwrap_or_else(PoisonError::into_inner) = deleted.clone();
+
+                Ok(deleted)
+            })
+            .await;
+            let deleted = match done {
+                Ok(deleted) => deleted.items,
+                // The rows are gone: the transaction committed. Spatie's library queues the
+                // removal of the files once that is sure, and the queue didn't take it (its
+                // table may be away, or may not keep a character of a file's title). Left so,
+                // the files would stay at their addresses with nothing that names them. So
+                // the request removes them itself, with Spatie's own remover of exactly the
+                // files a record names.
+                Err(error) if error.downcast_ref::<db::AfterCommitError>().is_some() => {
+                    let taken = std::mem::take(&mut *taken.lock().unwrap_or_else(PoisonError::into_inner));
+                    if taken.items.is_empty() {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        items = ?taken.items,
+                        reason = %error,
+                        "Media: the removal of deleted files could not be queued; the request removes them itself"
+                    );
+                    for media in &taken.media {
+                        ExactFileRemover.remove(media).await?;
+                    }
+                    taken.items
+                }
+                Err(error) => return Err(error),
+            };
             if !deleted.is_empty() {
                 tracing::info!(
                     actor = %entered.actor.id,
@@ -693,24 +816,31 @@ async fn save<U: AdminUser>(id: i64, entered: &Entered, values: &Values) -> lara
     Ok(Some(rights.me))
 }
 
-/// Deletes the files `ids`, inside a transaction, and answers with the ones that were there.
+/// Deletes the files `ids`, inside a transaction, and answers with the ones that were there
+/// and with what Spatie's library recorded of each.
 ///
 /// Every ticked file is looked at before the first is deleted: one that isn't this person's to
 /// delete refuses the whole action, and nothing is changed.
-async fn delete<U: AdminUser>(entered: &Entered, ids: &[i64]) -> laravel::Result<Vec<i64>> {
+async fn delete<U: AdminUser>(entered: &Entered, ids: &[i64]) -> laravel::Result<Deleted> {
     let held: Vec<Item> = Item::query()
         .filter(Item::id.is_in(ids.to_vec()))
         .order_by(Item::id.asc())
         .lock_for_update()
         .get()
         .await?;
+    // Spatie's rows for them are held too, before anything is read without a hold: see `hold_media`.
+    let found: Vec<i64> = held.iter().map(|item| item.id).collect();
+    let media = if found.is_empty() {
+        Vec::new()
+    } else {
+        hold_media(&found).await?
+    };
     let rights = actor::now::<U>(entered).await?;
     if held.iter().any(|item| !rights.may_delete(item.uploader_id)) {
         laravel::abort!(403);
     }
-    let found: Vec<i64> = held.iter().map(|item| item.id).collect();
     if found.is_empty() {
-        return Ok(found);
+        return Ok(Deleted::default());
     }
     // Spatie's library forgets each file's media and queues the removal of its files, in this
     // transaction: a worker deletes the file and its sizes once the row is gone for good.
@@ -720,7 +850,7 @@ async fn delete<U: AdminUser>(entered: &Entered, ids: &[i64]) -> laravel::Result
     }
     Item::query().filter(Item::id.is_in(found.clone())).delete().await?;
 
-    Ok(found)
+    Ok(Deleted { items: found, media })
 }
 
 #[cfg(test)]

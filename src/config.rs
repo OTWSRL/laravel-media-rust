@@ -8,8 +8,10 @@ use laravel::config::Section;
 #[derive(Debug, Clone, Section)]
 pub struct MediaConfig {
     /// The most pixels a picture may have: its width times its height. A picture over it is
-    /// refused when it is uploaded. Resizing one holds it in a worker's memory at about four
-    /// bytes a pixel, so this is what bounds a worker's memory: 160 MB at the default.
+    /// refused when it is uploaded, and so is one that takes more than four bytes for each of
+    /// these pixels when it is decoded. It is what a worker's memory grows with: the README's
+    /// "Sizes" says how much a worker took at the default. Above 64,000,000 it is read as
+    /// that: Spatie's media library decodes no larger picture.
     #[env("MEDIA_MAX_PIXELS", default = 40000000)]
     pub max_pixels: u64,
     /// Whether the worker has ImageMagick 7 (`magick`), which Spatie's media library needs to

@@ -343,3 +343,317 @@ async fn only_someone_who_may_upload_has_a_copy_take_a_file(app: Application) ->
 
     Ok(())
 }
+
+/// The host, taking pictures of a million pixels: four megabytes when one is decoded.
+fn a_million_pixels() -> Application {
+    bare()
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_env("MEDIA_MAX_PIXELS", "1000000")
+        .create()
+}
+
+/// A worker holds a picture decoded, and how much that is depends on more than its pixels: a
+/// picture of sixteen bits a channel takes twice what one of eight does. The door holds every
+/// picture to four bytes for each pixel the library takes.
+#[laravel::test(app = a_million_pixels)]
+async fn a_picture_that_takes_more_memory_decoded_than_its_pixels_may_is_refused(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+
+    for (name, bytes, takes) in [
+        // A million pixels of sixteen bits for each of four channels: eight megabytes.
+        ("deep.png", files::png_of_sixteen_bits(1000, 1000, true), "7.6 MB"),
+        // The same of three channels: six.
+        (
+            "deep-opaque.png",
+            files::png_of_sixteen_bits(1000, 1000, false),
+            "5.7 MB",
+        ),
+        // One row over half the pixels.
+        ("just-over.png", files::png_of_sixteen_bits(1000, 501, true), "3.8 MB"),
+    ] {
+        let said = refusal(&upload(&app, &arts, name, &bytes).await);
+        assert!(
+            said.contains("for the depth of its colours") && said.contains(&format!("it takes {takes}")),
+            "{name}: {said}"
+        );
+        assert!(
+            said.contains("at most 3.8 MB are taken") && said.contains("16 bits"),
+            "{name}: {said}"
+        );
+    }
+    assert_nothing_stored().await;
+
+    // Taken: the same million pixels at eight bits a channel, half of them at sixteen, and
+    // two thirds of them at sixteen without what shows through. Each is stored as it was sent.
+    for (name, bytes) in [
+        ("shallow.png", files::png_that_shows_through(1000, 1000)),
+        ("half.png", files::png_of_sixteen_bits(1000, 500, true)),
+        ("two-thirds.png", files::png_of_sixteen_bits(1000, 666, false)),
+    ] {
+        let id = uploaded(&app, &arts, name, &bytes).await;
+        let stored = stored_bytes(&media_of(id).await.expect("the media").original_path).await;
+        assert_eq!(stored, bytes, "{name}");
+    }
+
+    Ok(())
+}
+
+/// The same at the limit a site starts with, by the picture a reviewer sent: 6324 by 6324 of
+/// sixteen bits and four channels, which a worker of 256 MB was killed by. A header is all the
+/// door reads, so a header is all these files truly hold.
+#[laravel::test(app = queued)]
+async fn at_the_default_limit_forty_megapixels_of_sixteen_bits_are_refused_and_of_eight_taken(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let no_rows = [0x78, 0x9c, 0x03, 0, 0, 0, 0, 0x01];
+
+    let said = refusal(
+        &upload(
+            &app,
+            &arts,
+            "deep.png",
+            &files::png_with_data(6324, 6324, 16, 6, &no_rows),
+        )
+        .await,
+    );
+    assert!(
+        said.contains("it takes 305 MB") && said.contains("at most 152 MB are taken"),
+        "{said}"
+    );
+    // Sixteen bits and three channels: 229 MB.
+    let said = refusal(
+        &upload(
+            &app,
+            &arts,
+            "deep.png",
+            &files::png_with_data(6324, 6324, 16, 2, &no_rows),
+        )
+        .await,
+    );
+    assert!(said.contains("it takes 228 MB"), "{said}");
+    assert_nothing_stored().await;
+
+    uploaded(
+        &app,
+        &arts,
+        "shallow.png",
+        &files::png_with_data(6324, 6324, 8, 6, &no_rows),
+    )
+    .await;
+    uploaded(
+        &app,
+        &arts,
+        "half.png",
+        &files::png_with_data(6324, 3162, 16, 6, &no_rows),
+    )
+    .await;
+    assert_eq!(rows("media_items").await, 2);
+
+    Ok(())
+}
+
+/// The host, told that its worker has ImageMagick, taking pictures of a hundred thousand pixels.
+fn every_frame_is_resized() -> Application {
+    bare()
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_env("MEDIA_IMAGEMAGICK", "true")
+        .with_env("MEDIA_MAX_PIXELS", "100000")
+        .create()
+}
+
+/// Where the worker resizes a GIF and a WebP, it hands them to a program that opens every
+/// frame. So there the frames together are held to the limit one picture is held to.
+#[laravel::test(app = every_frame_is_resized)]
+async fn a_moving_picture_is_held_to_the_limit_for_all_its_frames_where_the_worker_resizes_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+
+    for (name, bytes, frames) in [
+        ("moving.gif", files::gif_of_frames(100, 100, 11), 11),
+        ("moving.webp", files::webp_of_frames(100, 100, 11), 11),
+        // A megabyte that is sixty frames of twenty-five million pixels each.
+        ("sixty.gif", files::gif_of_frames(5000, 5000, 60), 60),
+    ] {
+        let said = refusal(&upload(&app, &arts, name, &bytes).await);
+        assert!(
+            said.contains("is too large") && (frames == 60 || said.contains(&format!("its {frames} frames"))),
+            "{name}: {said}"
+        );
+    }
+    assert_nothing_stored().await;
+
+    // Ten frames of ten thousand pixels are a hundred thousand: taken, each with its sizes queued.
+    let id = uploaded(&app, &arts, "moving.gif", &files::gif_of_frames(100, 100, 10)).await;
+    assert_eq!(media_of(id).await.expect("the media").collection_name, "file");
+    let id = uploaded(&app, &arts, "wide.gif", &files::gif_of_frames(400, 200, 1)).await;
+    assert_eq!(media_of(id).await.expect("the media").collection_name, "medium");
+    uploaded(&app, &arts, "moving.webp", &files::webp_of_frames(100, 100, 10)).await;
+
+    Ok(())
+}
+
+/// Where the worker resizes no such picture, nothing opens its frames: it is taken by its
+/// screen alone, kept as it is, and no work is queued for it.
+#[laravel::test(app = queued)]
+async fn a_moving_picture_the_worker_never_opens_is_taken_by_its_screen_alone(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let sixty = files::gif_of_frames(5000, 5000, 60);
+    assert!(sixty.len() < 2 * 1024 * 1024);
+
+    let id = uploaded(&app, &arts, "sixty.gif", &sixty).await;
+
+    let media = media_of(id).await.expect("the media");
+    assert_eq!(stored_bytes(&media.original_path).await, sixty);
+    assert_eq!(rows("jobs").await, 0);
+    // One frame over the limit for a screen is refused here too.
+    let said = refusal(&upload(&app, &arts, "screen.gif", &files::gif_of_frames(6325, 6325, 1)).await);
+    assert!(said.contains("is too large a picture"), "{said}");
+
+    Ok(())
+}
+
+/// An office document that is a ZIP is taken when it is laid out as that kind of document. One
+/// entry under a document's folder, or an entry that names a type, makes no archive a document.
+#[laravel::test(app = queued)]
+async fn an_archive_given_a_documents_name_and_one_of_its_entries_is_refused(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let text = "application/vnd.oasis.opendocument.text";
+
+    for (name, bytes) in [
+        ("paper.docx", files::archive_with_an_entry("word/x")),
+        ("paper.docx", files::archive_with_an_entry("word/document.xml")),
+        ("paper.docx", files::archive_with_an_entry("[Content_Types].xml")),
+        // The part that names the types, and something in the right folder, and no main part.
+        (
+            "paper.docx",
+            files::archive_with_two_entries("[Content_Types].xml", "word/x"),
+        ),
+        (
+            "sheet.xlsx",
+            files::archive_with_two_entries("[Content_Types].xml", "xl/styles.xml"),
+        ),
+        (
+            "slides.pptx",
+            files::archive_with_two_entries("[Content_Types].xml", "ppt/x"),
+        ),
+        ("sheet.xlsx", files::archive_with_an_entry("xl/x")),
+        ("sheet.xlsx", files::office("word/document.xml")),
+        ("slides.pptx", files::archive_with_an_entry("ppt/x")),
+        ("slides.ppsx", files::archive_with_an_entry("ppt/presentation.xml")),
+        // The type's name packed, or with a byte more, or a spreadsheet's under a text's ending.
+        ("text.odt", files::archive_naming_a_type(text, false)),
+        ("text.odt", files::archive_naming_a_type(&format!("{text} "), true)),
+        (
+            "text.odt",
+            files::archive_naming_a_type("application/vnd.oasis.opendocument.spreadsheet", true),
+        ),
+        ("sheet.ods", files::odt()),
+    ] {
+        let said = refusal(&upload(&app, &arts, name, &bytes).await);
+        assert!(
+            said.contains("is not the type of file its name says it is"),
+            "{name}: {said}"
+        );
+    }
+    assert_nothing_stored().await;
+
+    // Documents as the programs that write them lay them out are taken, as they were sent.
+    for (name, bytes) in [
+        ("paper.docx", files::docx()),
+        ("sheet.xlsx", files::office("xl/workbook.xml")),
+        ("slides.pptx", files::office("ppt/presentation.xml")),
+        ("show.ppsx", files::office("ppt/presentation.xml")),
+        ("text.odt", files::odt()),
+    ] {
+        let id = uploaded(&app, &arts, name, &bytes).await;
+        let stored = stored_bytes(&media_of(id).await.expect("the media").original_path).await;
+        assert_eq!(stored, bytes, "{name}");
+    }
+
+    Ok(())
+}
+
+/// The library's own rule that whoever uploads holds `upload_files` is asked before a file is
+/// looked at, whatever let the request this far: a contributor who reaches the library's door
+/// past the admin's is refused as someone who may not upload, and not told what their file is.
+#[laravel::test(app = queued)]
+async fn the_librarys_own_door_refuses_who_may_not_upload_before_it_looks_at_the_file(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel::http::client::Attachment;
+
+    let _disk = laravel::storage::fake("public")?;
+    people().await?;
+    let send = async |session: &laravel::testing::TestResponse, name: &str, bytes: Vec<u8>| {
+        app.post("/admin/direct/file")
+            .with_cookies_from(session)
+            .attach("file", Attachment::from_data(bytes, name))
+            .await
+    };
+
+    for name in ["Cy", "Sue"] {
+        let theirs = enter(&app, name).await;
+        // A page under a picture's name: the door would say so to whoever may upload.
+        let refused = send(&theirs, "page.png", files::html()).await;
+        assert_eq!(refused.status().as_u16(), 403, "{name}: {}", refused.text());
+        let refused = send(&theirs, "fine.png", files::png(20, 20)).await;
+        assert_eq!(refused.status().as_u16(), 403, "{name}: {}", refused.text());
+    }
+    assert_nothing_stored().await;
+    // The control: an author is answered by the door itself, at the same address.
+    let arts = enter(&app, "Art").await;
+    let looked = send(&arts, "page.png", files::html()).await;
+    assert!(looked.text().starts_with("refused"), "{}", looked.text());
+    let taken = send(&arts, "fine.png", files::png(20, 20)).await;
+    assert_eq!(taken.text(), "taken");
+    assert_eq!(rows("media_items").await, 1);
+
+    Ok(())
+}
+
+/// The host, told to take pictures of a hundred million pixels.
+fn more_than_the_worker_decodes() -> Application {
+    bare()
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_env("MEDIA_MAX_PIXELS", "100000000")
+        .create()
+}
+
+/// Spatie's library decodes no picture of more than sixty-four million pixels. A picture over
+/// that would be taken and never get a size, so the door takes none, whatever it is told.
+#[laravel::test(app = more_than_the_worker_decodes)]
+async fn no_picture_is_taken_that_the_workers_own_decoder_refuses(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let no_rows = [0x78, 0x9c, 0x03, 0, 0, 0, 0, 0x01];
+
+    let said = refusal(
+        &upload(
+            &app,
+            &arts,
+            "over.png",
+            &files::png_with_data(8001, 8000, 8, 2, &no_rows),
+        )
+        .await,
+    );
+    assert!(said.contains("at most 64 megapixels are taken"), "{said}");
+    assert_nothing_stored().await;
+    uploaded(&app, &arts, "at.png", &files::png_with_data(8000, 8000, 8, 2, &no_rows)).await;
+
+    Ok(())
+}

@@ -82,10 +82,21 @@ impl Actor {
 }
 
 /// The account a request was let in as: who it is, what it held then, and the password it had.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Entered {
     pub(crate) actor: Actor,
+    /// The stored hash of the password. It is compared and never printed: see the `Debug` below.
     password: Option<String>,
+}
+
+impl std::fmt::Debug for Entered {
+    /// Who it is, and nothing of the password: whatever prints this prints no hash.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Entered")
+            .field("actor", &self.actor.id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The account behind this request, as it was when the request arrived.

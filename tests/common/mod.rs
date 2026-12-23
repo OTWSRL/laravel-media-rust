@@ -212,9 +212,36 @@ async fn direct_bulk(request: Request) -> laravel::Result<String> {
     Ok(format!("{notice:?}"))
 }
 
+/// What the direct upload below is sent: one file.
+#[derive(serde::Deserialize, laravel::validation::Validate)]
+#[validate(anyone)]
+pub struct SentFile {
+    file: Option<laravel::http::UploadedFile>,
+}
+
+/// `POST {admin}/direct/file`: hands a file straight to the library's `upload`, past the
+/// admin's own look at who may add to the library.
+async fn direct_upload(request: Request) -> laravel::Result<String> {
+    let Ok(SentFile { file: Some(file) }) = request.validate::<SentFile>().await else {
+        return Ok("no file".to_owned());
+    };
+
+    Ok(
+        match Library::<Account>::new(1024 * 1024).upload(&request, &file).await? {
+            Ok(_) => "taken".to_owned(),
+            Err(invalid) => format!("refused {invalid:?}"),
+        },
+    )
+}
+
 /// A host with a database, its users, the admin and this package. Queued work is run where it
 /// is queued, so a test finds a picture's sizes made as soon as it is uploaded.
 pub fn bare() -> ApplicationBuilder {
+    host(otwdesign_media::service_provider::<Account>())
+}
+
+/// The same host, with the package's provider as the test set it up.
+pub fn host(media: otwdesign_media::MediaServiceProvider<Account>) -> ApplicationBuilder {
     let (connection, url) = database();
 
     Application::configure()
@@ -227,14 +254,17 @@ pub fn bare() -> ApplicationBuilder {
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
         })
-        .with_providers(|providers| {
+        .with_providers(move |providers| {
             providers.add(otwdesign_admin::service_provider::<Account>());
-            providers.add(otwdesign_media::service_provider::<Account>());
+            providers.add(media);
         })
         .with_services(|app| {
             app.admin().routes(|route| {
                 route.put("/direct/{id}", direct_update);
                 route.post("/direct/bulk", direct_bulk);
+                route
+                    .post("/direct/file", direct_upload)
+                    .middleware(laravel::http::middleware::LimitUploads::megabytes(1));
             });
         })
 }

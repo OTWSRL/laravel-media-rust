@@ -44,6 +44,9 @@ spatie-laravel-medialibrary = "=0.1.14"
 # looked at, so that only a few hold a picture in memory at once.
 tokio = { version = "1", default-features = false, features = ["sync"] }
 tracing = "0.1"
+# Reads the list of a ZIP's entries, to tell an office document from an archive that was given
+# one entry's name. The reader Spatie's media library is built with, so it adds nothing to a build.
+zip = { version = "9.8", default-features = false }
 
 [dev-dependencies]
 # Every driver, so that the same tests run on each database: `MEDIA_TEST_DATABASE_URL` picks one.

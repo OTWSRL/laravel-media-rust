@@ -139,10 +139,12 @@ fn measures(instructions: &BTreeMap<String, Vec<Manipulation>>, size: &str) -> O
 /// Registers the collections and the conversions with Spatie's media library.
 ///
 /// Each conversion is queued, whatever the application's default says: a picture is never
-/// resized in the request that uploads it. None is handed to an optimizer, which would be a
-/// program outside the application. Each keeps its picture's format, so a PNG's transparency
-/// stays, and writes a JPEG at WordPress's quality of 82.
+/// resized in the request that uploads it. Each is this package's own job, on a queue of its
+/// own: see [`jobs`](crate::jobs). None is handed to an optimizer, which would be a program
+/// outside the application. Each keeps its picture's format, so a PNG's transparency stays,
+/// and writes a JPEG at WordPress's quality of 82.
 pub(crate) fn register(library: &mut MediaLibrary) {
+    crate::jobs::register(library);
     library.register_collection(OWNER, Collection::new(PLAIN));
     for (index, size) in SIZES.iter().enumerate() {
         library.register_collection(OWNER, Collection::new(size.name));

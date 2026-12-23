@@ -6,6 +6,8 @@
 //! and its first bytes are those of the type the ending stands for. Nothing on the list is
 //! something a browser runs: no HTML, no SVG, no XML, no script, no style sheet.
 
+use std::io::{Read, Seek, SeekFrom};
+
 use file_format::FileFormat;
 
 /// What the "All media items" filter goes by, as WordPress groups its types.
@@ -80,6 +82,96 @@ pub(crate) struct Type {
     is: &'static [FileFormat],
     /// Set for a picture.
     pub(crate) picture: Option<Picture>,
+    /// Set for an office document that is a ZIP: how such a document is laid out.
+    pub(crate) layout: Option<Layout>,
+}
+
+/// How an office document that is a ZIP is laid out. A ZIP is an archive, and its first bytes
+/// say no more than that: one entry with the right name made any archive pass for a document.
+/// So a document is taken when it carries what every document of its format carries. What else
+/// the archive holds is not looked at: a document is an archive by design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// Office Open XML (Word, Excel, PowerPoint): the part that names its parts' types, and
+    /// its main part, under the name given here.
+    OpenXml(&'static str),
+    /// OpenDocument: the first entry of the file is named `mimetype`, is stored as it is, and
+    /// holds exactly the type's name, given here.
+    OpenDocument(&'static str),
+}
+
+/// The part of an Office Open XML document that names its parts' types.
+const CONTENT_TYPES: &str = "[Content_Types].xml";
+
+/// The entry an OpenDocument file begins with.
+const MIMETYPE: &str = "mimetype";
+
+/// How much of a file the ZIP reader may read to find and list its entries. A document's list
+/// is a few thousand bytes. An archive made to cost its reader has a list as long as the file.
+const MOST_OF_A_LIST: u64 = 4 * 1024 * 1024;
+
+/// A file of which no more than so many bytes are read, in all.
+struct Bounded<R> {
+    file: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 && !buffer.is_empty() {
+            return Err(std::io::Error::other(
+                "an archive's list of entries is longer than a document's",
+            ));
+        }
+        let most = usize::try_from(self.left).unwrap_or(usize::MAX).min(buffer.len());
+        let read = self.file.read(&mut buffer[..most])?;
+        self.left = self.left.saturating_sub(read as u64);
+
+        Ok(read)
+    }
+}
+
+impl<R: Seek> Seek for Bounded<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+impl Layout {
+    /// Whether `file`, a ZIP of `size` bytes, is laid out as this kind of document. The ZIP is
+    /// read by the `zip` crate, the reader Spatie's library is built with, and no entry is
+    /// unpacked. Anything that can't be read is not a document.
+    pub(crate) fn is_the_layout_of<R: Read + Seek>(self, file: R, size: u64) -> bool {
+        let bounded = Bounded {
+            file,
+            left: MOST_OF_A_LIST.min(size.saturating_mul(2)),
+        };
+        let Ok(mut archive) = zip::ZipArchive::new(bounded) else {
+            return false;
+        };
+        match self {
+            Self::OpenXml(main) => {
+                archive.index_for_name(CONTENT_TYPES).is_some() && archive.index_for_name(main).is_some()
+            }
+            Self::OpenDocument(mime) => {
+                let Ok(mut first) = archive.by_index_raw(0) else {
+                    return false;
+                };
+                let named = first.name().is_ok_and(|name| name == MIMETYPE);
+                let plain = first.compression() == zip::CompressionMethod::Stored
+                    && first.header_start() == 0
+                    && first.size() == mime.len() as u64
+                    && first.compressed_size() == mime.len() as u64;
+                if !named || !plain {
+                    return false;
+                }
+                let mut said = Vec::with_capacity(mime.len() + 1);
+                let read = (&mut first).take(mime.len() as u64 + 1).read_to_end(&mut said);
+
+                read.is_ok() && said == mime.as_bytes()
+            }
+        }
+    }
 }
 
 const fn of(ending: &'static str, mime: &'static str, kind: Kind, is: &'static [FileFormat]) -> Type {
@@ -89,6 +181,25 @@ const fn of(ending: &'static str, mime: &'static str, kind: Kind, is: &'static [
         kind,
         is,
         picture: None,
+        layout: None,
+    }
+}
+
+/// An office document that is a ZIP, and how it is laid out.
+const fn zipped(
+    ending: &'static str,
+    mime: &'static str,
+    kind: Kind,
+    is: &'static [FileFormat],
+    layout: Layout,
+) -> Type {
+    Type {
+        ending,
+        mime,
+        kind,
+        is,
+        picture: None,
+        layout: Some(layout),
     }
 }
 
@@ -99,6 +210,7 @@ const fn picture(ending: &'static str, mime: &'static str, is: &'static [FileFor
         kind: Kind::Image,
         is,
         picture: Some(picture),
+        layout: None,
     }
 }
 
@@ -171,11 +283,12 @@ pub(crate) const TYPES: [Type; 27] = [
         Kind::Document,
         &[FileFormat::MicrosoftWordDocument],
     ),
-    of(
+    zipped(
         "docx",
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         Kind::Document,
         &[FileFormat::OfficeOpenXmlDocument],
+        Layout::OpenXml("word/document.xml"),
     ),
     of(
         "xls",
@@ -183,11 +296,12 @@ pub(crate) const TYPES: [Type; 27] = [
         Kind::Spreadsheet,
         &[FileFormat::MicrosoftExcelSpreadsheet],
     ),
-    of(
+    zipped(
         "xlsx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         Kind::Spreadsheet,
         &[FileFormat::OfficeOpenXmlSpreadsheet],
+        Layout::OpenXml("xl/workbook.xml"),
     ),
     of(
         "ppt",
@@ -195,35 +309,40 @@ pub(crate) const TYPES: [Type; 27] = [
         Kind::Document,
         &[FileFormat::MicrosoftPowerpointPresentation],
     ),
-    of(
+    zipped(
         "pptx",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         Kind::Document,
         &[FileFormat::OfficeOpenXmlPresentation],
+        Layout::OpenXml("ppt/presentation.xml"),
     ),
-    of(
+    zipped(
         "ppsx",
         "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
         Kind::Document,
         &[FileFormat::OfficeOpenXmlPresentation],
+        Layout::OpenXml("ppt/presentation.xml"),
     ),
-    of(
+    zipped(
         "odt",
         "application/vnd.oasis.opendocument.text",
         Kind::Document,
         &[FileFormat::OpendocumentText],
+        Layout::OpenDocument("application/vnd.oasis.opendocument.text"),
     ),
-    of(
+    zipped(
         "ods",
         "application/vnd.oasis.opendocument.spreadsheet",
         Kind::Spreadsheet,
         &[FileFormat::OpendocumentSpreadsheet],
+        Layout::OpenDocument("application/vnd.oasis.opendocument.spreadsheet"),
     ),
-    of(
+    zipped(
         "odp",
         "application/vnd.oasis.opendocument.presentation",
         Kind::Document,
         &[FileFormat::OpendocumentPresentation],
+        Layout::OpenDocument("application/vnd.oasis.opendocument.presentation"),
     ),
     // A second spelling of an ending already on the list.
     of(
@@ -294,6 +413,78 @@ mod tests {
             );
             assert_eq!(known.ending, known.ending.to_ascii_lowercase());
             assert_eq!(known.picture.is_some(), known.kind == Kind::Image, "{}", known.ending);
+        }
+    }
+
+    /// A file that counts what is read of it.
+    struct Counted<R> {
+        file: R,
+        read: std::rc::Rc<std::cell::Cell<u64>>,
+    }
+
+    impl<R: Read> Read for Counted<R> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.file.read(buffer)?;
+            self.read.set(self.read.get() + read as u64);
+
+            Ok(read)
+        }
+    }
+
+    impl<R: Seek> Seek for Counted<R> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+
+    #[test]
+    fn an_archive_whose_list_of_entries_is_longer_than_a_documents_is_not_read_to_its_end() {
+        use std::io::Write;
+
+        // A document's two parts, and sixty thousand more entries under long names: a list
+        // of entries of nine megabytes.
+        let mut archive = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for name in [CONTENT_TYPES, "word/document.xml"] {
+            archive.start_file(name, stored).unwrap();
+            archive.write_all(b"<x/>").unwrap();
+        }
+        for number in 0..60_000 {
+            archive.start_file(format!("{number:0>120}"), stored).unwrap();
+        }
+        let bytes = archive.finish().unwrap().into_inner();
+        let layout = Layout::OpenXml("word/document.xml");
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = Counted {
+            file: std::io::Cursor::new(&bytes),
+            read: read.clone(),
+        };
+
+        assert!(!layout.is_the_layout_of(counted, bytes.len() as u64));
+        assert!(
+            read.get() <= MOST_OF_A_LIST,
+            "{} bytes of the archive were read",
+            read.get()
+        );
+        assert!(bytes.len() as u64 > 3 * MOST_OF_A_LIST);
+    }
+
+    #[test]
+    fn every_office_document_that_is_a_zip_has_a_layout_and_nothing_else_has() {
+        for known in TYPES {
+            let zipped = matches!(
+                known.is[0],
+                FileFormat::OfficeOpenXmlDocument
+                    | FileFormat::OfficeOpenXmlSpreadsheet
+                    | FileFormat::OfficeOpenXmlPresentation
+                    | FileFormat::OpendocumentText
+                    | FileFormat::OpendocumentSpreadsheet
+                    | FileFormat::OpendocumentPresentation
+            );
+            assert_eq!(known.layout.is_some(), zipped, "{}", known.ending);
+            if let Some(Layout::OpenDocument(mime)) = known.layout {
+                assert_eq!(mime, known.mime, "{}", known.ending);
+            }
         }
     }
 

@@ -19,6 +19,7 @@ pub mod capability;
 mod config;
 mod intake;
 mod item;
+mod jobs;
 mod kinds;
 mod name;
 mod picture;
@@ -39,6 +40,7 @@ use spatie_medialibrary::{MediaLibrary, ModelRef};
 
 pub use config::MediaConfig;
 pub use item::{Item, TABLE};
+pub use jobs::{MakeSize, SIZES_QUEUE};
 pub use kinds::Kind;
 pub use screen::Library;
 pub use sizes::OWNER;

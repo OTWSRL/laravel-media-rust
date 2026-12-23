@@ -7,14 +7,16 @@
 //! 2. it is not empty and no larger than the largest file taken;
 //! 3. its content, read from its first bytes, is the type its ending stands for: the ending
 //!    decides what a browser is later told the file is, so a file that is one thing by name
-//!    and another by content is refused whatever either is;
+//!    and another by content is refused whatever either is; an office document that is a ZIP
+//!    is also laid out as that kind of document ([`kinds`](crate::kinds));
 //! 4. when it is a picture, its header and its structure can be read as that kind of picture,
-//!    and it has no more pixels than the library takes.
+//!    and it has no more pixels than the library takes, and takes no more memory decoded than
+//!    a picture of that many pixels may.
 //!
 //! Nothing here writes anything that outlives the request: a refusal leaves no row and no file.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use file_format::FileFormat;
@@ -82,6 +84,12 @@ pub(crate) enum Refused {
     NotAPicture,
     /// It is a picture with more pixels than the library takes.
     TooManyPixels,
+    /// It is a picture whose pixels are within the limit and which, decoded, takes more memory
+    /// than a picture of that many pixels may: so many bytes.
+    TooMuchToDecode(u64),
+    /// It is a picture that moves, and its frames together have more pixels than the library
+    /// takes: so many frames.
+    TooManyFrames(u32),
 }
 
 /// A file's name as a message may say it: short, and with nothing in it that isn't printed.
@@ -151,6 +159,17 @@ impl Refused {
                 limits.max_pixels / 1_000_000,
                 picture::MAX_SIDE
             ),
+            Self::TooMuchToDecode(decoded) => format!(
+                "{file} is too large a picture for the depth of its colours: opened, it takes {}, and at most {} \
+                 are taken. A picture of 16 bits a channel takes twice what one of 8 does: save it with 8, or \
+                 smaller, and upload it again.",
+                in_words(decoded),
+                in_words(picture::most_decoded(limits.max_pixels))
+            ),
+            Self::TooManyFrames(frames) => format!(
+                "{file} is too large a moving picture: its {frames} frames together may have at most {} megapixels.",
+                limits.max_pixels / 1_000_000
+            ),
         }
     }
 }
@@ -210,6 +229,13 @@ pub(crate) fn look(path: &Path, sent: &str, limits: &Limits) -> Looked {
         if !named.kind.is(found) {
             return Ok(Err(Refused::NotWhatItSays));
         }
+        // An office document that is a ZIP is one only when it is laid out as one.
+        if let Some(layout) = named.kind.layout {
+            file.rewind()?;
+            if !layout.is_the_layout_of(&mut file, size) {
+                return Ok(Err(Refused::NotWhatItSays));
+            }
+        }
 
         return Ok(Ok(Taken {
             named,
@@ -234,10 +260,13 @@ pub(crate) fn look(path: &Path, sent: &str, limits: &Limits) -> Looked {
     if !named.kind.is(FileFormat::from_bytes(&bytes)) {
         return Ok(Err(Refused::NotWhatItSays));
     }
-    let seen = match picture::read(picture, bytes, limits.max_pixels) {
+    // A GIF and a WebP that move are resized frame by frame where the worker resizes them at all.
+    let seen = match picture::read(picture, bytes, limits.max_pixels, limits.resizes_every_picture) {
         Ok(seen) => seen,
         Err(Unread::NotAPicture) => return Ok(Err(Refused::NotAPicture)),
         Err(Unread::TooLarge) => return Ok(Err(Refused::TooManyPixels)),
+        Err(Unread::TooMuchToDecode(decoded)) => return Ok(Err(Refused::TooMuchToDecode(decoded))),
+        Err(Unread::TooManyFrames(frames)) => return Ok(Err(Refused::TooManyFrames(frames))),
     };
     // What comes out is still the picture its name says, and still within the limit.
     if seen.bytes.is_empty() || !named.kind.is(FileFormat::from_bytes(&seen.bytes)) {

@@ -349,3 +349,320 @@ pub fn jpeg_then_an_archive() -> Vec<u8> {
 
     bytes
 }
+
+/// A real PNG of sixteen bits a channel, with or without what shows through: twice the bytes
+/// of one of eight when it is decoded.
+pub fn png_of_sixteen_bits(width: u32, height: u32, shows_through: bool) -> Vec<u8> {
+    let picture = if shows_through {
+        DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(width, height, |x, y| {
+            image::Rgba([(x * 257) as u16, (y * 513) as u16, ((x + y) * 31) as u16, u16::MAX])
+        }))
+    } else {
+        DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(width, height, |x, y| {
+            image::Rgb([(x * 257) as u16, (y * 513) as u16, ((x + y) * 31) as u16])
+        }))
+    };
+    let mut bytes = Cursor::new(Vec::new());
+    picture.write_to(&mut bytes, ImageFormat::Png).expect("a picture");
+
+    bytes.into_inner()
+}
+
+/// A real PNG of eight bits a channel with what shows through: four bytes a pixel.
+pub fn png_that_shows_through(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(painted(width, height).to_rgba8())
+        .write_to(&mut bytes, ImageFormat::Png)
+        .expect("a picture");
+
+    bytes.into_inner()
+}
+
+/// One chunk of a PNG, with the sum that ends it.
+fn png_chunk(kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+    let mut chunk = Vec::new();
+    PngChunk::new(*kind, Bytes::copy_from_slice(contents))
+        .encoder()
+        .write_to(&mut chunk)
+        .expect("a chunk");
+
+    chunk
+}
+
+/// A PNG with a true header, of `bits` a channel and the colour type `colours` (2 is red, green
+/// and blue, 6 the same with what shows through), and `data` where its picture should be.
+pub fn png_with_data(width: u32, height: u32, bits: u8, colours: u8, data: &[u8]) -> Vec<u8> {
+    let mut header = Vec::new();
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[bits, colours, 0, 0, 0]);
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend(png_chunk(b"IHDR", &header));
+    bytes.extend(png_chunk(b"IDAT", data));
+    bytes.extend(png_chunk(b"IEND", b""));
+
+    bytes
+}
+
+/// A PNG with a true header and no picture in its data: every reader of headers takes it, and
+/// no decoder makes a picture of it.
+pub fn png_whose_data_is_no_picture(width: u32, height: u32) -> Vec<u8> {
+    png_with_data(width, height, 8, 2, b"this is no picture at all")
+}
+
+/// The data of a GIF's frame of `pixels` pixels, all of the first colour, packed as a GIF packs
+/// them: a few thousand bytes for millions of pixels.
+fn gif_frame_of_one_colour(pixels: u64) -> Vec<u8> {
+    const MIN_CODE: u32 = 2;
+    let (clear, end) = (1u32 << MIN_CODE, (1u32 << MIN_CODE) + 1);
+    let mut packed = Vec::new();
+    let (mut held, mut bits) = (0u64, 0u32);
+    let mut emit = |code: u32, size: u32, packed: &mut Vec<u8>| {
+        held |= u64::from(code) << bits;
+        bits += size;
+        while bits >= 8 {
+            packed.push((held & 0xff) as u8);
+            held >>= 8;
+            bits -= 8;
+        }
+    };
+    let mut size = MIN_CODE + 1;
+    let mut next = end + 1;
+    emit(clear, size, &mut packed);
+    // A run of k pixels of the first colour gets a code once it was seen, and the runs grow by one.
+    let mut codes = std::collections::BTreeMap::new();
+    let (mut left, mut run) = (pixels, 1u64);
+    while left > 0 {
+        let take = run.min(left);
+        let code = if take == 1 { 0 } else { codes[&take] };
+        emit(code, size, &mut packed);
+        left -= take;
+        if next < 4096 {
+            codes.insert(take + 1, next);
+            next += 1;
+            if next > (1 << size) && size < 12 {
+                size += 1;
+            }
+            if take == run {
+                run = take + 1;
+            }
+        } else {
+            emit(clear, size, &mut packed);
+            size = MIN_CODE + 1;
+            next = end + 1;
+            codes.clear();
+            run = 1;
+        }
+    }
+    emit(end, size, &mut packed);
+    // Whatever is left of the last byte.
+    emit(0, 7, &mut packed);
+    let mut blocks = vec![MIN_CODE as u8];
+    for part in packed.chunks(255) {
+        blocks.push(part.len() as u8);
+        blocks.extend_from_slice(part);
+    }
+    blocks.push(0);
+
+    blocks
+}
+
+/// A GIF that moves: `frames` frames, each as large as its screen of `width` by `height` and
+/// of one colour. A megabyte holds sixty frames of twenty-five million pixels.
+pub fn gif_of_frames(width: u16, height: u16, frames: usize) -> Vec<u8> {
+    let mut bytes = b"GIF89a".to_vec();
+    bytes.extend_from_slice(&width.to_le_bytes());
+    bytes.extend_from_slice(&height.to_le_bytes());
+    // Two colours for everything: black and white.
+    bytes.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff]);
+    // It repeats for ever.
+    bytes.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00");
+    let mut frame = b"\x21\xf9\x04\x00\x02\x00\x00\x00\x2c\x00\x00\x00\x00".to_vec();
+    frame.extend_from_slice(&width.to_le_bytes());
+    frame.extend_from_slice(&height.to_le_bytes());
+    frame.push(0);
+    frame.extend(gif_frame_of_one_colour(u64::from(width) * u64::from(height)));
+    for _ in 0..frames {
+        bytes.extend_from_slice(&frame);
+    }
+    bytes.push(0x3b);
+
+    bytes
+}
+
+/// A WebP that moves: `frames` frames, each the picture of `width` by `height`.
+pub fn webp_of_frames(width: u32, height: u32, frames: usize) -> Vec<u8> {
+    let still = WebP::from_bytes(Bytes::from(webp(width, height))).expect("a WebP");
+    let mut picture = Vec::new();
+    still.chunks()[0]
+        .clone()
+        .encoder()
+        .write_to(&mut picture)
+        .expect("a frame's picture");
+    let three = |number: u32| number.to_le_bytes()[..3].to_vec();
+    // The canvas: it moves (the second bit), and its width and height, each less one.
+    let mut canvas = vec![0x02, 0, 0, 0];
+    canvas.extend(three(width - 1));
+    canvas.extend(three(height - 1));
+    let mut chunks = vec![
+        RiffChunk::new(*b"VP8X", RiffContent::Data(Bytes::from(canvas))),
+        // No colour behind it, and it repeats for ever.
+        RiffChunk::new(*b"ANIM", RiffContent::Data(Bytes::from_static(&[0, 0, 0, 0, 0, 0]))),
+    ];
+    for _ in 0..frames {
+        // Where the frame lies, how large it is, how long it is shown, and the frame itself.
+        let mut frame = vec![0, 0, 0, 0, 0, 0];
+        frame.extend(three(width - 1));
+        frame.extend(three(height - 1));
+        frame.extend(three(100));
+        frame.push(0);
+        frame.extend_from_slice(&picture);
+        chunks.push(RiffChunk::new(*b"ANMF", RiffContent::Data(Bytes::from(frame))));
+    }
+    let mut moving = still;
+    *moving.chunks_mut() = chunks;
+    let mut bytes = Vec::new();
+    moving.encoder().write_to(&mut bytes).expect("a WebP");
+
+    bytes
+}
+
+/// A picture the tests don't make themselves: see `tests/fixtures/README.txt`.
+pub fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("a fixture")
+}
+
+/// A JPEG's segment `marker` holding `contents`, put before the picture's first scan.
+pub fn jpeg_with_segment(jpeg: &[u8], marker: u8, contents: &[u8]) -> Vec<u8> {
+    let mut parts = Jpeg::from_bytes(Bytes::copy_from_slice(jpeg)).expect("a JPEG");
+    let before_the_scan = parts.segments().len() - 1;
+    parts.segments_mut().insert(
+        before_the_scan,
+        JpegSegment::new_with_contents(marker, Bytes::copy_from_slice(contents)),
+    );
+    let mut bytes = Vec::new();
+    parts.encoder().write_to(&mut bytes).expect("a JPEG");
+
+    bytes
+}
+
+/// A JPEG whose plain header carries a small copy of the picture: a thumbnail of `width` by
+/// `height`, whose bytes are `thumbnail` over and over.
+pub fn jpeg_with_a_thumbnail_in_its_header(jpeg: &[u8], width: u8, height: u8, thumbnail: &[u8]) -> Vec<u8> {
+    let mut parts = Jpeg::from_bytes(Bytes::copy_from_slice(jpeg)).expect("a JPEG");
+    let header = parts
+        .segments()
+        .iter()
+        .position(|segment| segment.marker() == markers::APP0 && segment.contents().starts_with(b"JFIF\0"))
+        .expect("a JPEG with a plain header");
+    let mut contents = parts.segments()[header].contents()[..12].to_vec();
+    contents.extend_from_slice(&[width, height]);
+    contents.extend(
+        thumbnail
+            .iter()
+            .cycle()
+            .take(3 * usize::from(width) * usize::from(height)),
+    );
+    parts.segments_mut()[header] = JpegSegment::new_with_contents(markers::APP0, Bytes::from(contents));
+    let mut bytes = Vec::new();
+    parts.encoder().write_to(&mut bytes).expect("a JPEG");
+
+    bytes
+}
+
+/// A ZIP of entries as an OpenDocument file has them: `first` stored as it is, the rest packed.
+fn zipped_after(first: (&str, &str), stored: bool, rest: &[(&str, &str)]) -> Vec<u8> {
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let method = if stored {
+        zip::CompressionMethod::Stored
+    } else {
+        zip::CompressionMethod::Deflated
+    };
+    archive
+        .start_file(
+            first.0,
+            zip::write::SimpleFileOptions::default().compression_method(method),
+        )
+        .expect("an entry");
+    archive.write_all(first.1.as_bytes()).expect("an entry's contents");
+    for (name, contents) in rest {
+        archive
+            .start_file(*name, zip::write::SimpleFileOptions::default())
+            .expect("an entry");
+        archive.write_all(contents.as_bytes()).expect("an entry's contents");
+    }
+
+    archive.finish().expect("an archive").into_inner()
+}
+
+/// A text document as LibreOffice writes one: its type first, stored as it is.
+pub fn odt() -> Vec<u8> {
+    zipped_after(
+        ("mimetype", "application/vnd.oasis.opendocument.text"),
+        true,
+        &[
+            ("content.xml", "<office:document-content/>"),
+            ("META-INF/manifest.xml", "<manifest:manifest/>"),
+        ],
+    )
+}
+
+/// An archive that says it is a text document where a careless reader looks: an entry named
+/// `mimetype`, with `said` in it, `stored` as it is or packed, and whatever else beside it.
+pub fn archive_naming_a_type(said: &str, stored: bool) -> Vec<u8> {
+    zipped_after(("mimetype", said), stored, &[("evil.exe", "MZ this is a program")])
+}
+
+/// An archive with one entry under the name of a document's folder, and a program beside it.
+pub fn archive_with_an_entry(name: &str) -> Vec<u8> {
+    zipped(&[(name, "x"), ("evil.exe", "MZ this is a program")])
+}
+
+/// An archive with two such entries, and the program.
+pub fn archive_with_two_entries(first: &str, second: &str) -> Vec<u8> {
+    zipped(&[(first, "x"), (second, "x"), ("evil.exe", "MZ this is a program")])
+}
+
+/// A spreadsheet and a presentation, as the programs that write them lay them out.
+pub fn office(main: &str) -> Vec<u8> {
+    zipped(&[
+        ("[Content_Types].xml", "<?xml version=\"1.0\"?><Types/>"),
+        ("_rels/.rels", "<?xml version=\"1.0\"?><Relationships/>"),
+        (main, "<?xml version=\"1.0\"?><main/>"),
+    ])
+}
+
+/// A PNG with the chunk `kind` put after its header.
+pub fn png_with_chunk(png: &[u8], kind: &[u8; 4], contents: &[u8]) -> Vec<u8> {
+    let mut parts = Png::from_bytes(Bytes::copy_from_slice(png)).expect("a PNG");
+    parts
+        .chunks_mut()
+        .insert(1, PngChunk::new(*kind, Bytes::copy_from_slice(contents)));
+    let mut bytes = Vec::new();
+    parts.encoder().write_to(&mut bytes).expect("a PNG");
+
+    bytes
+}
+
+/// A JPEG whose header says no height and leaves it to a segment after its scan, as the
+/// format allows and next to no program writes.
+pub fn jpeg_whose_height_comes_later() -> Vec<u8> {
+    let mut parts = Jpeg::from_bytes(Bytes::from(fixture("grey.jpg"))).expect("a JPEG");
+    let frame = parts
+        .segments()
+        .iter()
+        .position(|segment| segment.marker() == markers::SOF0)
+        .expect("a baseline JPEG");
+    let mut header = parts.segments()[frame].contents().to_vec();
+    let height = [header[1], header[2]];
+    header[1] = 0;
+    header[2] = 0;
+    parts.segments_mut()[frame] = JpegSegment::new_with_contents(markers::SOF0, Bytes::from(header));
+    let mut bytes = Vec::new();
+    parts.encoder().write_to(&mut bytes).expect("a JPEG");
+    // The number of lines, between the scan's data and the mark that ends the picture.
+    assert_eq!(bytes.split_off(bytes.len() - 2), [0xff, markers::EOI]);
+    bytes.extend_from_slice(&[0xff, markers::DNL, 0, 4, height[0], height[1], 0xff, markers::EOI]);
+
+    bytes
+}

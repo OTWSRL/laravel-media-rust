@@ -6,7 +6,7 @@ mod common;
 use common::files::{self, PROFILE, SECRETS};
 use common::*;
 use laravel::testing::prelude::*;
-use spatie_medialibrary::MediaJob;
+use otwdesign_media::MakeSize;
 
 /// The stored file of the item `id`.
 async fn original(id: i64) -> Vec<u8> {
@@ -313,7 +313,7 @@ async fn with_imagemagick_on_the_worker_every_picture_gets_its_sizes(app: Applic
 
     let id = uploaded(&app, &arts, "moving.gif", &files::gif(640, 480)).await;
     assert_eq!(media_of(id).await.expect("the media").collection_name, "medium");
-    queue.assert_pushed_times::<MediaJob>(2);
+    queue.assert_pushed_times::<MakeSize>(2);
 
     Ok(())
 }
@@ -328,12 +328,13 @@ async fn resizing_is_queued_for_a_worker_and_never_done_by_the_upload(app: Appli
     let id = uploaded(&app, &arts, "large.jpg", &files::jpeg(1600, 1200)).await;
     // Three sizes, three jobs, each for this item's media and on the library's own queue.
     let media = media_of(id).await.expect("the media");
-    queue.assert_pushed_times::<MediaJob>(3);
-    queue.assert_pushed_where::<MediaJob>(|job| job.job().media_id == media.id && job.queue() == "media");
+    queue.assert_pushed_times::<MakeSize>(3);
+    // On the queue of the sizes, which is not the one a deleted file's removal waits on.
+    queue.assert_pushed_where::<MakeSize>(|job| job.job().media_id == media.id && job.queue() == "media-sizes");
     // Each is told to keep the picture's own format, to write a JPEG at WordPress's quality,
     // and to hand the result to no program outside the application.
-    for pushed in queue.pushed::<MediaJob>() {
-        let told = pushed.job().conversion.clone().expect("a size to make");
+    for pushed in queue.pushed::<MakeSize>() {
+        let told = pushed.job().conversion.clone();
         assert!(!told.optimize, "{} is handed to an optimizer", told.name);
         assert!(told.keep_original_format, "{}", told.name);
         assert_eq!(told.quality, 82, "{}", told.name);
@@ -363,8 +364,212 @@ async fn resizing_is_queued_whatever_the_applications_default_says(app: Applicat
     let queue = laravel::queue::fake();
 
     let id = uploaded(&app, &arts, "large.jpg", &files::jpeg(400, 300)).await;
-    queue.assert_pushed_times::<MediaJob>(2);
+    queue.assert_pushed_times::<MakeSize>(2);
     assert!(media_of(id).await.expect("the media").generated_conversions.is_empty());
+
+    Ok(())
+}
+
+/// Of a JPEG's segments before its first scan, the ones on the library's list are stored and
+/// no other: whatever mark a segment has, and whatever it says it is.
+#[laravel::test(app = queued)]
+async fn of_a_jpegs_segments_only_the_ones_the_library_lists_are_stored(app: Application) -> laravel::Result<()> {
+    use img_parts::jpeg::markers;
+
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let plain = files::jpeg(120, 80);
+    const HIDDEN: &str = "HIDDEN-IN-A-SEGMENT-NOBODY-DRAWS-WITH";
+
+    for (what, marker, contents) in [
+        (
+            "a segment of a JPEG extension",
+            markers::JPG7,
+            HIDDEN.as_bytes().to_vec(),
+        ),
+        ("another", markers::JPG13, HIDDEN.as_bytes().to_vec()),
+        (
+            "the first of the JPEG extensions",
+            markers::JPG,
+            HIDDEN.as_bytes().to_vec(),
+        ),
+        ("an expand segment", markers::EXP, HIDDEN.as_bytes().to_vec()),
+        ("a hierarchical one", markers::DHP, HIDDEN.as_bytes().to_vec()),
+        (
+            "a number of lines before any scan",
+            markers::DNL,
+            HIDDEN.as_bytes().to_vec(),
+        ),
+        ("a comment", markers::COM, HIDDEN.as_bytes().to_vec()),
+        (
+            "a camera's record",
+            markers::APP1,
+            [b"Exif\0\0", HIDDEN.as_bytes()].concat(),
+        ),
+        (
+            "a list of further pictures",
+            markers::APP2,
+            [b"MPF\0", HIDDEN.as_bytes()].concat(),
+        ),
+        (
+            "the plain header's extension",
+            markers::APP0,
+            [b"JFXX\0\x13", HIDDEN.as_bytes()].concat(),
+        ),
+        (
+            "a segment named nearly as Adobe's",
+            markers::APP14,
+            [b"adobe", HIDDEN.as_bytes()].concat(),
+        ),
+        (
+            "a segment of some program's own",
+            markers::APP15,
+            HIDDEN.as_bytes().to_vec(),
+        ),
+        ("another", markers::APP3, HIDDEN.as_bytes().to_vec()),
+    ] {
+        let sent = files::jpeg_with_segment(&plain, marker, &contents);
+        assert!(files::holds(&sent, HIDDEN));
+        // A number of lines where no scan has been yet is no JPEG to the decoder: refused whole.
+        if marker == markers::DNL {
+            let said = refusal(&upload(&app, &arts, "segment.jpg", &sent).await);
+            assert!(said.contains("can't be read as the kind of picture"), "{what}: {said}");
+            continue;
+        }
+        let stored = original(uploaded(&app, &arts, "segment.jpg", &sent).await).await;
+        assert!(!files::holds(&stored, HIDDEN), "{what} ({marker:#x}) is stored");
+        assert_eq!(stored, plain, "{what} ({marker:#x}): not the picture, byte for byte");
+    }
+    // The plain header's own small copy of the picture is not copied: the header is written
+    // with a thumbnail of no size.
+    let sent = files::jpeg_with_a_thumbnail_in_its_header(&plain, 6, 4, HIDDEN.as_bytes());
+    assert!(files::holds(&sent, HIDDEN));
+    let stored = original(uploaded(&app, &arts, "thumbnail.jpg", &sent).await).await;
+    assert_eq!(stored, plain);
+    // Adobe's record is written as its twelve bytes: what follows them in its segment is not.
+    let record = b"Adobe\0\x64\0\0\0\0\x01";
+    let sent = files::jpeg_with_segment(&plain, markers::APP14, &[&record[..], HIDDEN.as_bytes()].concat());
+    let stored = original(uploaded(&app, &arts, "adobe.jpg", &sent).await).await;
+    assert!(!files::holds(&stored, HIDDEN));
+    assert_eq!(stored, files::jpeg_with_segment(&plain, markers::APP14, record));
+    assert_eq!(files::pixels(&stored), files::pixels(&sent));
+    // A colour profile is kept as it is. What it holds is not read.
+    let profile = [b"ICC_PROFILE\0\x01\x01", PROFILE].concat();
+    let sent = files::jpeg_with_segment(&plain, markers::APP2, &profile);
+    let stored = original(uploaded(&app, &arts, "profile.jpg", &sent).await).await;
+    assert_eq!(stored, sent);
+
+    Ok(())
+}
+
+/// The kinds of JPEG few programs write, as real encoders write them. Each that the decoder
+/// reads is stored as its picture, pixel for pixel, to the mark that ends it, with a film or a
+/// second picture after it left out. The one kind no decoder here reads is refused.
+#[laravel::test(app = queued)]
+async fn jpegs_of_the_rarer_kinds_are_stored_as_their_picture_alone_or_refused(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let film = b"\x00\x00\x00\x18ftypmp42 SECRET-FILM of a few seconds around the photo \xff\xd9 and on";
+    let gain_map = files::jpeg_with_segment(&files::jpeg(30, 20), img_parts::jpeg::markers::COM, b"SECRET-GAIN-MAP");
+
+    for name in ["cmyk.jpg", "cmyk-progressive.jpg", "lossless.jpg"] {
+        let whole = files::fixture(name);
+        let pixels = files::pixels(&whole);
+        for tail in [&b""[..], &film[..], &gain_map[..]] {
+            let stored = original(uploaded(&app, &arts, name, &[&whole[..], tail].concat()).await).await;
+            assert_eq!(
+                files::pixels(&stored),
+                pixels,
+                "{name} with {} bytes after it",
+                tail.len()
+            );
+            assert_eq!(stored, whole, "{name} with {} bytes after it", tail.len());
+            assert!(stored.ends_with(&[0xff, 0xd9]));
+        }
+    }
+    // Twelve bits a sample: its header is read and its picture is not decoded here, so what
+    // is stored is compared byte for byte.
+    let whole = files::fixture("twelve.jpg");
+    let stored = original(uploaded(&app, &arts, "twelve.jpg", &[&whole[..], &film[..]].concat()).await).await;
+    assert_eq!(stored, whole);
+    // A photo as a phone with a bright screen writes it: a list that says a second picture
+    // follows, and the second picture after the end of the first.
+    let phone = files::jpeg_from_a_phone(320, 240, 1);
+    let listed = files::jpeg_with_segment(
+        &phone,
+        img_parts::jpeg::markers::APP2,
+        b"MPF\0II*\0 SECRET-LIST-OF-PICTURES",
+    );
+    let sent = [&listed[..], &gain_map[..]].concat();
+    let stored = original(uploaded(&app, &arts, "bright.jpg", &sent).await).await;
+    assert_eq!(files::pixels(&stored), files::pixels(&phone));
+    assert!(stored.ends_with(&[0xff, 0xd9]) && stored.len() < listed.len());
+    for secret in ["SECRET-GAIN-MAP", "SECRET-LIST-OF-PICTURES", "MPF"] {
+        assert!(!files::holds(&stored, secret), "{secret}");
+    }
+
+    // Arithmetic coding: the decoder that would make its sizes doesn't read it, and neither
+    // does the door.
+    let said = refusal(&upload(&app, &arts, "arithmetic.jpg", &files::fixture("arithmetic.jpg")).await);
+    assert!(said.contains("can't be read as the kind of picture"), "{said}");
+    // A picture whose header leaves its height to a later segment is read as having none.
+    let said = refusal(&upload(&app, &arts, "later.jpg", &files::jpeg_whose_height_comes_later()).await);
+    assert!(said.contains("can't be read as the kind of picture"), "{said}");
+
+    Ok(())
+}
+
+/// Of a PNG's chunks, the ones no browser draws with are left out with the notes.
+#[laravel::test(app = queued)]
+async fn a_pngs_chunks_that_no_browser_draws_with_are_left_out(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let plain = files::png(200, 120);
+
+    for kind in [b"hIST", b"sBIT", b"bKGD", b"sPLT", b"tEXt", b"zzZz"] {
+        let sent = files::png_with_chunk(&plain, kind, b"HIDDEN-IN-A-CHUNK");
+        let stored = original(uploaded(&app, &arts, "chunk.png", &sent).await).await;
+        assert_eq!(stored, plain, "{}", String::from_utf8_lossy(kind));
+    }
+
+    Ok(())
+}
+
+/// A GIF is stored up to the mark that ends it. What follows the mark is no part of it.
+#[laravel::test(app = queued)]
+async fn a_gif_is_stored_to_its_end_and_no_further(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let page = b"<html><body><script>alert(document.domain)</script></body></html>";
+
+    for (what, whole) in [
+        ("one frame", files::gif(20, 20)),
+        ("the smallest", files::gif(1, 1)),
+        ("three frames with a repeat", files::gif_of_frames(64, 48, 3)),
+    ] {
+        assert_eq!(whole.last(), Some(&0x3b));
+        for tail in [
+            &page[..],
+            &files::zip()[..],
+            &[0x3b][..],
+            &[0x00, 0x3b, 0x21][..],
+            &files::gif(8, 8)[..],
+        ] {
+            let stored = original(uploaded(&app, &arts, "then.gif", &[&whole[..], tail].concat()).await).await;
+            assert_eq!(stored, whole, "{what}, with {} bytes after it", tail.len());
+        }
+        assert_eq!(
+            original(uploaded(&app, &arts, "alone.gif", &whole).await).await,
+            whole,
+            "{what}"
+        );
+    }
 
     Ok(())
 }

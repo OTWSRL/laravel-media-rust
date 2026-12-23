@@ -8,6 +8,11 @@ use laravel::db::Transaction;
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("media_items", |table| {
+            // A title, a caption or a file's name may hold any character, an emoji among them.
+            // On MySQL and MariaDB a table takes its database's character set unless it names
+            // one, and a database that is `utf8mb3` refuses such a character. Other databases
+            // have no such setting, and the schema builder says nothing to them.
+            table.charset("utf8mb4");
             table.id();
             table.string("title");
             // The text that stands in for a picture where it can't be seen.
