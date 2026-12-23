@@ -13,7 +13,9 @@ What is asked:
   connection of its database in a transaction: the upload's. So are an editor's save of a new
   title and an editor's deletion, which each hold Spatie's row of their file: by its key, since
   a server that is asked to hold the rows of an owner may look at, and so wait for, the row the
-  upload on its way has written (MariaDB did). Not asked on SQLite, where it is not so: SQLite
+  upload on its way has written (MariaDB did). And so is an editor's deletion of sixty files,
+  most of the library: asked for many rows in one statement, MySQL and MariaDB read the whole
+  table, so there each row is named by a statement of its own. Not asked on SQLite, where it is not so: SQLite
   has one writer, and whatever writes waits for a file on its way.
 - A deletion that names someone else's file beside files that are being written is refused at
   once, and holds nothing.
@@ -216,6 +218,11 @@ def nobody_waits_for_a_file_on_its_way(store):
     # Spatie's row of its file, beside the rows the upload on its way is writing.
     renamed, doomed = w.uploaded(editor, f"Editors second {mark}.pdf"), w.uploaded(editor, f"Editors third {mark}.pdf")
     gone = []
+    # And most of the library's files, twice, for a deletion of sixty at once: asked for most of
+    # a table's rows in one statement, MySQL and MariaDB read the whole table, the row the upload
+    # on its way has written among them.
+    crowds = [[w.uploaded(editor, f"Editors crowd {mark} {turn} {number}.pdf") for number in range(60)] for turn in range(2)]
+    crowd = list(crowds[1])
     honest = {
         "an editor's library page": (lambda: w.call(editor, "GET", "/admin/media", inertia=True, timeout=90), (200,)),
         "a stranger's sign-in page": (lambda: w.call(w.client(), "GET", "/admin/login", timeout=90), (200,)),
@@ -230,6 +237,9 @@ def nobody_waits_for_a_file_on_its_way(store):
         "an editor's deletion of a file": (
             lambda: w.call(editor, "POST", "/admin/media/bulk",
                            [("action", "delete"), ("ids[]", gone[-1] if gone else doomed)], timeout=90), (302, 303)),
+        "an editor's deletion of sixty files": (
+            lambda: w.call(editor, "POST", "/admin/media/bulk",
+                           [("action", "delete")] + [("ids[]", key) for key in crowds.pop(0)], timeout=90), (302, 303)),
     }
     alone = {what: timed(request) for what, (request, _) in honest.items()}
     # The control deleted the third file: the deletion beside the upload has another.
@@ -271,7 +281,10 @@ def nobody_waits_for_a_file_on_its_way(store):
     for what, (_, wanted) in honest.items():
         status, took = beside.get(what, (None, 0))
         w.holds(scenario, f"{what} is answered", status in wanted, str(status))
-        w.holds(scenario, f"{what} does not wait for the file", took < 3, f"{took} s, and {alone[what][1]} s alone")
+        # Three seconds over what it takes with no file on its way: a deletion of sixty files is
+        # itself a second or more on a busy machine, and the file is nine seconds on its way.
+        w.holds(scenario, f"{what} does not wait for the file", took < alone[what][1] + 3,
+                f"{took} s, and {alone[what][1]} s alone")
     fourteen = [small.get(number, (None, 0)) for number in range(14)]
     w.holds(scenario, "the same person's fourteen changes are each answered",
             all(status in (302, 303) for status, _ in fourteen), str(sorted({str(status) for status, _ in fourteen})))
@@ -282,6 +295,8 @@ def nobody_waits_for_a_file_on_its_way(store):
             str(small.get("refused")))
     w.check(scenario, "the editor's file afterwards", w.item(theirs), title)
     w.check(scenario, "the files the editor deleted, alone and beside the upload", (w.item(doomed), w.item(gone[-1])), (None, None))
+    w.check(scenario, "what is left of the sixty files deleted beside the upload",
+            w.sql(f"select count(*) from media_items where id in ({', '.join(str(key) for key in crowd)})"), "0")
     w.holds(scenario, "connections of the database the site holds while the file is on its way: the upload's, and at "
                       "most one beside it", out <= 2, str(out))
     w.check(scenario, "the upload itself", answers.get("upload", (None, 0))[0], 201)

@@ -418,23 +418,34 @@ fn a_character_the_database_cant_keep(error: &laravel::Error) -> bool {
 /// A row is held by its own key and by nothing else. MySQL and MariaDB hold every row that a
 /// reading which holds looks at, not only the rows it answers with, and which rows it looks at
 /// is the server's choice: asked for the rows of an owner, MariaDB walked the whole table, and
-/// so waited for the row of every upload whose file was still on its way to the store. A row
-/// named by its key is the one row looked at, on every database. So which rows they are is
-/// read beforehand, with nothing held and outside the transaction: on those two servers a
-/// transaction answers every plain reading as things stood at its first one, and the first
-/// one has to come after the rows are held, or what a worker wrote down while this waited for
-/// the row would not be in what Spatie's library then reads.
-async fn hold_media(ids: &[i64], keys: &[i64]) -> laravel::Result<Vec<Media>> {
+/// so waited for the row of every upload whose file was still on its way to the store. So
+/// which rows they are is read beforehand, with nothing held and outside the transaction: on
+/// those two servers a transaction answers every plain reading as things stood at its first
+/// one, and the first one has to come after the rows are held, or what a worker wrote down
+/// while this waited for the row would not be in what Spatie's library then reads.
+///
+/// `each_by_itself`: one statement for each key, where the database holds what it looks at
+/// ([`holds_what_it_looks_at`]). A statement that names one key looks at one row.
+async fn hold_media(ids: &[i64], keys: &[i64], each_by_itself: bool) -> laravel::Result<Vec<Media>> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
     let owners = owners_as_stored(ids)?;
-    let held: Vec<MediaRecord> = MediaRecord::query()
-        .filter(MediaRecord::id.is_in(keys.to_vec()))
-        .order_by(MediaRecord::id.asc())
-        .lock_for_update()
-        .get()
-        .await?;
+    let held: Vec<MediaRecord> = if each_by_itself {
+        let mut held = Vec::with_capacity(keys.len());
+        for key in keys {
+            let row = MediaRecord::query().filter(MediaRecord::id.eq(*key));
+            held.extend(row.lock_for_update().get().await?);
+        }
+        held
+    } else {
+        MediaRecord::query()
+            .filter(MediaRecord::id.is_in(keys.to_vec()))
+            .order_by(MediaRecord::id.asc())
+            .lock_for_update()
+            .get()
+            .await?
+    };
 
     // A row is one of these items' by what it says now that it is held.
     Ok(held
@@ -457,6 +468,19 @@ async fn media_keys(ids: &[i64]) -> laravel::Result<Vec<i64>> {
         .await?;
 
     Ok(rows.into_iter().map(|row| row.id).collect())
+}
+
+/// Whether the database holds every row that a statement which holds or deletes looks at,
+/// whether or not the row is one of those the statement names: MySQL and MariaDB do, to the end
+/// of the transaction. Which rows a statement looks at is the server's choice. Named one key,
+/// it looks at that row. Named many, it may read the whole table instead: asked to delete 200
+/// rows of 250 by their keys, both servers planned to, and so a deletion of most of a
+/// library's files held every file's row and waited for the row of an upload whose file was
+/// still on its way to the store. So on these two a change names each row in a statement of
+/// its own. PostgreSQL holds the rows a statement answers with and no other, and SQLite has
+/// no rows to hold: there one statement names them all.
+const fn holds_what_it_looks_at(driver: db::Driver) -> bool {
+    matches!(driver, db::Driver::MySql | db::Driver::MariaDb)
 }
 
 /// The key of a row Spatie's library keeps for a file.
@@ -886,9 +910,10 @@ impl<U: AdminUser> Resource for Library<U> {
                     Ok(theirs) => theirs,
                     Err(refused) => break Err(refused),
                 };
-                let done = actor::change(async |_| {
+                let done = actor::change(async |transaction| {
                     *taken.lock().unwrap_or_else(PoisonError::into_inner) = Deleted::default();
-                    let deleted = delete::<U>(&arrived, &theirs).await?;
+                    let each_by_itself = holds_what_it_looks_at(transaction.driver());
+                    let deleted = delete::<U>(&arrived, &theirs, each_by_itself).await?;
                     *taken.lock().unwrap_or_else(PoisonError::into_inner) = deleted.clone();
 
                     Ok(deleted)
@@ -1000,7 +1025,8 @@ async fn save<U: AdminUser>(
         // before it is read, as a deletion holds it: the worker's writing waits that moment,
         // or has been done and is in what is read. A record the hold doesn't reach, in an
         // application whose media have a model and a table of their own, is read as before.
-        let held = hold_media(&[item.id], media.as_slice()).await?.pop();
+        // One row, named by its one key.
+        let held = hold_media(&[item.id], media.as_slice(), true).await?.pop();
         let media = match held {
             Some(media) => Some(media),
             None => media_of(&library, &[item.id]).await?.remove(&item.id),
@@ -1082,19 +1108,34 @@ impl std::error::Error for SomeoneElseDeleted {}
 /// ([`deletable`]). Behind those rows the person is asked again, as they are now, and one
 /// file that is no longer theirs to delete refuses the whole action: the transaction ends,
 /// and the rows are as they were.
-async fn delete<U: AdminUser>(arrived: &Actor, selection: &Selection) -> laravel::Result<Deleted> {
+///
+/// `each_by_itself`: whether each row is named in a statement of its own, as it is where the
+/// database holds every row a statement looks at ([`holds_what_it_looks_at`]).
+async fn delete<U: AdminUser>(
+    arrived: &Actor,
+    selection: &Selection,
+    each_by_itself: bool,
+) -> laravel::Result<Deleted> {
     let ticked = &selection.files;
     let found: Vec<i64> = ticked.iter().map(|ticked| ticked.id).collect();
-    // The items' rows go first, in one statement: it holds them from here on, and waits here
-    // for whoever holds one. Naming exactly the rows that were read, it holds no other row
-    // and no place between rows on any of the databases.
-    let gone = Item::query().filter(Item::id.is_in(found.clone())).delete().await?;
+    // The items' rows go first: gone, they are held from here on, and this waits here for
+    // whoever holds one. Only rows that were read are named, in the order of their keys, so
+    // two deletions of the same files wait for each other and meet in no deadlock.
+    let gone = if each_by_itself {
+        let mut gone = 0;
+        for id in &found {
+            gone += Item::query().filter(Item::id.eq(*id)).delete().await?;
+        }
+        gone
+    } else {
+        Item::query().filter(Item::id.is_in(found.clone())).delete().await?
+    };
     if usize::try_from(gone).ok() != Some(found.len()) {
         // An error ends the transaction, and the rows that did go are back.
         return Err(SomeoneElseDeleted.into());
     }
     // Spatie's rows for them are held too, before anything is read without a hold: see `hold_media`.
-    let media = hold_media(&found, &selection.media).await?;
+    let media = hold_media(&found, &selection.media, each_by_itself).await?;
     // Who is asking, read again now that the rows are held. Who uploaded a file never changes.
     let rights = actor::now::<U>(arrived).await?;
     if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {

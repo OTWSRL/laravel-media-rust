@@ -182,19 +182,38 @@ driver of the application's own the framework gives no way to ask, and such a ch
 request of that session is turned away as usual. Sessions kept in a cookie can't be ended by the server at all,
 which is why the admin doesn't run on them unless told to.
 
-**What a change holds, and whom it can make wait.** A save holds the file's row, and Spatie's row for the file
-when the title changed. A deletion holds the rows of the files it deletes, and Spatie's rows for them. An upload
-holds the rows it writes itself, which nobody else knows of. So a change waits for another change of the same
-file, and for nothing else; nothing slow is done while a row of an existing file is held, since only an upload
-writes to the store. Every row is held by its own key: MySQL and MariaDB hold each row that a reading which holds
-looks at, whether or not it is one of the rows asked for, and a row named by its key is the only one looked at.
-Asked for Spatie's rows by their owner, MariaDB walked that whole table, and an editor's deletion and an editor's
-save of a title each waited eight seconds for another person's file on its way to a store made slow; held by
-their keys, each was answered in 0.03 s (`tests/waits/slow.py`, on the three servers; `tests/queries.rs`: every
-reading of a save and of a deletion that holds rows names them by their key and by nothing else). Whether a file is the person's to change is settled before any of its rows is held, by what
-the request arrived with: a save or a deletion that is refused for that holds nothing, and nobody waits for it
-(`tests/waits/waits.py` holds the rows such a change would need and finds it refused at once, on the three
-servers; `tests/queries.rs`: no statement of it holds a row). The right is then asked once more behind the rows.
+**What a change holds, and whom it can make wait.** A save holds the file's row, and Spatie's row for the file when
+the title changed. A deletion holds the rows of the files it deletes, and Spatie's rows for them. An upload holds the
+rows it writes itself, which nobody else knows of. So a change waits for another change of the same file, and for
+nothing else; nothing slow is done while a row of an existing file is held, since only an upload writes to the store.
+Every row is held by its own key, and on MySQL and MariaDB by a statement that names that one key: those two hold each
+row that a statement which holds or deletes looks at, whether or not it is one of the rows named, and which rows it
+looks at is the server's choice. Asked for Spatie's rows by their owner, MariaDB walked that whole table; asked to
+delete most of a library's files by their keys in one statement (120 of 130), both read every row. Either way the
+change then waited for the row of an upload whose file was still on its way to a store made slow, with every row it
+had passed held: an editor's deletion waited until that file was written, and on MySQL every other save waited with
+it. A statement that names one key looks at one row, so there each row has a statement of its own (two more for each
+file of a deletion); PostgreSQL holds only the rows a statement answers with, and one statement names them all.
+`tests/waits/slow.py` sends a save of a title, a deletion of one file and a deletion of sixty beside an upload on its
+way, on the three servers, and none waits for it; `tests/queries.rs` holds every statement of a save and of a deletion
+that holds rows to naming them by their key, one key each on those two. Whether a file is the person's to change is
+settled before any of its rows is held, by what the request arrived with: a save or a deletion that is refused for
+that holds nothing, and nobody waits for it (`tests/waits/waits.py` holds the rows such a change would need and finds
+it refused at once, on the three servers; `tests/queries.rs`: no statement of it holds a row). The right is then asked
+once more behind the rows.
+
+**What waits for a change waits with a connection.** A change that waits for a row another change holds keeps one of
+the copy's connections of the database while it waits (ten a copy, unless the application set another). Nothing slow
+is done while a row is held, so the wait is as long as the other change: at the most a deletion of two hundred files,
+the most one request names, which is a second or a few. One person can send that deletion and, beside it, many saves
+of files it is deleting: those saves wait for it, and when nine of them do, the copy has no connection left and
+everyone else's requests wait until the deletion is done. Measured with such a flood (a deletion of 200 files and 80
+more requests of the same person at once, the example site built for development, on an M2 Max that was busy with
+other work): the deletion took 0.9 to 1.7 s, and meanwhile an editor's page, a stranger's sign-in page and another
+author's upload were answered in 0.5 to 1.2 s, where each took 0.01 or 0.02 s alone; in a run while the machine was
+busier still, 2.1 to 5.2 s and up to 4.5 s (`tests/waits/waits.py`, on the three servers: everyone is answered,
+nothing is left waiting, no deadlock). It is bounded by the longest change, and the library does not bound how many of
+one person's changes wait at once.
 
 Two changes of the same files wait for each other and meet in no deadlock. Where the database ends a change to
 break one all the same (another program of the application that holds the same rows in another order; the places
@@ -305,7 +324,9 @@ part that is not on the list is left out:
   The colour profile (`iCCP`) is kept when it inflates to no more than 4 MB: it is stored deflated, and a few hundred
   kilobytes can say they are hundreds of megabytes, which whoever opens the picture would inflate. The largest
   profile among those Adobe's and Apple's programs install is 2 MB; one over 4 MB, or one that doesn't inflate, is
-  left out, and the picture is taken without it.
+  left out, and the picture is taken without it. A picture has one profile: the first is looked at, and every
+  further `iCCP` chunk is left out unread, since each would be inflated to learn its size and a file of 10 MB can
+  hold 2,400 of them.
 - **A WebP**: the picture, what shows through, a colour profile and the chunks of an animation are kept.
 - **What follows the picture's end is left out**, for these three and for a GIF: the few seconds of film a phone's
   motion photo carries, the second picture of a photo for bright screens (an "HDR" gain map), an archive, a page.
@@ -775,7 +796,7 @@ The admin's own two queries come first on every page: the signed-in user, and ev
 | A refused upload | 4 |
 | A save | 9, and 4 more when the title changed |
 | A save of someone else's file that is refused | 4, none of which holds a row |
-| Deleting one file | 12, and 3 more for each further file, and what the queue writes for each |
+| Deleting one file | 12, and 3 more for each further file (5 on MySQL and MariaDB), and what the queue writes for each |
 | A deletion of someone else's file that is refused | 4, none of which holds a row |
 | The Media Settings screen | 4: the saved places, and how many files each holds |
 | A bucket's form there | 3, and 2 for the form of a new one |
@@ -788,7 +809,9 @@ admin asking who is sending once more when the upload's body has arrived, two ar
 the file is written, and one is the saved places, read to learn where the file goes. A deletion reads the ticked
 files once with nothing held, to refuse it before it holds a row when one isn't the person's to delete, and then
 the keys of Spatie's rows for them, once however many files there are, so that each of those rows is held by its
-key: that reading is the twelfth, and a deletion that is refused doesn't run it. Where sessions are kept in the database or in files, each look at who is
+key: that reading is the twelfth, and a deletion that is refused doesn't run it. On MySQL and MariaDB each
+further file is five and not three: there each file's row is removed, and Spatie's row for it held, by a statement
+of its own ("What a change holds", above). Where sessions are kept in the database or in files, each look at who is
 asking before a change also asks whether the session is still stored: one query more for a save and for a
 deletion, two for an upload.
 

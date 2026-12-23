@@ -193,9 +193,13 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
     queries.take();
     bulk(&app, &eves, "delete", &three).await.assert_redirect();
     let ran = queries.take();
+    // Where the database holds every row a statement looks at, each row is named by a
+    // statement of its own: its item's row gone, and Spatie's row held, two more a file.
+    let named_one_by_one = matches!(driver().as_str(), "mysql" | "mariadb");
+    let each_deleted = EACH_DELETED + if named_one_by_one { 2 } else { 0 };
     assert_eq!(
         ran.len(),
-        DELETE + 2 * EACH_DELETED,
+        DELETE + 2 * each_deleted,
         "deleting three files ran:\n  {}",
         ran.join("\n  ")
     );
@@ -269,7 +273,8 @@ const RENAME: usize = 4;
 /// statement, as they were, the rows a server looked at were held too: on MariaDB every row of
 /// the table, so that a deletion waited for every upload whose file was on its way to the store.
 const DELETE: usize = 12;
-/// What each further file adds to a deletion: Spatie's three.
+/// What each further file adds to a deletion: Spatie's three. On MySQL and MariaDB two more:
+/// see where it is asked.
 const EACH_DELETED: usize = 3;
 /// What a deletion runs that is refused because a file is not the person's to delete: the
 /// admin's two, the filters' counts, and the one reading of the ticked files.
@@ -278,15 +283,33 @@ const REFUSED_DELETE: usize = 4;
 /// its media as the form reads them.
 const REFUSED_SAVE: usize = 4;
 
-/// Every reading among `ran` that holds rows for the rest of its transaction names them by
-/// their key and by nothing else, and there are `least` of them or more. MySQL and MariaDB hold
-/// every row such a reading looks at, whether or not it answers with it, so one that named
-/// rows by anything else could wait for rows that are nobody's to wait for. SQLite has no
-/// such reading: there the framework leaves the words out, and nothing is asked.
+/// Every statement among `ran` that holds rows for the rest of its transaction, a reading that
+/// holds or a deletion of items, names them by their key and by nothing else, and there are
+/// `least` such readings or more. MySQL and MariaDB hold every row such a statement looks at,
+/// whether or not it is one of the rows named, so one that named rows by anything else could
+/// wait for rows that are nobody's to wait for; and named many keys at once, both may read the
+/// whole table, so there each statement names one key. SQLite has no reading that holds: there
+/// the framework leaves the words out.
 fn assert_holds_rows_by_their_keys_alone(ran: &[String], least: usize) {
-    let holding: Vec<String> = ran
+    let lowered: Vec<String> = ran
         .iter()
         .map(|sql| sql.to_lowercase().replace(['`', '"'], ""))
+        .collect();
+    let one_key_each = matches!(driver().as_str(), "mysql" | "mariadb");
+    for sql in lowered.iter().filter(|sql| sql.starts_with("delete from media_items")) {
+        let condition = sql.split_once(" where ").map(|(_, rest)| rest).unwrap_or_default();
+        let keys = condition.matches('?').count() + condition.matches('$').count();
+        assert!(
+            condition.starts_with("media_items.id ") && !condition.contains(" and ") && !condition.contains(" or "),
+            "items are deleted by something other than their key: {sql}"
+        );
+        assert!(
+            !one_key_each || keys == 1,
+            "a deletion names {keys} rows at once: {sql}"
+        );
+    }
+    let holding: Vec<String> = lowered
+        .into_iter()
         .filter(|sql| sql.contains(" for update") || sql.contains(" for share"))
         .collect();
     if driver() == "sqlite" {
@@ -316,6 +339,8 @@ fn assert_holds_rows_by_their_keys_alone(ran: &[String], least: usize) {
             by_key && !condition.contains(" and ") && !condition.contains(" or "),
             "a reading holds rows it names by something other than their key: {sql}"
         );
+        let keys = condition.matches('?').count() + condition.matches('$').count();
+        assert!(!one_key_each || keys == 1, "a reading holds {keys} rows at once: {sql}");
     }
 }
 

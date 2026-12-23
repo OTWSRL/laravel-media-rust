@@ -726,6 +726,111 @@ def files_of(media):
     return sorted(found)
 
 
+def one_persons_changes_at_once_leave_everyone_else_answered():
+    """The flood for what a change holds. A deletion holds the rows of its files from its first
+    statement to its end, and whoever changes one of them meanwhile waits for it, with one of
+    the site's ten connections of the database. So the most one person can make others wait is
+    the longest change there is, with as many of their own requests waiting on it as they like:
+    an author deletes two hundred files of their own in one request (the most a request names)
+    and at the same moment sends thirty saves of one of them, thirty saves of another file of
+    theirs and twenty deletions of a third. Meanwhile an editor's page, a stranger's sign-in
+    page and another author's upload are each answered, within the seconds the deletion takes;
+    each of the author's requests is answered, none with an error; nothing waits at the server
+    afterwards; and the two hundred removals the deletion queued are then worked off.
+
+    What it shows, and prints: the person's requests that wait for the deletion's rows take
+    every connection the site has left, so everyone else waits about as long as the deletion
+    takes. That is bounded by the longest change there is, which is this one, and nothing in
+    the library makes it less: the README says so."""
+    scenario = "one person's flood"
+    arts = [sign_in("author@example.test") for _ in range(6)]
+    other, editor = sign_in("author2@example.test"), sign_in("editor@example.test")
+    mark = uuid.uuid4().hex[:6]
+    kept = uploaded(arts[0], f"Flooded {mark}.pdf")
+    twice = uploaded(arts[0], f"Flooded too {mark}.pdf")
+    many = [uploaded(arts[number % 6], f"Many {mark} {number}.pdf") for number in range(200)]
+
+    def timed(request):
+        started = time.time()
+        try:
+            status = request().status
+        except OSError as error:
+            status = type(error).__name__
+        return status, round(time.time() - started, 2)
+
+    neighbours = {
+        "an editor's library page": (lambda: call(editor, "GET", "/admin/media", inertia=True, timeout=90), 200),
+        "a stranger's sign-in page": (lambda: call(client(), "GET", "/admin/login", timeout=90), 200),
+        "another author's upload": (lambda: upload(other, f"Beside {uuid.uuid4().hex[:6]}.png", png(50, 50), timeout=90), 201),
+    }
+    alone = {what: timed(request) for what, (request, _) in neighbours.items()}
+    before, ended_before = waiting(), int(sql(DEADLOCKS) or 0)
+    theirs, beside, most = [], {}, [0]
+    over = threading.Event()
+
+    def watch():
+        while not over.is_set():
+            most[0] = max(most[0], waiting() - before)
+
+    floods = [lambda: call(arts[0], "POST", "/admin/media/bulk",
+                           [("action", "delete")] + [("ids[]", key) for key in many], timeout=180)]
+    for number in range(30):
+        floods.append(lambda n=number: call(arts[n % 6], "PUT", f"/admin/media/{many[0]}/edit",
+                                            [("values[title]", f"Going {n}")], timeout=180))
+        floods.append(lambda n=number: call(arts[n % 6], "PUT", f"/admin/media/{kept}/edit",
+                                            [("values[title]", f"Flooded {mark} {n}")], timeout=180))
+    for number in range(20):
+        floods.append(lambda n=number: call(arts[n % 6], "POST", "/admin/media/bulk",
+                                            [("action", "delete"), ("ids[]", twice)], timeout=180))
+    senders = [threading.Thread(target=lambda request=request: theirs.append(timed(request)), daemon=True)
+               for request in floods]
+    watching = threading.Thread(target=watch, daemon=True)
+    watching.start()
+    for sender in senders:
+        sender.start()
+    time.sleep(0.2)
+    asking = [threading.Thread(target=lambda what=what, request=request: beside.update({what: timed(request)}), daemon=True)
+              for what, (request, _) in neighbours.items()]
+    for thread in asking:
+        thread.start()
+    for thread in asking + senders:
+        thread.join(timeout=300)
+    over.set()
+    watching.join(timeout=60)
+    for what, (_, wanted) in neighbours.items():
+        status, took = beside.get(what, (None, 0))
+        check(scenario, f"{what}, beside the flood", status, wanted)
+        holds(scenario, f"{what} is answered within ten seconds", took < 10, f"{took} s, and {alone[what][1]} s alone")
+    count = {status: [status for status, _ in theirs].count(status) for status in sorted({str(s) for s, _ in theirs})}
+    # A save of a file that has gone meanwhile finds no such file; everything else went through.
+    holds(scenario, "each of the person's 81 requests was answered, none with an error",
+          len(theirs) == 81 and all(status in (302, 303, 404) for status, _ in theirs), str(count))
+    holds(scenario, "none of them took a minute", max(took for _, took in theirs) < 60,
+          f"the longest took {max(took for _, took in theirs)} s")
+    # The requests are answered. What the server says of waiting statements is a moment old,
+    # so it is given a few seconds to say that nothing waits any more.
+    deadline = time.time() + 10
+    while waiting() - before > 0 and time.time() < deadline:
+        time.sleep(0.2)
+    check(scenario, "what waits at the server afterwards", waiting() - before, 0)
+    check(scenario, "the two hundred files, and the file twenty deletions named",
+          (sql(f"select count(*) from media_items where title like 'Many {mark} %' or title like 'Going %'"), item(twice)),
+          ("0", None))
+    holds(scenario, "the file that was saved thirty times has one of the thirty titles",
+          str(item(kept)).startswith(f"Flooded {mark} "), str(item(kept)))
+    queued = sql("select count(*) from jobs")
+    started = time.time()
+    rest = worker("--queue=media,default,media-sizes", "--stop-when-empty")
+    rest.wait(timeout=300)
+    check(scenario, "work left, and work that failed", (sql("select count(*) from jobs"), sql("select count(*) from failed_jobs")),
+          ("0", "0"))
+    print(f"One person's flood on {SERVER}: the longest of their 81 requests took {max(took for _, took in theirs)} s; "
+          f"at most {most[0]} statements waited for a row at once; the server ended "
+          f"{int(sql(DEADLOCKS) or 0) - ended_before} deadlocks; meanwhile "
+          + "; ".join(f"{what} {beside[what][1]} s ({alone[what][1]} s alone)" for what in neighbours)
+          + f"; a worker then took {round(time.time() - started, 1)} s for the {queued} jobs it had queued.")
+
+
 def a_size_written_while_its_file_is_deleted_is_not_left_in_the_store():
     """Spatie's row of a picture is held. A worker makes a size of the picture and waits to write
     it down; then the picture is deleted, and the deletion waits too. Let go, the worker writes
@@ -1101,6 +1206,7 @@ def main():
     uploads_that_wait_for_their_turn(admin)
     an_upload_whose_sender_hung_up_keeps_its_place_until_it_is_done()
     changes_at_once_are_each_answered(admin)
+    one_persons_changes_at_once_leave_everyone_else_answered()
     a_size_written_while_its_file_is_deleted_is_not_left_in_the_store()
     a_change_that_is_refused_holds_nothing()
     two_deletions_of_one_file_delete_it_once()

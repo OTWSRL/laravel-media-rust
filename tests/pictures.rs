@@ -638,5 +638,26 @@ async fn a_pngs_colour_profile_is_kept_when_it_is_of_a_profiles_size(app: Applic
     let stored = original(uploaded(&app, &arts, "most.png", &sent).await).await;
     assert_eq!(stored, sent);
 
+    // A picture has one profile. Of two, the first is kept and the second left out; and of
+    // forty that each inflate to the most there may be, the first alone: every further one is
+    // left out without being inflated, since a file of ten megabytes can hold two and a half
+    // thousand of them, each of which would be inflated to four megabytes to learn its size.
+    let first = files::png_profile(b"the first profile");
+    let with_first = files::png_with_chunk(&plain, b"iCCP", &first);
+    let second = files::png_with_chunk(&plain, b"iCCP", &files::png_profile(b"a second profile"));
+    let both = files::png_with_chunk(&second, b"iCCP", &first);
+    assert_eq!(both.windows(4).filter(|kind| kind == b"iCCP").count(), 2);
+    let stored = original(uploaded(&app, &arts, "two-profiles.png", &both).await).await;
+    assert_eq!(stored, with_first, "a picture with two profiles");
+    let at_the_most = [&b"x\0\0"[..], &files::deflated_zeros(4)].concat();
+    let mut many = files::png_with_chunk(&plain, b"iCCP", &at_the_most);
+    let kept = many.clone();
+    for _ in 1..40 {
+        many = files::png_with_chunk(&many, b"iCCP", &at_the_most);
+    }
+    assert_eq!(many.windows(4).filter(|kind| kind == b"iCCP").count(), 40);
+    let stored = original(uploaded(&app, &arts, "forty-profiles.png", &many).await).await;
+    assert_eq!(stored, kept, "a picture with forty profiles");
+
     Ok(())
 }

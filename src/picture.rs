@@ -336,11 +336,21 @@ fn without_the_rest(
         }
         Picture::Png => {
             let mut png = Png::from_bytes(Bytes::from(bytes)).map_err(|_| Unread::NotAPicture)?;
+            // A picture has one colour profile, and a file can say thousands: each would be
+            // inflated to learn its size. So the first is looked at, and every further one is
+            // left out unread.
+            let mut profiles = 0u32;
             png.chunks_mut().retain(|chunk| {
-                PNG_KEEPS.iter().any(|keeps| **keeps == chunk.kind())
-                    // A colour profile is kept when it is one of a profile's size, and left
-                    // out, with the picture taken, when it is not.
-                    && (chunk.kind() != *PNG_PROFILE || is_a_profile_of_a_size(chunk.contents()))
+                if !PNG_KEEPS.iter().any(|keeps| **keeps == chunk.kind()) {
+                    return false;
+                }
+                if chunk.kind() != *PNG_PROFILE {
+                    return true;
+                }
+                profiles += 1;
+                // A colour profile is kept when it is one of a profile's size, and left out,
+                // with the picture taken, when it is not.
+                profiles == 1 && is_a_profile_of_a_size(chunk.contents())
             });
             png.set_exif(kept);
             png.encoder().write_to(&mut stored).map_err(|_| Unread::NotAPicture)?;
