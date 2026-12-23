@@ -417,50 +417,65 @@ def a_save_and_a_delete_that_only_waited_go_through():
 
 
 def uploads_that_wait_for_their_turn(admin):
-    """A copy looks at four uploads at a time. Two authors' uploads, two each, which is what one
-    person may have on their way, are held where they write their rows, so a fifth, an
-    editor's, waits for its turn after it was let in. The editor is changed meanwhile, and the
-    fifth must be refused when its turn comes. The fifth waits inside the site, not at the
-    server: the server is asked that the four wait, and the fifth is then given two seconds to
-    arrive, which is the one wait here that no server can be asked about."""
+    """A copy looks at four uploads at a time. Four people's uploads, one each, are held where
+    they write their rows, so a fifth, an editor's, waits for its turn after it was let in. The
+    editor is changed meanwhile, and the fifth must be refused when its turn comes.
+
+    Four people, because an upload holds its sender's own row from the moment it asks who they
+    are: the same person's second upload would wait for that row before it took a turn. The
+    site has four people who may upload besides its manager, so the contributor and the
+    subscriber are authors for as long as this runs.
+
+    The fifth waits inside the site, not at the server: the server is asked that the four wait,
+    and the fifth is then given two seconds to arrive, which is the one wait here that no
+    server can be asked about."""
     editor = "editor@example.test"
-    for change, undo, what in [(None, None, "nothing changed (the control)")] + changes_of(editor, "editor", admin):
-        scenario = f"an upload, while {what}"
-        mark = uuid.uuid4().hex[:6]
-        eves = sign_in(editor)
-        holders = [sign_in("author@example.test"), sign_in("author2@example.test")]
-        held = hold_writes_to("media_items")
-        before = waiting()
-        answers = {}
-        four = [threading.Thread(target=lambda n=number: answers.update(
-                    {n: upload(holders[n % 2], f"Turn {mark} {n}.pdf", PDF)}), daemon=True) for number in range(4)]
-        for thread in four:
-            thread.start()
-        waits = until_waiting(before + 4, "four uploads that hold every turn")
-        fifth = threading.Thread(target=lambda: answers.update(fifth=upload(eves, f"Fifth {mark}.pdf", PDF)), daemon=True)
-        fifth.start()
-        time.sleep(2)
-        try:
-            if waits and change:
-                change(eves)
-        finally:
-            held.release()
-            for thread in four + [fifth]:
-                thread.join(timeout=120)
-            if undo:
-                undo()
-        check(scenario, "the four that held the turns", sorted(answers[n].status for n in range(4) if n in answers), [201] * 4)
-        answer = answers.get("fifth")
-        holds(scenario, "the fifth was answered", answer is not None)
-        if answer is None:
-            continue
-        stored = sql(f"select count(*) from media_items where title = 'Fifth {mark}'")
-        if change:
-            check(scenario, "the fifth's answer", answer.status, 403)
-            check(scenario, "items the fifth left", stored, "0")
-        else:
-            check(scenario, "the fifth's answer", answer.status, 201)
-            check(scenario, "items the fifth left", stored, "1")
+    lent = [("contributor@example.test", "contributor"), ("subscriber@example.test", "subscriber")]
+    for email, _ in lent:
+        role_of(email, admin, "author")
+    try:
+        for change, undo, what in [(None, None, "nothing changed (the control)")] + changes_of(editor, "editor", admin):
+            scenario = f"an upload, while {what}"
+            mark = uuid.uuid4().hex[:6]
+            eves = sign_in(editor)
+            holders = [sign_in(email) for email in ["author@example.test", "author2@example.test"] + [email for email, _ in lent]]
+            held = hold_writes_to("media_items")
+            before = waiting()
+            answers = {}
+            four = [threading.Thread(target=lambda n=number: answers.update(
+                        {n: upload(holders[n], f"Turn {mark} {n}.pdf", PDF)}), daemon=True) for number in range(4)]
+            for thread in four:
+                thread.start()
+            waits = until_waiting(before + 4, "four uploads that hold every turn")
+            fifth = threading.Thread(target=lambda: answers.update(fifth=upload(eves, f"Fifth {mark}.pdf", PDF)), daemon=True)
+            fifth.start()
+            time.sleep(2)
+            # The fifth holds nothing at the server while it waits for its turn.
+            check(scenario, "what waits at the server while the fifth waits for its turn", waiting() - before, 4)
+            try:
+                if waits and change:
+                    change(eves)
+            finally:
+                held.release()
+                for thread in four + [fifth]:
+                    thread.join(timeout=120)
+                if undo:
+                    undo()
+            check(scenario, "the four that held the turns", sorted(answers[n].status for n in range(4) if n in answers), [201] * 4)
+            answer = answers.get("fifth")
+            holds(scenario, "the fifth was answered", answer is not None)
+            if answer is None:
+                continue
+            stored = sql(f"select count(*) from media_items where title = 'Fifth {mark}'")
+            if change:
+                check(scenario, "the fifth's answer", answer.status, 403)
+                check(scenario, "items the fifth left", stored, "0")
+            else:
+                check(scenario, "the fifth's answer", answer.status, 201)
+                check(scenario, "items the fifth left", stored, "1")
+    finally:
+        for email, role in lent:
+            role_of(email, admin, role)
 
 
 def an_upload_whose_sender_hung_up_keeps_its_place_until_it_is_done():

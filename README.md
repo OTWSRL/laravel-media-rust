@@ -148,11 +148,12 @@ application's own the framework gives no way to ask, and such a change goes thro
 session is turned away as usual. Sessions kept in a cookie can't be ended by the server at all, which is why the
 admin doesn't run on them unless told to.
 
-The person's own row is held from that question until the change is done, so a manager's change of that person on
-the Users screen waits for it, and the change waits for the manager's. One person's changes can then meet in a
-deadlock on MySQL and MariaDB; the database ends one of them, and the library runs it again from the start, up to
-five times (`tests/waits/waits.py` runs two uploads, two saves and two deletions of one person at once against a
-manager's save of that person, on the three servers: every one is answered, none with an error).
+The person's own row is held from that question until the change is done: for an upload, until its file is in the
+store. Whatever else writes that row waits for it: a manager's change of that person on the Users screen, the
+person's own signing out, their next change. And the change waits for a manager's. One person's changes can then
+meet in a deadlock on MySQL and MariaDB; the database ends one of them, and the library runs it again from the
+start, up to five times (`tests/waits/waits.py` runs two uploads, two saves and two deletions of one person at
+once against a manager's save of that person, on the three servers: every one is answered, none with an error).
 
 **A deleted user's files stay in the library.** An item keeps the key of the user who uploaded it. When that user
 is deleted, their files are still there, shown without a name, for whoever may edit and delete other people's
