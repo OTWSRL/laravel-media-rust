@@ -560,8 +560,8 @@ is answered 200 all the while such uploads are sent (the two-copy test sends the
 nginx is still handing such a body on when the copy answers and closes, and now and then it loses that answer
 and tells the sender `502` in its place. That is what a stranger, and someone who may not add files, may see where
 the copy said `403`, `415` or sent them to sign in: in two runs of the two-copy test between one in nine and one
-in six of their refused uploads (459 of 3,243 in the first, 922 of 6,820 in the second), and 14 and 12 of the 300
-forms held back at the sign-in. Nobody who may add files is told so: an upload of theirs that finds no place is
+in seven of their refused uploads (368 of 3,243 in the first, 922 of 6,820 in the second), and 14 and 12 of the
+300 forms held back at the sign-in. Nobody who may add files is told so: an upload of theirs that finds no place is
 answered `429` once its body has gone by, read and dropped by the copy, so there is an answer to hand back. In
 the same runs one author's 24 uploads of 10 MB at once, twenty connections kept up with such an upload each and
 four senders that kept whole uploads coming for 25 seconds were answered `201` 8 times and `429` 201 and 211
