@@ -67,8 +67,8 @@ CLIENT = {
 # How each server is asked how many statements of other connections wait for a lock.
 WAITING = {
     "postgres": f"select count(*) from pg_stat_activity where datname = '{DATABASE}' and wait_event_type = 'Lock'",
-    "mysql": "select (select count(*) from performance_schema.data_lock_waits) + (select count(*) from "
-             "information_schema.processlist where state like 'Waiting for table%')",
+    "mysql": "select (select count(*) from information_schema.innodb_trx where trx_state = 'LOCK WAIT') + (select "
+             "count(*) from information_schema.processlist where state like 'Waiting for table%')",
     "mariadb": "select (select count(*) from information_schema.innodb_lock_waits) + (select count(*) from "
                "information_schema.processlist where state like 'Waiting for table%')",
 }.get(SERVER)
