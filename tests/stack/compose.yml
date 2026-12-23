@@ -1,0 +1,115 @@
+# The two-copy test: the example site as two web copies behind a load balancer, and a queue
+# worker, with their rows in the PostgreSQL and their files in the MinIO of tests/databases.yml.
+#
+# `./test-all.sh` starts it and removes it. It is part of the same Compose project,
+# `media-tests`, and joins that project's network to reach the two servers by their names; it
+# starts and stops neither of them.
+#
+# - Every copy is the same image, with nothing writable but /tmp, which is memory: the
+#   framework writes each upload to a temporary file there as it arrives, and Spatie's media
+#   library a second one while it adds a file that is no picture. Nothing a copy holds outlives
+#   a request.
+# - Sessions, the cache and the queue are in the database, where every copy finds them.
+# - Everything this file creates carries the run's label, and is removed by that label.
+name: media-tests
+
+x-copy: &copy
+  image: ${MEDIA_STACK_IMAGE:?test-all.sh sets this}
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:mode=1777,size=64m"]
+  networks: [servers]
+  labels:
+    media-tests.run: ${MEDIA_STACK_RUN:?test-all.sh sets this}
+  environment: &settings
+    APP_NAME: Site
+    APP_ENV: production
+    APP_DEBUG: "false"
+    APP_URL: http://127.0.0.1:8961
+    APP_KEY: ${APP_KEY:?test-all.sh sets this}
+    LOG_CHANNEL: stderr
+    DB_CONNECTION: postgres
+    DATABASE_URL: postgres://postgres@postgres/media_stack
+    SESSION_DRIVER: database
+    CACHE_STORE: database
+    QUEUE_CONNECTION: database
+    BCRYPT_ROUNDS: "4"
+    # The library's files: in the store, in this run's own folder of the bucket. The copies
+    # reach the store by its name on their network; a browser is given the address this
+    # machine reaches it at.
+    MEDIA_DISK: s3
+    AWS_BUCKET: media-stack
+    AWS_ENDPOINT: http://minio:9000
+    AWS_URL: http://127.0.0.1:9961/media-stack
+    AWS_USE_PATH_STYLE_ENDPOINT: "true"
+    AWS_DEFAULT_REGION: us-east-1
+    AWS_PREFIX: ${MEDIA_STACK_RUN}/
+    AWS_ACCESS_KEY_ID: ${MEDIA_TEST_STORE_KEY:?test-all.sh sets this}
+    AWS_SECRET_ACCESS_KEY: ${MEDIA_TEST_STORE_SECRET:?test-all.sh sets this}
+
+services:
+  # Run once, before anything serves: the tables, the roles and the test accounts.
+  migrate:
+    <<: *copy
+    command: ["migrate", "--force"]
+    restart: "no"
+
+  install:
+    <<: *copy
+    command: ["admin:install"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"
+
+  seed:
+    <<: *copy
+    command: ["e2e:seed"]
+    environment:
+      <<: *settings
+      E2E_PASSWORD: ${STACK_PASSWORD:?test-all.sh sets this}
+    depends_on:
+      install:
+        condition: service_completed_successfully
+    restart: "no"
+
+  web:
+    <<: *copy
+    deploy:
+      replicas: 2
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+
+  worker:
+    <<: *copy
+    # The library's queue first, then the application's own.
+    command: ["queue:work", "--queue=media,default", "--sleep=1"]
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    stop_grace_period: 90s
+
+  proxy:
+    image: nginx:1.29-alpine
+    user: "101:101"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:mode=1777,size=64m"]
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "127.0.0.1:8961:8080"
+    depends_on: [web]
+    networks: [servers]
+    labels:
+      media-tests.run: ${MEDIA_STACK_RUN}
+
+networks:
+  # The network of tests/databases.yml, which this file joins and never makes or removes.
+  servers:
+    name: media-tests_default
+    external: true

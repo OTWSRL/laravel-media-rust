@@ -1,0 +1,19 @@
+# Only what the build reads goes to the builder: the two crates' manifests, sources, and the
+# files they embed. Everything else stays out: build folders, node_modules, git histories.
+*
+!laravel-admin-rust/Cargo.toml
+!laravel-admin-rust/src/**
+!laravel-admin-rust/dist/**
+!laravel-admin-rust/brand/**
+!laravel-admin-rust/resources/views/**
+!laravel-admin-rust/README.md
+!laravel-media-rust/Cargo.toml
+!laravel-media-rust/Cargo.lock
+!laravel-media-rust/build.rs
+!laravel-media-rust/README.md
+!laravel-media-rust/src/**
+!laravel-media-rust/database/migrations/**
+!laravel-media-rust/site/Cargo.toml
+!laravel-media-rust/site/build.rs
+!laravel-media-rust/site/src/**
+!laravel-media-rust/site/database/migrations/**

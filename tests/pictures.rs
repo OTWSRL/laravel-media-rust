@@ -115,6 +115,63 @@ async fn a_photo_taken_with_the_camera_on_its_side_stays_the_way_up_it_was(app: 
     Ok(())
 }
 
+#[laravel::test(app = create)]
+async fn a_jpeg_of_several_scans_is_stored_whole_and_what_follows_its_picture_is_not(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let fixture =
+        |name: &str| std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).expect("a fixture");
+
+    for name in [
+        "progressive.jpg",
+        "restarts.jpg",
+        "progressive-restarts.jpg",
+        "grey.jpg",
+    ] {
+        let whole = fixture(name);
+        // As it is: stored to the byte. Nothing of the picture is taken for something after it,
+        // however many scans and restart marks it has.
+        let stored = original(uploaded(&app, &arts, name, &whole).await).await;
+        assert_eq!(stored, whole, "{name}");
+        // With a film after its end, as a phone's motion photo has one; with a second picture,
+        // as one with a gain map has; with an archive; and with bytes that look like the mark
+        // that ends a picture. What is stored is the picture, to the byte, and nothing else.
+        let second = files::jpeg(40, 40);
+        for tail in [
+            &b"\x00\x00\x00\x18ftypmp42 SECRET-FILM of a few seconds around the photo"[..],
+            &second[..],
+            &files::zip()[..],
+            &[0xff, 0xd9, 0xff, 0xd9, 0xff, 0x00, 0xff, 0xd9][..],
+            &[0x00][..],
+        ] {
+            let mut sent = whole.clone();
+            sent.extend_from_slice(tail);
+            let stored = original(uploaded(&app, &arts, name, &sent).await).await;
+            assert_eq!(stored, whole, "{name} with {} bytes after it", tail.len());
+        }
+        // Cut short, it has no end to cut at: it is stored as it came, a picture as far as it goes.
+        let short = &whole[..whole.len() - 40];
+        let stored = original(uploaded(&app, &arts, name, short).await).await;
+        assert_eq!(stored, short, "{name}, cut short");
+    }
+    // A photo from a phone, with a film after it: neither the camera's record nor the film.
+    let mut sent = files::jpeg_from_a_phone(320, 240, 6);
+    let plain_pixels = files::pixels(&sent);
+    sent.extend_from_slice(b"SECRET-TEXT: a film");
+    let stored = original(uploaded(&app, &arts, "motion.jpg", &sent).await).await;
+    for secret in SECRETS {
+        assert!(!files::holds(&stored, secret), "{secret}");
+    }
+    assert_eq!(files::pixels(&stored), plain_pixels);
+    assert_eq!(files::orientation(&stored), 6);
+    assert!(stored.ends_with(&[0xff, 0xd9]));
+
+    Ok(())
+}
+
 /// The sizes of the item `id`, as the library shows them: name, width, height.
 async fn sizes_shown(app: &Application, session: &laravel::testing::TestResponse, id: i64) -> Vec<(String, u64, u64)> {
     let list = page(app, session, "/admin/media").await;
@@ -273,6 +330,15 @@ async fn resizing_is_queued_for_a_worker_and_never_done_by_the_upload(app: Appli
     let media = media_of(id).await.expect("the media");
     queue.assert_pushed_times::<MediaJob>(3);
     queue.assert_pushed_where::<MediaJob>(|job| job.job().media_id == media.id && job.queue() == "media");
+    // Each is told to keep the picture's own format, to write a JPEG at WordPress's quality,
+    // and to hand the result to no program outside the application.
+    for pushed in queue.pushed::<MediaJob>() {
+        let told = pushed.job().conversion.clone().expect("a size to make");
+        assert!(!told.optimize, "{} is handed to an optimizer", told.name);
+        assert!(told.keep_original_format, "{}", told.name);
+        assert_eq!(told.quality, 82, "{}", told.name);
+        assert!(["thumbnail", "medium", "large"].contains(&told.name.as_str()));
+    }
     // And nothing was resized by the request: one file is stored, the picture itself.
     assert!(media.generated_conversions.is_empty());
     assert_eq!(stored_files().await, std::slice::from_ref(&media.original_path));

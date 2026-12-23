@@ -333,3 +333,19 @@ pub fn gif_cut_short() -> Vec<u8> {
 
     bytes
 }
+
+/// A whole WebP with an archive after its end.
+pub fn webp_then_an_archive() -> Vec<u8> {
+    let mut bytes = webp(120, 80);
+    bytes.extend_from_slice(&zip());
+
+    bytes
+}
+
+/// A whole JPEG with an archive after its end.
+pub fn jpeg_then_an_archive() -> Vec<u8> {
+    let mut bytes = jpeg(120, 80);
+    bytes.extend_from_slice(&zip());
+
+    bytes
+}

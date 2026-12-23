@@ -287,6 +287,19 @@ async fn a_file_that_is_two_things_at_once_is_refused_or_stored_as_the_picture_a
         files::png(200, 120),
         "the stored file is the picture, byte for byte"
     );
+    // The same for a WebP.
+    let id = uploaded(&app, &arts, "both.webp", &files::webp_then_an_archive()).await;
+    let stored = stored_bytes(&media_of(id).await.expect("the media").original_path).await;
+    assert!(!files::holds(&stored, "index.html") && !files::holds(&stored, "PK\u{3}\u{4}"));
+    assert_eq!(stored, files::webp(120, 80));
+    // And for a JPEG, which is cut off at the mark that ends its picture.
+    let both = files::jpeg_then_an_archive();
+    assert!(files::holds(&both, "index.html"));
+    let id = uploaded(&app, &arts, "both.jpg", &both).await;
+    let stored = stored_bytes(&media_of(id).await.expect("the media").original_path).await;
+    assert!(!files::holds(&stored, "index.html") && !files::holds(&stored, "PK\u{3}\u{4}"));
+    assert!(stored.ends_with(&[0xff, 0xd9]));
+    assert_eq!(files::pixels(&stored), files::pixels(&files::jpeg(120, 80)));
 
     Ok(())
 }

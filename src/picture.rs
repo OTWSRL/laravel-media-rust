@@ -14,7 +14,7 @@ use std::io::Cursor;
 
 use image::metadata::Orientation;
 use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
-use img_parts::jpeg::{Jpeg, markers};
+use img_parts::jpeg::{Jpeg, JpegSegment, markers};
 use img_parts::png::Png;
 use img_parts::webp::WebP;
 use img_parts::{Bytes, ImageEXIF};
@@ -116,6 +116,44 @@ fn jpeg_keeps(marker: u8, contents: &[u8]) -> bool {
     }
 }
 
+/// Where a JPEG's picture ends, in what follows the header of its first scan: just past the
+/// mark that ends it. `None` when no such mark is found, as in a file that was cut short:
+/// then nothing follows the picture, and nothing is cut.
+///
+/// What is walked is JPEG's own outermost layer and nothing inside it. In a scan's data a
+/// byte of all ones is followed by a zero, which makes the two a byte of data, or by a restart
+/// mark, or by more bytes of all ones, which are padding. Anything else after it is a mark:
+/// the end of the picture, or the beginning of a segment that says its own length, such as
+/// the tables and the header of the next scan of a picture stored in several.
+fn end_of_jpeg(rest: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += rest.get(at..)?.iter().position(|byte| *byte == markers::P)?;
+        let mark = *rest.get(at + 1)?;
+        match mark {
+            markers::EOI => return Some(at + 2),
+            // Padding: the mark, if this is one, starts at the next byte.
+            markers::P => at += 1,
+            markers::Z | markers::RST0..=markers::RST7 => at += 2,
+            // A segment that says its own length: tables, the header of a further scan, an
+            // application's own. These are the marks `img-parts` reads a length after.
+            markers::SOF0..=markers::SOF15
+            | markers::SOS..=markers::EXP
+            | markers::APP0..=markers::APP15
+            | markers::JPG0..=markers::JPG13
+            | markers::COM => {
+                let length = usize::from(u16::from_be_bytes([*rest.get(at + 2)?, *rest.get(at + 3)?]));
+                if length < 2 {
+                    return None;
+                }
+                at += 2 + length;
+            }
+            // Any other mark stands alone.
+            _ => at += 2,
+        }
+    }
+}
+
 /// A PNG's chunks that are the picture, its colours or its animation. Text, time stamps, the
 /// camera's record and every chunk this list doesn't name are left out.
 const PNG_KEEPS: [&[u8; 4]; 19] = [
@@ -133,9 +171,20 @@ fn without_the_rest(picture: Picture, bytes: Vec<u8>, orientation: Orientation) 
     let mut stored = Vec::with_capacity(bytes.len());
     match picture {
         Picture::Jpeg => {
-            let mut jpeg = Jpeg::from_bytes(Bytes::from(bytes)).ok()?;
+            let sent = Bytes::from(bytes);
+            let mut jpeg = Jpeg::from_bytes(sent.clone()).ok()?;
             jpeg.segments_mut()
                 .retain(|segment| jpeg_keeps(segment.marker(), segment.contents()));
+            // The last segment read holds the first scan and, as one piece, the rest of the
+            // file: the further scans, the mark that ends the picture, and whatever follows
+            // it. It is given back cut off at that mark.
+            if let Some(scans) = jpeg.segments_mut().last_mut().filter(|last| last.has_entropy()) {
+                let rest = scans.len_with_entropy() - scans.len();
+                let rest = sent.slice(sent.len().checked_sub(rest)?..);
+                if let Some(end) = end_of_jpeg(&rest) {
+                    *scans = JpegSegment::new_with_entropy(scans.marker(), scans.contents().clone(), rest.slice(..end));
+                }
+            }
             jpeg.set_exif(kept);
             jpeg.encoder().write_to(&mut stored).ok()?;
         }
@@ -210,4 +259,65 @@ pub(crate) fn read(picture: Picture, bytes: Vec<u8>, max_pixels: u64) -> Result<
         height,
         bytes: stored,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_jpegs_picture_ends_at_the_mark_that_ends_it_and_at_no_byte_that_looks_like_one() {
+        // Data, then the end.
+        assert_eq!(end_of_jpeg(&[1, 2, 3, 0xff, 0xd9]), Some(5));
+        assert_eq!(end_of_jpeg(&[0xff, 0xd9, 9, 9, 9]), Some(2));
+        // A byte of all ones in the data is followed by a zero, and the two are data: an end
+        // mark's second byte after them is data too.
+        assert_eq!(end_of_jpeg(&[0xff, 0x00, 0xd9, 0xff, 0xd9, 7]), Some(5));
+        // Restart marks and padding are passed over.
+        assert_eq!(
+            end_of_jpeg(&[1, 0xff, 0xd0, 2, 0xff, 0xd7, 0xff, 0xff, 0xff, 0xd9, 7]),
+            Some(10)
+        );
+        // A segment between two scans says its own length, and what it holds is not read:
+        // here it holds the two bytes of an end mark.
+        assert_eq!(
+            end_of_jpeg(&[1, 0xff, 0xc4, 0x00, 0x04, 0xff, 0xd9, 2, 0xff, 0xd9, 7, 7]),
+            Some(10)
+        );
+        // The header of a further scan likewise, and the data after it is walked as data.
+        assert_eq!(
+            end_of_jpeg(&[0xff, 0xda, 0x00, 0x03, 0xd9, 5, 0xff, 0x00, 0xff, 0xd9]),
+            Some(10)
+        );
+        // No end: a file cut short, a length that runs past the end, a length that is none.
+        for cut in [
+            &[][..],
+            &[1, 2, 3],
+            &[1, 0xff],
+            &[0xff, 0x00, 0xd9],
+            &[0xff, 0xc4, 0x00, 0x09, 0xff, 0xd9],
+            &[0xff, 0xc4, 0x00],
+            &[0xff, 0xc4, 0x00, 0x01, 0xff, 0xd9],
+            &[0xff, 0xff, 0xff],
+        ] {
+            assert_eq!(end_of_jpeg(cut), None, "{cut:?}");
+        }
+    }
+
+    #[test]
+    fn the_walk_reads_each_byte_once_however_the_file_is_made() {
+        // Megabytes of the bytes that make a walk go on: none takes longer than its length.
+        for unit in [
+            &[0xff][..],
+            &[0xff, 0x00],
+            &[0xff, 0xd0],
+            &[0xff, 0xc4, 0x00, 0x02],
+            &[0x00],
+        ] {
+            let long: Vec<u8> = unit.iter().copied().cycle().take(8 * 1024 * 1024).collect();
+            let started = std::time::Instant::now();
+            assert_eq!(end_of_jpeg(&long), None);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{unit:?}");
+        }
+    }
 }

@@ -266,6 +266,24 @@ async fn each_of_the_two_rights_over_others_files_opens_its_own_door_and_no_othe
     );
     assert_eq!(item(file).await.expect("the file").title, "Corrected");
 
+    // Asked of the library itself, past the admin's look at who may be in it: still nothing.
+    let past = app
+        .put(format!("/admin/direct/{file}"))
+        .with_cookies_from(&ottos)
+        .form(form(&[("title", "Otto's")]))
+        .await;
+    assert_eq!(past.status().as_u16(), 403);
+    let past = app
+        .post("/admin/direct/bulk")
+        .with_cookies_from(&ottos)
+        .form([
+            ("action".to_owned(), "delete".to_owned()),
+            ("ids[]".to_owned(), file.to_string()),
+        ])
+        .await;
+    assert_eq!(past.status().as_u16(), 403);
+    assert_eq!(item(file).await.expect("the file").title, "Corrected");
+
     let cleos = enter(&app, "Cleo").await;
     assert_eq!(
         save(&app, &cleos, file, &[("title", "Cleo's")]).await.status().as_u16(),
