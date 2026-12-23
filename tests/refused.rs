@@ -657,3 +657,36 @@ async fn no_picture_is_taken_that_the_workers_own_decoder_refuses(app: Applicati
 
     Ok(())
 }
+
+/// Spatie's provider comes along with this package. It serves the two files of its own upload
+/// component, which nothing here uses, and the addresses that component would send files to
+/// are not mounted: there is one door for a file, and it is the library's.
+#[laravel::test(app = queued)]
+async fn spaties_own_upload_addresses_are_not_mounted(app: Application) -> laravel::Result<()> {
+    use laravel::http::client::Attachment;
+
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+
+    for session in [None, Some(&arts)] {
+        let mut sent = app
+            .post("/media-library/uploads")
+            .attach("file", Attachment::from_data(files::png(20, 20), "photo.png"));
+        let mut removed = app.delete("/media-library/uploads/1");
+        if let Some(session) = session {
+            sent = sent.with_cookies_from(session);
+            removed = removed.with_cookies_from(session);
+        }
+        assert_eq!(sent.await.status().as_u16(), 404);
+        assert_eq!(removed.await.status().as_u16(), 404);
+    }
+    assert_nothing_stored().await;
+    assert_eq!(rows("temporary_uploads").await, 0);
+    // What the README says is served, is: to anyone.
+    for file in ["uploads.js", "uploads.css"] {
+        app.get(format!("/vendor/media-library/{file}")).await.assert_ok();
+    }
+
+    Ok(())
+}

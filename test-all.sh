@@ -7,23 +7,25 @@
 # It is the check before a push; the whole script is the check before a release.
 #
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
-# the library in a real bucket, the browser tests of the library's screens (the example site on
-# 127.0.0.1:8961, started and stopped by the test runner), and the two-copy test: the example site built into an image,
-# two web copies behind a load balancer and a queue worker, their rows in PostgreSQL and their
-# files in MinIO.
+# the library in a real bucket, the test of changes that wait on each of those three (the
+# example site on 127.0.0.1:8963, started and stopped by tests/waits/waits.sh), the browser
+# tests of the library's screens (the example site on 127.0.0.1:8961, started and stopped by
+# the test runner), and the two-copy test: the example site built into an image, two web copies
+# behind a load balancer and a queue worker, their rows in PostgreSQL and their files in MinIO.
 #
 # What it uses, and what it starts and removes:
 # - The four servers of tests/databases.yml, the Compose project `media-tests`: PostgreSQL on
 #   54961, MySQL on 33961, MariaDB on 33962 and MinIO on 9961, on this machine's own address.
 #   They have to be running: ./tests/servers.sh up starts them, and this script never starts,
 #   stops or removes one. On them it makes and drops only its own databases (`media_tests`,
-#   `media_stack` and the copies of the first that the framework makes for tests running at
+#   `media_waits`, `media_stack` and the copies of the first that the framework makes for tests running at
 #   once, and the databases of three bytes a character named `media_tests_mb3_...`) and writes
 #   only into its own folders of the two buckets.
 # - One run at a time: a second run would drop the first one's databases under it. The script
 #   keeps a lock (the folder named below, with its process number in it) from before it drops
 #   anything until it ends, and refuses to start while another run that is alive holds it.
-# - The two-copy stack, which it starts on 127.0.0.1:8961 and removes: every container and the
+# - The two-copy stack, which it starts on 127.0.0.1:8961 (and each copy on 8971 and 8972, for
+#   the test alone) and removes: every container and the
 #   image carry a label with this run's own number, and at the end what carries that label is
 #   removed, and nothing else, whatever happened.
 # - The store's key and secret are asked of the store's container, and the test accounts'
@@ -175,7 +177,7 @@ done
 # tests' database by the exact names the framework gives its copies.
 drop() {
     case "$2" in
-        media_tests | media_stack) ;;
+        media_tests | media_stack | media_waits) ;;
         media_tests_mb3_table_unit_* | media_tests_mb3_unit_* | media_tests_unit_* | media_tests_*)
             number=${2#media_tests_}
             number=${number#mb3_}
@@ -236,6 +238,7 @@ tidy_up() {
         drop_copies
         for server in postgres mysql mariadb; do
             drop "$server" media_tests
+            drop "$server" media_waits
         done
         drop postgres media_stack
     fi
@@ -250,11 +253,12 @@ made_databases=yes
 drop_copies
 for server in postgres mysql mariadb; do
     drop "$server" media_tests
+    drop "$server" media_waits
 done
 drop postgres media_stack
-postgres -qc "CREATE DATABASE media_tests" -c "CREATE DATABASE media_stack"
-mysql -e "CREATE DATABASE media_tests"
-mariadb -e "CREATE DATABASE media_tests"
+postgres -qc "CREATE DATABASE media_tests" -c "CREATE DATABASE media_stack" -c "CREATE DATABASE media_waits"
+mysql -e "CREATE DATABASE media_tests" -e "CREATE DATABASE media_waits"
+mariadb -e "CREATE DATABASE media_tests" -e "CREATE DATABASE media_waits"
 # Databases created with a character set of three bytes a character, for tests/characters.rs.
 # The framework gives each running test a numbered copy of the database it is told, and would
 # make a missing copy with the server's own set, which keeps every character: so the copies
@@ -294,6 +298,13 @@ LIST
 
 packed_crate
 
+# Requests that wait for a row another connection holds, which the Rust tests can't make: each
+# of those runs in one transaction on one connection.
+for server in postgres mysql mariadb; do
+    step "Changes that wait, on $server"
+    ./tests/waits/waits.sh "$server"
+done
+
 step "Browser tests of the library's screens, on SQLite with files in a folder"
 # The stack below serves on the same port, so this comes first and ends before it starts.
 if lsof -nP -iTCP:8961 -sTCP:LISTEN >/dev/null 2>&1; then
@@ -312,8 +323,18 @@ if [ -n "$theirs" ]; then
     echo "Look at them, remove them, and run this again." >&2
     exit 1
 fi
-if lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "Something is already listening on port $PORT, which the two-copy test uses. Stop it and run this again." >&2
+for port in $PORT 8971 8972; do
+    if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1; then
+        echo "Something is already listening on port $port, which the two-copy test uses. Stop it and run this again." >&2
+        exit 1
+    fi
+done
+# The stack gives its load balancer one fixed address on the servers' network, and tells its
+# copies to believe that address alone. So the network has to be the one tests/databases.yml names.
+subnet=$(docker network inspect media-tests_default --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
+if [ "$subnet" != "172.31.96.0/24" ]; then
+    echo "The servers' network has the addresses '$subnet', and tests/databases.yml names 172.31.96.0/24." >&2
+    echo "The servers were started from an earlier file: ./tests/servers.sh down, then ./tests/servers.sh up." >&2
     exit 1
 fi
 

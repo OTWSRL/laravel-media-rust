@@ -6,3 +6,6 @@
 
 # The browser tests' application runs in a folder of its own.
 /e2e/.run
+
+# The test of changes that wait runs the application in a folder of its own.
+/tests/waits/.run

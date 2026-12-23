@@ -9,8 +9,10 @@ Files are stored, and pictures resized, by [Spatie's media library](https://gith
 them by hand: whatever else in the application uses Spatie's library finds the files there as Spatie keeps them. What
 the package adds is the list of what was uploaded, the rules for what may be, and the screens.
 
-It is a Rust-only package. Everything a browser runs for it is part of the admin, which fetches it only on the
-screens that use it.
+It is a Rust-only package. What a browser runs for its screens is part of the admin, which fetches it on the screens
+that use it. Spatie's provider, which comes along, also serves the script and the style sheet of its own upload
+component to anyone, at `/vendor/media-library/uploads.js` and `uploads.css`. This package doesn't use them, and the
+addresses that component would send files to are not mounted.
 
 It is early, and so is everything under it: Laravel Rust is in beta (0.4), and Spatie's crate is at 0.1.
 
@@ -51,12 +53,20 @@ framework's `jobs` and `failed_jobs` tables (`laravel::queue::tables!()` in a mi
 ```sh
 cargo run -- migrate
 cargo run -- admin:install        # creates the three capabilities below and gives them to the roles
-cargo run -- queue:work --queue=media,default     # the worker that makes a picture's smaller sizes
+cargo run -- queue:work --queue=media,media-sizes,default   # the worker: removals, then sizes, then the rest
 ```
 
-The worker is part of the installation, not an extra: nothing is resized inside the request that uploads a file. It
-is the application's own binary, run with `queue:work`. Spatie's library puts its work on a queue named `media`
-(`MEDIA_QUEUE`), so the worker is told to take that queue too.
+The worker is part of the installation, not an extra: a picture's sizes are made by it, and so is the removal of a
+deleted file's own files. It is the application's own binary, run with `queue:work`, and it takes the queues in the
+order they are named. Name them in this order:
+
+- `media` (`MEDIA_QUEUE`, Spatie's setting): the removal of deleted files.
+- `media-sizes`: the sizes of new pictures. The name is fixed.
+- `default`: the application's own work.
+
+A deleted file's address answers until its removal has run, so the removals go first: with the sizes on the same
+queue, or named before it, one person's pictures would keep a file someone deleted at its address until every one of
+their sizes was made. See "Sizes" for what remains.
 
 ### One media library for the application
 
@@ -116,8 +126,15 @@ As in WordPress:
 - Deleting several files at once looks at every ticked file before it deletes the first: one that isn't the person's
   to delete refuses the whole action, and nothing is changed.
 
-Every change reads who is asking again inside its transaction, with the file's row held, and is refused when the
-account was taken back in the meantime (a new password) or lost the right.
+A save and a deletion read who is asking again inside their transaction, with the file's row held, and an upload
+when its turn has come: each is refused when the account was given a new password in the meantime, or lost the
+role or the right it needs (`tests/waits/waits.py` holds it, on PostgreSQL, MySQL and MariaDB).
+
+**A deleted user's files stay in the library.** An item keeps the key of the user who uploaded it. When that user
+is deleted, their files are still there, shown without a name, for whoever may edit and delete other people's
+files. Where an application's users table gives a deleted user's key to the next new user (a SQLite table made
+without `AUTOINCREMENT` does), the new user is taken for the uploader of those files. Delete a user's files, or
+keep their key from being given out again.
 
 ## What the library takes
 
@@ -131,8 +148,9 @@ A list of types, and nothing that isn't on it:
 | Audio | `mp3`, `m4a`, `ogg`, `oga`, `wav`, `flac` |
 | Video | `mp4`, `m4v`, `mov`, `webm`, `ogv` |
 
-No SVG, no HTML, no XML, no script, no style sheet, no plain text, no archive: nothing a browser runs, and nothing
-that can't be told from something a browser runs.
+No SVG, no HTML, no XML, no script, no style sheet and no plain text: what a browser runs, and what can't be told
+from it, is not on the list. A plain ZIP is not on it either. The newer office documents (`docx`, `xlsx`, `pptx`,
+`ppsx`, `odt`, `ods`, `odp`) are ZIP archives by design: see point 3.
 
 A file is taken when all of this holds, asked in this order before Spatie's library sees the file:
 
@@ -142,10 +160,16 @@ A file is taken when all of this holds, asked in this order before Spatie's libr
 2. **It is not empty and no larger than the largest file taken** (`MEDIA_MAX_FILE_SIZE`, Spatie's setting: 10 MB
    unless set). The admin reads no more of a request than that and a little for the form around it, and reads nothing
    at all of an upload from someone who may not upload.
-3. **Its content is the type its ending stands for.** The content is read, never the type a browser claimed. A
-   picture named as another kind of picture is refused too.
-4. **A picture can be read as that kind of picture**, by its header and by its structure, and has no more pixels
-   than `MEDIA_MAX_PIXELS`, nor a side longer than 32,768.
+3. **Its content is the type its ending stands for.** The content is read, not the type a browser claimed. A
+   picture named as another kind of picture is refused too. An office document that is a ZIP must be laid out as
+   that kind of document: the part that names its parts' types and its main part (`word/document.xml`,
+   `xl/workbook.xml`, `ppt/presentation.xml`), or, for OpenDocument, a first entry named `mimetype`, stored as it
+   is, that holds exactly the type. What else such an archive holds is not looked at.
+4. **A picture can be read as that kind of picture**, by its header and by its structure. It has no more pixels than
+   `MEDIA_MAX_PIXELS`, nor a side longer than 32,768, and decoded it takes no more than four bytes for each of
+   those pixels: a picture of 16 bits a channel takes twice what one of 8 does, so it is taken up to half the
+   pixels. The header is what is read. A picture whose header is true and whose data no decoder makes a picture
+   of is taken, stored and shown as it is, and gets no sizes.
 
 A refused upload leaves nothing behind: no row, no file, no queued work.
 
@@ -166,15 +190,17 @@ type and not something else wearing its name.
 What is left, and what to do about it:
 
 - **A file that is two things at once.** A page that merely begins like a picture is refused: its structure is read,
-  not only its first bytes. A JPEG, a PNG or a WebP with something appended after its end (an archive, say), or tucked
-  into a comment or a part of some program's own, is stored without it, because such a picture is written again from
-  its own parts (below). A GIF is walked block by block to its end and stored as it was. A PDF, an office document,
-  a sound or a film is checked by its beginning and stored as it was. Such a file can still hold anything further in.
-  It is served under its own type, which no current browser reads as a page. The one way it could run is a page that
-  names it as a script, on a site whose own content security policy allows scripts from where the library's files
-  are served.
-- **So never allow scripts from the library's address.** The admin's own policy names that address for pictures and
-  for nothing else. On a local disk the framework serves each file with `X-Content-Type-Options: nosniff` and a
+  not only its first bytes. A picture that is also something else after its end is not refused: it is stored as the
+  picture alone. A JPEG, a PNG, a WebP or a GIF with something appended after its end (an archive, a page) is stored
+  up to its end. A JPEG, a PNG or a WebP is written again from the parts on a list (below), so a comment or a part of
+  some program's own is left out. The parts that are kept are kept as they are, and what they hold is not read: a
+  colour profile, a table and the picture's own data can each carry bytes that are no part of the picture. A PDF, a
+  sound or a film is checked by its beginning, an office document by its layout, and each is stored as it was. Such
+  a file can hold anything further in. It is served under its own type, which no current browser reads as a page.
+  The one way it could run is a page that names it as a script, on a site whose own content security policy allows
+  scripts from where the library's files are served.
+- **So don't allow scripts from the library's address.** The admin's own policy names that address for pictures, in
+  `img-src` alone. On a local disk the framework serves each file with `X-Content-Type-Options: nosniff` and a
   sandbox. On a bucket nothing sets those: put a content delivery network in front that adds `nosniff`, and serve the
   library from a host name of its own, not from the site's.
 - **A PDF or an office document is whatever its author made it.** The library says nothing about macros or links
@@ -186,15 +212,24 @@ What is left, and what to do about it:
 ## What is stored of a picture
 
 A JPEG, a PNG or a WebP is taken apart into its segments and written again **without decoding the picture**: the
-stored picture is, pixel for pixel, the one that was sent. Left out on the way is everything a camera, a phone or an
-editing program wrote beside it:
+stored picture is, pixel for pixel, the one that was sent. What is written is a list of parts for each kind, and a
+part that is not on the list is left out:
 
-- where the photo was taken (GPS), when, with which camera, and the small copies of the uncropped original a camera
-  record can hold (EXIF);
-- an editing program's notes (XMP, IPTC, Photoshop's block), comments, text chunks and time stamps;
-- every part the library has no name for;
-- anything after the picture's end: the few seconds of film a phone's motion photo carries, a second picture, an
-  archive.
+- **A JPEG**: of the segments before its first scan, the frame's header, the tables (Huffman, arithmetic,
+  quantisation), the restart interval and the scan's header are kept; so is a colour profile, and the plain header
+  (`JFIF`) and Adobe's record of the colours, each written as its fixed fields alone. Left out are a camera's record
+  (EXIF: where the photo was taken, when, with which camera, and the small copies of the uncropped original it can
+  hold), the plain header's own thumbnail, an editing program's notes (XMP, IPTC, Photoshop's block), comments, and
+  every segment with another mark. From the first scan to the mark that ends the picture, the file is kept as it
+  is: what lies between the scans of a progressive picture is not sorted.
+- **A PNG**: the header, the palette, the picture's data, what shows through, the colour chunks a browser draws by
+  (`gAMA`, `cHRM`, `sRGB`, `iCCP`, `cICP`, `mDCV`, `cLLI`), `pHYs` and the chunks of an animation are kept. Text
+  chunks, time stamps, the camera's record and every other chunk are left out, `hIST`, `sBIT` and `bKGD` among them.
+- **A WebP**: the picture, what shows through, a colour profile and the chunks of an animation are kept.
+- **What follows the picture's end is left out**, for these three and for a GIF: the few seconds of film a phone's
+  motion photo carries, the second picture of a photo for bright screens (an "HDR" gain map), an archive, a page.
+
+A part that is kept is kept as it is. What a colour profile, a table or the picture's data holds is not read.
 
 Kept, because a browser draws the picture by them: **the colour profile** and **which way up the picture is**. The
 orientation is the one thing kept of a camera's record, written as a new record of that one number, so a photo taken
@@ -208,10 +243,14 @@ no such mark and is stored as it came.
 
 What follows from it, and what is not done:
 
-- **A photo with a second picture after it is stored as its first.** Some phones append a gain map for bright
-  screens (an "HDR" photo). The stored photo is the ordinary one, as every other program shows it.
-- **A GIF** is stored as it was sent. It can carry a comment and an editing program's notes, though not a camera's
-  record.
+- **A photo with a second picture after it is stored as its first.** The stored photo is the ordinary one, as every
+  other program shows it.
+- **A JPEG the decoder doesn't read is refused or gets no sizes.** One with arithmetic coding is refused: its header
+  can't be read. One of twelve bits a sample is taken, stored and shown as it is, and gets no sizes. Baseline,
+  progressive, lossless and four-channel (CMYK) JPEGs are stored and resized (`tests/pictures.rs`, on files written
+  by libjpeg-turbo and ImageMagick).
+- **A GIF** is stored as it was sent, up to the mark that ends it. It can carry a comment and an editing program's
+  notes, though not a camera's record.
 - **A PDF, an office document, a sound or a film** is stored as it was sent, with whatever its author's program
   wrote into it: an author's name, a place.
 
@@ -243,14 +282,48 @@ GIF or a WebP is kept as it is and shown as it is at every size. To give them si
 in the worker's image and set `MEDIA_IMAGEMAGICK=true`. Spatie's documentation says to sandbox it: it then runs on
 bytes that were uploaded. This package's tests don't run ImageMagick.
 
+With it on, a GIF or a WebP that moves is opened frame by frame, so the pixel limit then counts every frame: the
+frames times the screen are held to `MEDIA_MAX_PIXELS`. Spatie's library starts `magick`, and this package can't
+bound what that program takes. Give the worker's environment ImageMagick's own limits: `MAGICK_MEMORY_LIMIT`,
+`MAGICK_DISK_LIMIT` (its temporary files, in the worker's `/tmp`) and `MAGICK_TIME_LIMIT`.
+
 A copy looks at four uploads at a time, and further ones wait their turn: each may hold a picture in memory twice
 over, so uploads take at most eight times the largest picture of a copy's memory. A picture's file is at most 64 MB
 however large `MEDIA_MAX_FILE_SIZE` is set: a film is handed on as a stream, a picture is not.
 
-A worker holds one picture at a time (`--concurrency`), decoded, at about four bytes a pixel: 160 MB for the largest
-picture the default `MEDIA_MAX_PIXELS` takes, and each size is a job of its own that reads the picture again. Set
-`MEDIA_MAX_PIXELS` to what the worker's memory allows: 24,000,000 for about 100 MB. A job that runs out of memory or
-time is tried three times and then lies in `failed_jobs`; the file stays in the library, shown as it is.
+**What a worker's memory has to be.** A worker holds one picture at a time (`--concurrency`, which is 1 unless
+set), decoded, and each size is a job of its own that reads the picture again. How much that takes was measured.
+Each picture below was uploaded once to a worker container started for it, at the largest the default
+`MEDIA_MAX_PIXELS` lets in (6324 × 6324, 40.0 megapixels, unless said), and got its three sizes; the number is the
+most memory the container held, as the kernel counted it (`memory.peak`). The build was the example site's image
+(`tests/stack/Dockerfile`: Debian, the `stack` profile, `opt-level = 1`), in Docker Desktop on an Apple M2 Max
+(linux/arm64), on 23 December 2026.
+
+| Picture | Most memory |
+| --- | --- |
+| none: a worker that waits | 14 MB |
+| PNG, 8-bit grey | 148 MB |
+| PNG, 8-bit colour, interlaced or not | 227 MB |
+| PNG, 8-bit colour with what shows through; a palette with it; 16-bit grey with it | 266 MB |
+| PNG, 16-bit colour, 5163 × 5163 (26.7 megapixels: the most taken at six bytes a pixel) | 250 MB |
+| PNG, 16-bit colour with what shows through, 6324 × 3162 (20.0 megapixels: the most at eight) | 217 MB |
+| JPEG, baseline, of three or of four channels | 229 MB |
+| JPEG, progressive, of three channels | 243 MB |
+| JPEG, progressive, of four channels (CMYK) | 320 MB |
+
+Give a worker **512 MB**: the most that was measured, with room to spare. `tests/stack/compose.yml` holds its
+worker to that, and `./test-all.sh` uploads the three heaviest kinds there and checks that each got its sizes and
+that the worker was not killed. A worker held to less is killed by one such picture and, since the job is tried
+again, killed again when it is back. Where a worker must be smaller, lower `MEDIA_MAX_PIXELS`: what a picture takes
+grows with its pixels, at about eight bytes a pixel for the heaviest kind. With `--concurrency` above 1, it is this
+much for each picture being resized at once.
+
+`MEDIA_MAX_PIXELS` above 64,000,000 is read as that: Spatie's library decodes no larger picture.
+
+A size that fails for a reason that may pass (the store, the database, a worker that ran out of time) is tried three
+times and then lies in `failed_jobs`; the file stays in the library, shown as it is. A picture that can't be decoded
+(its header is true and its data is not a picture) ends its job with a warning in the log: it is not tried again,
+and nothing is kept in `failed_jobs`.
 
 ## Several copies, and where the files are
 
@@ -265,8 +338,13 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
 - **The local disk** (`public`, the default) is for one server and for development. The framework serves it under
   `/storage`, and the library then names each file by its path alone, whatever host a request claimed.
 - **The queue is in the database** (`QUEUE_CONNECTION=database`) or in Redis, where the worker finds it. With `sync`
-  there is no worker, and every size is made inside the upload's request: fine for looking at the screens on a
-  laptop, wrong for a site.
+  there is no worker, and every size is made inside the upload's request, after the file is stored and recorded:
+  fine for looking at the screens on a laptop, wrong for a site. When that work fails there, the upload is answered
+  as what it is, a file that is in the library, and the failure is a warning in the log.
+- **On MySQL and MariaDB the database is `utf8mb4`.** The library's own table names that character set, so a title,
+  a text or a file's name with an emoji is kept there in any database. A table that keeps three bytes a character
+  (`utf8mb3`: the application's own, or the queue's) refuses such a character: the upload or the save is then
+  refused with that reason, and nothing of it is kept.
 - **Sessions and the cache are shared too**, as the admin asks.
 - **Each copy needs a temporary folder it can write** (`/tmp`, or `TMPDIR`): the framework writes each upload to a
   temporary file there as it arrives, and Spatie's library writes a second one while it adds a file that isn't a
@@ -274,6 +352,11 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   an empty volume there, with room for twice the largest file times the uploads in flight. Only someone who may
   upload can have a copy write there: the admin reads a form with a file in it at the address for uploads alone,
   and there only for someone who may add to the library.
+- **The copies are told who stands in front of them.** Behind a load balancer every request comes from its
+  address. The application believes what it says about the visitor only when it is told that address
+  (the framework's `trust_proxies`; the example site reads it from `TRUSTED_PROXIES`). Without it every visitor is
+  the load balancer: one count of wrong passwords for everyone. Name the load balancer's own address, not a whole
+  network: whoever is believed can say they are any visitor.
 - **The admin's pages are told where pictures come from.** When the library's files are served from another site
   than the application (a bucket, a content delivery network), the package reads that address from the disk as the
   application starts and names it in the admin's content security policy, for pictures and for nothing else.
@@ -282,8 +365,21 @@ What several copies cost, as Spatie's library works:
 
 - An upload holds one database connection while the file is written to the store, since the file is written inside
   the transaction that records it.
-- A deleted file's row is gone at once, and its files when the worker has had its turn: until then the address still
-  answers. A cleanup that fails five times leaves the files, and a line in `failed_jobs`.
+- A deleted file's row is gone at once, and its files when the worker has run their removal: until then the
+  address still answers. The removal is the worker's next job once the one it is doing has ended, however many
+  sizes wait (`tests/queue.rs`). It is queued when the deletion has committed. If the queue doesn't take it then,
+  the request that deleted the file removes its files itself.
+- A deleted file's record travels with its removal: the job holds what Spatie's library knew of the file, its title
+  and its paths among it, in the queue's table until the files are gone. A removal that fails five times leaves the
+  files where they are and stays in `failed_jobs`, with that record, until that table is pruned
+  (`queue:prune-failed`).
+- One person's many pictures keep the queue of the sizes busy, and other people's sizes wait behind them. Their
+  pictures are shown at full size meanwhile. A second worker for that queue alone shortens the wait:
+  `queue:work --queue=media-sizes`, beside the first.
+- Spatie's own console commands (`media-library:clear`, `media-library:clean`, `media-library:regenerate`) come
+  along, and work on Spatie's table. They know nothing of the library's own rows. Don't run `media-library:clear`
+  against the library's items (the owner kind `media_item`): it removes the files and Spatie's rows and leaves the
+  library's, which then list items that have no file.
 - A copy that dies between writing a file to the store and recording it leaves a file nothing points to. Spatie's
   `media-library:clean` finds such files; it asks for every writer to be stopped while it runs.
 
@@ -338,12 +434,44 @@ Spatie's own, which this package reads through Spatie's library:
 | `MEDIA_DISK` | `public` | The disk the files are kept on. |
 | `MEDIA_CONVERSIONS_DISK` | the same | Another disk for the sizes. |
 | `MEDIA_MAX_FILE_SIZE` | `10485760` | The largest file taken, in bytes. A picture is held in memory twice over while it is uploaded, and once, decoded, while a size is made of it. |
-| `MEDIA_QUEUE` | `media` | The queue the sizes and the clean-ups are put on. |
+| `MEDIA_QUEUE` | `media` | The queue the removals of deleted files are put on. The sizes wait on `media-sizes`. |
 | `MEDIA_QUEUE_CONNECTION` | the application's | The queue connection. |
 
-An application that raises the largest file also raises what stands in front of the application, a proxy's own
-limit on a request's size, and the framework's `SERVER_BODY_TIMEOUT`: a request's body has sixty seconds to arrive
-unless that is set, which is ten megabytes at 1.4 megabits a second.
+An application that raises the largest file also raises the framework's `SERVER_BODY_TIMEOUT`: a request's body
+has sixty seconds to arrive unless that is set, which is ten megabytes at 1.4 megabits a second. And it raises the
+limit of whatever stands in front of the application, at the address for uploads and nowhere else.
+
+### A proxy in front
+
+A proxy such as nginx writes a request's body to its own disk before it hands the request on, at every address,
+whoever sent it: it keeps what it lets in. A limit raised for the whole site lets anyone have the proxy store that
+much with a request to any address, the sign-in included. So the limit stays small everywhere, and the one address
+that takes a file gets the larger one, with the body handed on as it arrives:
+
+```nginx
+# Everywhere: a form of the admin is a few kilobytes.
+client_max_body_size 64k;
+
+location / {
+    proxy_pass http://web;
+}
+
+# The address for uploads, and no other: the admin's path, one name, and `upload`.
+location ~ ^/admin/[^/]+/upload$ {
+    client_max_body_size 11m;        # the largest file (MEDIA_MAX_FILE_SIZE) and the form around it
+    proxy_request_buffering off;     # handed on as it arrives: nothing of it is written here
+    proxy_pass http://web;
+}
+```
+
+The admin answers an upload it will not read (from someone who isn't signed in, or who may not upload) before the
+upload has arrived, and closes the connection. A front that counts such a request as a failure of the copy that
+answered it must be told not to: with nginx, `max_fails=0` on the copies. Otherwise anyone can take every copy out
+of use by sending uploads, and visitors are answered 502.
+
+`tests/stack/nginx.conf` and `tests/stack/compose.yml` are a whole example of this, with two copies and a worker,
+and `./test-all.sh` runs them and attacks what they say. A request that is handed to a copy in the two seconds
+after it has gone is answered 504 there; the next one goes to a copy that is left.
 
 ## What a request costs
 
@@ -359,7 +487,7 @@ The admin's own two queries come first on every page: the signed-in user, and ev
 | An upload | 9, and what the queue writes for each size |
 | A refused upload | 2 |
 | A save | 9, and 4 more when the title changed |
-| Deleting one file | 10, and 3 more for each further file, and what the queue writes for each |
+| Deleting one file | 11, and 3 more for each further file, and what the queue writes for each |
 
 The three of a grid page are: the counts behind the two filters and the total, grouped by the database and answered
 from one index; the page of items; and their media, from Spatie's table, in one query for the page. The table adds
@@ -392,11 +520,13 @@ attaching a file to a post. A file can't be renamed after it is uploaded, and th
 lint, the Rust tests on SQLite with the files in a folder, and the crate as it is packed.
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL and MariaDB with the
-tests of the library in a real bucket, the browser tests of the library's screens (`e2e/media.spec.ts`, Playwright,
-against the example site in `site/` on SQLite), and the two-copy test: the example site built into an image, two web
-copies behind a load balancer and a queue worker, with their rows in PostgreSQL and their files in MinIO, asked to
-behave as one copy with a disk would. It needs Node, a browser for Playwright (`npx playwright install chromium`)
-and the four servers of `tests/databases.yml`:
+tests of the library in a real bucket, the test of changes that wait (`tests/waits/`: the example site as a program
+of its own on each of the three servers, with rows held from a second connection), the browser tests of the
+library's screens (`e2e/media.spec.ts`, Playwright, against the example site in `site/` on SQLite), and the
+two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,
+with their rows in PostgreSQL and their files in MinIO, asked to behave as one copy with a disk would, and attacked
+as a site that copied its files would be. It needs Node, a browser for Playwright
+(`npx playwright install chromium`) and the four servers of `tests/databases.yml`:
 
 ```sh
 ./tests/servers.sh up       # PostgreSQL 54961, MySQL 33961, MariaDB 33962, MinIO 9961, on 127.0.0.1
@@ -405,7 +535,7 @@ and the four servers of `tests/databases.yml`:
 ```
 
 The script starts and removes only the two-copy stack, by a label with the run's own number, and makes and drops only
-its own databases and its own folder of the bucket.
+its own databases and its own folder of the bucket. One run at a time: a second is refused while the first is alive.
 
 To look at the screens in a browser:
 

@@ -1,0 +1,492 @@
+"""Changes that wait for a row someone else holds, on a real server.
+
+`./tests/waits/waits.sh <server>` starts the example site on the database `media_waits` of one of
+the three servers of tests/databases.yml and runs this against it. A second connection to that
+database, opened here through the server's own client, holds a row. A request that needs the row
+waits for it, and the server itself is asked whether it waits: nothing here sleeps and hopes.
+
+What is asked:
+
+- A person who is changed while their change waits is refused, and nothing is changed: a role
+  taken away, a new password, a right over other people's files taken from their role. Beside each
+  a control that waited the same way and went through.
+- A size that a worker writes while its file is being deleted is not left in the store.
+
+The test accounts' password comes in WAITS_PASSWORD, made up by the script. It is never printed.
+It exits 1 if any check failed, and says which.
+"""
+import http.cookiejar
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zlib
+import struct
+
+# Where the site is. Not a setting: the test signs in with the test accounts' password.
+BASE = "http://127.0.0.1:8963"
+DATABASE = "media_waits"
+SERVER = sys.argv[1] if len(sys.argv) > 1 else ""
+PASSWORD = os.environ.get("WAITS_PASSWORD", "")
+SITE = os.environ.get("WAITS_SITE", "")
+FOLDER = os.environ.get("WAITS_FOLDER", "")
+if SERVER not in ("postgres", "mysql", "mariadb") or not PASSWORD or not SITE or not FOLDER:
+    sys.exit("Run this through ./tests/waits/waits.sh, which starts the site and makes up the password.")
+CONTAINER = f"media-tests-{SERVER}-1"
+CLIENT = {
+    "postgres": ["psql", "-U", "postgres", "-At", "-q", "-v", "ON_ERROR_STOP=1", "-d", DATABASE],
+    "mysql": ["mysql", "-uroot", "-N", "-B", "--unbuffered", DATABASE],
+    "mariadb": ["mariadb", "-uroot", "-N", "-B", "--unbuffered", DATABASE],
+}[SERVER]
+# How each server is asked how many statements of other connections wait for a lock.
+WAITING = {
+    "postgres": f"select count(*) from pg_stat_activity where datname = '{DATABASE}' and wait_event_type = 'Lock'",
+    "mysql": "select (select count(*) from performance_schema.data_lock_waits) + (select count(*) from "
+             "information_schema.processlist where state like 'Waiting for table%')",
+    "mariadb": "select (select count(*) from information_schema.innodb_lock_waits) + (select count(*) from "
+               "information_schema.processlist where state like 'Waiting for table%')",
+}[SERVER]
+
+wrong = []
+checked = 0
+
+
+def check(scenario, what, got, wanted):
+    global checked
+    checked += 1
+    if got != wanted:
+        wrong.append(f"{scenario}: {what} is {got!r}, and should be {wanted!r}")
+
+
+def holds(scenario, what, condition, detail=""):
+    global checked
+    checked += 1
+    if not condition:
+        wrong.append(f"{scenario}: {what}" + (f" ({detail})" if detail else ""))
+
+
+def sql(statement):
+    """One answer from the test's own database, on a connection of its own."""
+    done = subprocess.run(["docker", "exec", "-i", CONTAINER] + CLIENT, input=statement + ";\n", capture_output=True,
+                          text=True, timeout=60)
+    if done.returncode != 0:
+        raise RuntimeError(f"the database refused a question of the test's: {done.stderr.strip()[:300]}")
+    return done.stdout.strip()
+
+
+def waiting():
+    return int(sql(WAITING) or 0)
+
+
+def until_waiting(count, what, seconds=30):
+    """Waits until the server says that `count` statements wait for a lock."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if waiting() >= count:
+            return True
+        time.sleep(0.1)
+    wrong.append(f"{what}: the server never showed {count} waiting, so nothing was tested")
+    return False
+
+
+class Held:
+    """A second connection that holds what its statements lock, until it is released."""
+
+    def __init__(self, *statements):
+        self.client = subprocess.Popen(["docker", "exec", "-i", CONTAINER] + CLIENT, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.table = any(statement.lower().startswith("lock tables") for statement in statements)
+        if not self.table:
+            self.say("begin" if SERVER == "postgres" else "start transaction")
+        for statement in statements:
+            self.say(statement)
+        # The connection answers when it has run them: it holds what it asked for.
+        self.say("select 'held'")
+        answer = ""
+        while "held" not in answer:
+            line = self.client.stdout.readline()
+            if not line:
+                raise RuntimeError("the second connection ended: " + self.client.stderr.read()[:300])
+            answer = line
+
+    def say(self, statement):
+        self.client.stdin.write(statement + ";\n")
+        self.client.stdin.flush()
+
+    def release(self):
+        self.say("unlock tables" if self.table else "commit")
+        self.client.stdin.close()
+        self.client.wait(timeout=30)
+
+
+def hold_row(table, key):
+    return Held(f"select id from {table} where id = {int(key)} for update")
+
+
+def hold_writes_to(table):
+    """Holds every write to a table back, and lets what reads other tables go on."""
+    if SERVER == "postgres":
+        return Held(f"lock table {table} in share row exclusive mode")
+    return Held(f"lock tables {table} write")
+
+
+class Answer:
+    def __init__(self, status, headers, body):
+        self.status = status
+        self.location = headers.get("Location", "") or headers.get("X-Inertia-Location", "")
+        self.headers = headers
+        self.body = body
+
+    def json(self):
+        return json.loads(self.body.decode("utf-8", "replace"))
+
+
+def client():
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    jar = http.cookiejar.CookieJar()
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar),
+                                       NoRedirect)
+
+
+def send(session, request, timeout=120):
+    request.add_header("Sec-Fetch-Site", "same-origin")
+    request.add_header("Origin", BASE)
+    request.add_header("Connection", "close")
+    try:
+        answer = session.open(request, timeout=timeout)
+        return Answer(answer.status, answer.headers, answer.read())
+    except urllib.error.HTTPError as error:
+        return Answer(error.code, error.headers, error.read())
+
+
+def version():
+    page = call(client(), "GET", "/admin/login").body.decode()
+    start = page.index('"version":"') + len('"version":"')
+    return page[start:page.index('"', start)].replace("\\/", "/")
+
+
+def call(session, method, path, form=None, inertia=False):
+    data = urllib.parse.urlencode(form, doseq=True).encode() if form is not None else None
+    request = urllib.request.Request(BASE + path, data=data, method=method)
+    if inertia:
+        request.add_header("X-Inertia", "true")
+        request.add_header("X-Inertia-Version", VERSION)
+    return send(session, request)
+
+
+def upload(session, name, content):
+    boundary = uuid.uuid4().hex
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            f"Content-Type: application/octet-stream\r\n\r\n").encode() + content + f"\r\n--{boundary}--\r\n".encode()
+    request = urllib.request.Request(BASE + "/admin/media/upload", data=body, method="POST")
+    request.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    request.add_header("Accept", "application/json")
+    return send(session, request)
+
+
+def sign_in(email, password=None):
+    session = client()
+    call(session, "GET", "/admin/login")
+    answer = call(session, "POST", "/admin/login", {"email": email, "password": password or PASSWORD})
+    if answer.status not in (302, 303) or not answer.location.endswith("/admin"):
+        raise RuntimeError(f"{email} was not signed in: {answer.status} to {answer.location!r}")
+    return session
+
+
+def png(width, height):
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    row = b"\x00" + b"\x30\x60\x90" * width
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * height)) + chunk(b"IEND", b""))
+
+
+PDF = b"%PDF-1.4\n%%EOF\n"
+VERSION = version()
+
+
+def saved_by_the_form(admin, path, change):
+    """Saves one of the admin's own forms as its screen does: what the form shows, with `change`
+    put in, after the password is typed again where the screen asks for it."""
+    def typed_again():
+        call(admin, "POST", "/admin/confirm", {"password": PASSWORD})
+
+    shown = call(admin, "GET", path, inertia=True)
+    if shown.status != 200:
+        typed_again()
+        shown = call(admin, "GET", path, inertia=True)
+    props = shown.json()["props"]
+    values = dict(props["values"])
+    values.update(change)
+    form = [(f"values[{key}]", value) for key, value in values.items() if value is not None]
+    if props.get("seen"):
+        form.append(("seen", props["seen"]))
+    answer = call(admin, "PUT", path, form)
+    if answer.status in (302, 303) and "confirm" in answer.location:
+        typed_again()
+        answer = call(admin, "PUT", path, form)
+    if answer.status not in (302, 303):
+        raise RuntimeError(f"the form at {path} was not saved: {answer.status}")
+
+
+def user(email):
+    return int(sql(f"select id from accounts where email = '{email}'"))
+
+
+def role_of(email, admin, role):
+    saved_by_the_form(admin, f"/admin/users/{user(email)}/edit", {"role": role, "password": ""})
+
+
+def password_of(email, admin, password):
+    # The Users screen takes a password as the text a person typed, written as JSON.
+    saved_by_the_form(admin, f"/admin/users/{user(email)}/edit", {"password": json.dumps(password)})
+
+
+def may(role, admin, capability, holds_it):
+    key = int(sql(f"select id from roles where name = '{role}'"))
+    saved_by_the_form(admin, f"/admin/roles/{key}/edit", {"can_" + capability: "1" if holds_it else ""})
+
+
+def item(key):
+    """An item's title, or None when it is gone."""
+    said = sql(f"select title from media_items where id = {int(key)}")
+    return said if said else None
+
+
+def uploaded(session, name, content=PDF):
+    answer = upload(session, name, content)
+    if answer.status != 201:
+        raise RuntimeError(f"{name} was not taken: {answer.status}")
+    return int(answer.json()["row"]["id"])
+
+
+def behind_a_held_row(key, request):
+    """Sends `request` while the row of the item `key` is held, and hands back what is needed to
+    go on once the server says the request waits: the hold, and the thread whose answer comes."""
+    held = hold_row("media_items", key)
+    answered = {}
+    thread = threading.Thread(target=lambda: answered.update(answer=request()), daemon=True)
+    before = waiting()
+    thread.start()
+    waits = until_waiting(before + 1, "a request behind a held row")
+    return held, thread, answered, waits
+
+
+def let_go(held, thread, answered):
+    held.release()
+    thread.join(timeout=120)
+    return answered.get("answer")
+
+
+def a_save_and_a_delete_that_waited_are_refused_once_the_person_changed(admin):
+    """The file's row is held; a save, then a delete, waits for it; the person is changed
+    meanwhile; the row is let go. Each must be refused, with the file as it was."""
+    author = "author@example.test"
+    for change, undo, what in [
+        (lambda: role_of(author, admin, "subscriber"), lambda: role_of(author, admin, "author"),
+         "their role was taken away"),
+        (lambda: password_of(author, admin, PASSWORD + "-new"), lambda: password_of(author, admin, PASSWORD),
+         "their password was changed"),
+    ]:
+        for action in ["save", "delete"]:
+            scenario = f"{action}, while {what}"
+            arts = sign_in(author)
+            key = uploaded(arts, f"Waits {uuid.uuid4().hex[:6]}.pdf")
+            title = item(key)
+            if action == "save":
+                request = lambda: call(arts, "PUT", f"/admin/media/{key}/edit", [("values[title]", "Changed meanwhile")])
+            else:
+                request = lambda: call(arts, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", key)])
+            held, thread, answered, waits = behind_a_held_row(key, request)
+            try:
+                if waits:
+                    change()
+            finally:
+                answer = let_go(held, thread, answered)
+                undo()
+            holds(scenario, "the request was answered", answer is not None)
+            if answer is None:
+                continue
+            check(scenario, "the answer", answer.status, 403)
+            check(scenario, "the file afterwards", item(key), title)
+
+
+def an_editor_who_lost_a_right_over_others_files_is_refused(admin):
+    author, editor = "author@example.test", "editor@example.test"
+    for action, capability in [("save", "edit_others_media"), ("delete", "delete_others_media")]:
+        scenario = f"an editor's {action} of an author's file, while editors lost {capability}"
+        key = uploaded(sign_in(author), f"Others {uuid.uuid4().hex[:6]}.pdf")
+        title = item(key)
+        eves = sign_in(editor)
+        if action == "save":
+            request = lambda: call(eves, "PUT", f"/admin/media/{key}/edit", [("values[title]", "Changed meanwhile")])
+        else:
+            request = lambda: call(eves, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", key)])
+        held, thread, answered, waits = behind_a_held_row(key, request)
+        try:
+            if waits:
+                may("editor", admin, capability, False)
+        finally:
+            answer = let_go(held, thread, answered)
+            may("editor", admin, capability, True)
+        holds(scenario, "the request was answered", answer is not None)
+        if answer is None:
+            continue
+        check(scenario, "the answer", answer.status, 403)
+        check(scenario, "the file afterwards", item(key), title)
+
+
+def a_save_and_a_delete_that_only_waited_go_through():
+    """The controls: the same wait, and nothing changed meanwhile."""
+    arts = sign_in("author@example.test")
+    key = uploaded(arts, "Control save.pdf")
+    held, thread, answered, waits = behind_a_held_row(
+        key, lambda: call(arts, "PUT", f"/admin/media/{key}/edit", [("values[title]", "Saved after the wait")]))
+    answer = let_go(held, thread, answered)
+    holds("control, save", "it waited and was answered", waits and answer is not None)
+    if answer is not None:
+        holds("control, save", "it went through", answer.status in (302, 303), str(answer.status))
+    check("control, save", "the title afterwards", item(key), "Saved after the wait")
+    held, thread, answered, waits = behind_a_held_row(
+        key, lambda: call(arts, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", key)]))
+    answer = let_go(held, thread, answered)
+    holds("control, delete", "it waited and was answered", waits and answer is not None)
+    if answer is not None:
+        holds("control, delete", "it went through", answer.status in (302, 303), str(answer.status))
+    check("control, delete", "the file afterwards", item(key), None)
+
+
+def uploads_that_wait_for_their_turn(admin):
+    """A copy looks at four uploads at a time. Four of an editor's are held where they write
+    their rows, so a fifth, an author's, waits for its turn after it was let in. The author is
+    changed meanwhile, and the fifth must be refused when its turn comes. The fifth waits inside
+    the site, not at the server: the server is asked that the four wait, and the fifth is then
+    given two seconds to arrive, which is the one wait here that no server can be asked about."""
+    author = "author@example.test"
+    for change, undo, what in [
+        (None, None, "nothing changed (the control)"),
+        (lambda: role_of(author, admin, "subscriber"), lambda: role_of(author, admin, "author"),
+         "their role was taken away"),
+        (lambda: password_of(author, admin, PASSWORD + "-new"), lambda: password_of(author, admin, PASSWORD),
+         "their password was changed"),
+    ]:
+        scenario = f"an upload, while {what}"
+        mark = uuid.uuid4().hex[:6]
+        arts, eves = sign_in(author), sign_in("editor@example.test")
+        held = hold_writes_to("media_items")
+        before = waiting()
+        answers = {}
+        four = [threading.Thread(target=lambda n=number: answers.update({n: upload(eves, f"Turn {mark} {n}.pdf", PDF)}),
+                                 daemon=True) for number in range(4)]
+        for thread in four:
+            thread.start()
+        waits = until_waiting(before + 4, "four uploads that hold every turn")
+        fifth = threading.Thread(target=lambda: answers.update(fifth=upload(arts, f"Fifth {mark}.pdf", PDF)), daemon=True)
+        fifth.start()
+        time.sleep(2)
+        try:
+            if waits and change:
+                change()
+        finally:
+            held.release()
+            for thread in four + [fifth]:
+                thread.join(timeout=120)
+            if undo:
+                undo()
+        check(scenario, "the four that held the turns", sorted(answers[n].status for n in range(4) if n in answers), [201] * 4)
+        answer = answers.get("fifth")
+        holds(scenario, "the fifth was answered", answer is not None)
+        if answer is None:
+            continue
+        stored = sql(f"select count(*) from media_items where title = 'Fifth {mark}'")
+        if change:
+            check(scenario, "the fifth's answer", answer.status, 403)
+            check(scenario, "items the fifth left", stored, "0")
+        else:
+            check(scenario, "the fifth's answer", answer.status, 201)
+            check(scenario, "items the fifth left", stored, "1")
+
+
+def worker(*arguments):
+    """Runs the site's queue worker as a program of its own, as a deployment does."""
+    environment = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    return subprocess.Popen([SITE, "queue:work", "--sleep=0"] + list(arguments), cwd=FOLDER, env=environment,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def files_of(media):
+    """The files the store holds in a media's own folder."""
+    folder = os.path.join(FOLDER, "storage", "app", "public", str(int(media)))
+    found = []
+    for root, _, names in os.walk(folder):
+        found += [os.path.relpath(os.path.join(root, name), folder) for name in names]
+    return sorted(found)
+
+
+def a_size_written_while_its_file_is_deleted_is_not_left_in_the_store():
+    """Spatie's row of a picture is held. A worker makes a size of the picture and waits to write
+    it down; then the picture is deleted, and the deletion waits too. Let go, the worker writes
+    its size down first. The deletion must know of that size, or its file stays in the store with
+    nothing that names it."""
+    scenario = "a size and a deletion"
+    arts = sign_in("author@example.test")
+    key = uploaded(arts, f"Raced {uuid.uuid4().hex[:6]}.png", png(640, 480))
+    media = int(sql(f"select id from media where owner_kind = 'media_item' and owner_id = '{key}'"))
+    check(scenario, "the picture's files before", len(files_of(media)), 1)
+    check(scenario, "sizes that wait", sql("select count(*) from jobs where queue = 'media-sizes'"), "2")
+    held = hold_row("media", media)
+    before = waiting()
+    making = worker("--queue=media-sizes", "--max-jobs=1", "--stop-when-empty")
+    deleting = None
+    answered = {}
+    try:
+        if until_waiting(before + 1, "a worker that waits to write its size down", seconds=90):
+            deleting = threading.Thread(target=lambda: answered.update(
+                answer=call(arts, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", key)])), daemon=True)
+            deleting.start()
+            until_waiting(before + 2, "a deletion that waits behind the worker")
+    finally:
+        held.release()
+        making.wait(timeout=120)
+        if deleting:
+            deleting.join(timeout=120)
+    answer = answered.get("answer")
+    holds(scenario, "the deletion was answered", answer is not None)
+    if answer is not None:
+        holds(scenario, "the picture is deleted", answer.status in (302, 303), str(answer.status))
+    check(scenario, "the picture afterwards", item(key), None)
+    # Every job that is left: the other size, and the removal of the files.
+    rest = worker("--queue=media,media-sizes,default", "--stop-when-empty")
+    rest.wait(timeout=180)
+    check(scenario, "work left in the queue", sql("select count(*) from jobs"), "0")
+    check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
+    check(scenario, "what the store still holds of the deleted picture", files_of(media), [])
+
+
+def main():
+    admin = sign_in("admin@example.test")
+    a_save_and_a_delete_that_only_waited_go_through()
+    a_save_and_a_delete_that_waited_are_refused_once_the_person_changed(admin)
+    an_editor_who_lost_a_right_over_others_files_is_refused(admin)
+    uploads_that_wait_for_their_turn(admin)
+    a_size_written_while_its_file_is_deleted_is_not_left_in_the_store()
+
+    if wrong:
+        print(f"\n{len(wrong)} of {checked} checks failed on {SERVER}:")
+        for line in wrong:
+            print("  " + line)
+        sys.exit(1)
+    print(f"All {checked} checks passed on {SERVER}: what waited was asked again, and nothing was left behind.")
+
+
+main()

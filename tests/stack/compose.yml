@@ -1,5 +1,7 @@
-# The two-copy test: the example site as two web copies behind a load balancer, and a queue
-# worker, with their rows in the PostgreSQL and their files in the MinIO of tests/databases.yml.
+# The example site as two web copies behind a load balancer, and a queue worker, with their rows
+# in PostgreSQL and their files in a bucket. This file and nginx.conf beside it are the example
+# a site may copy; the two-copy test runs them as they are and attacks what they say
+# (tests/stack/stack.py). What is the test's alone is in compose.test.yml.
 #
 # `./test-all.sh` starts it and removes it. It is part of the same Compose project,
 # `media-tests`, and joins that project's network to reach the two servers by their names; it
@@ -11,6 +13,19 @@
 #   a request.
 # - Sessions, the cache and the queue are in the database, where every copy finds them.
 # - Everything this file creates carries the run's label, and is removed by that label.
+#
+# What a site changes when it copies this, because here it is the test's:
+# - APP_URL: the site's own address. Behind TLS, it begins with https.
+# - DATABASE_URL: the test's PostgreSQL takes no password. A site's database has one.
+# - The store's key: the test hands the copies the only key its store has, which may do
+#   everything there. A site makes a key for the application that may read, write and delete
+#   the files of its one bucket, and nothing else.
+# - The bucket: anyone may read a file by its address, and nobody may list it. tests/servers.sh
+#   sets that policy on the test's store; a site sets it on its own.
+# - The network: here it is made by tests/databases.yml, with the addresses named below. A site
+#   names its own, and gives the load balancer one fixed address in it.
+# - Memory: the worker's limit below is the measured one (README, "Sizes"). The copies have
+#   none here; a site gives them one that fits what it lets people upload.
 name: media-tests
 
 x-copy: &copy
@@ -34,7 +49,11 @@ x-copy: &copy
     SESSION_DRIVER: database
     CACHE_STORE: database
     QUEUE_CONNECTION: database
-    BCRYPT_ROUNDS: "4"
+    # Whose word about a visitor is believed: the load balancer's, by its one address, and
+    # nobody else's. Without it every visitor is the load balancer to the copies: one count of
+    # wrong passwords for everyone, and no `Secure` cookies behind TLS. Never a whole network,
+    # and never everyone: whoever is believed can say they are any visitor.
+    TRUSTED_PROXIES: 172.31.96.10
     # The library's files: in the store, in this run's own folder of the bucket. The copies
     # reach the store by its name on their network; a browser is given the address this
     # machine reaches it at.
@@ -49,7 +68,7 @@ x-copy: &copy
     AWS_SECRET_ACCESS_KEY: ${MEDIA_TEST_STORE_SECRET:?test-all.sh sets this}
 
 services:
-  # Run once, before anything serves: the tables, the roles and the test accounts.
+  # Run once, before anything serves: the tables, then the roles and the capabilities.
   migrate:
     <<: *copy
     command: ["migrate", "--force"]
@@ -63,32 +82,27 @@ services:
         condition: service_completed_successfully
     restart: "no"
 
-  seed:
-    <<: *copy
-    command: ["e2e:seed"]
-    environment:
-      <<: *settings
-      E2E_PASSWORD: ${STACK_PASSWORD:?test-all.sh sets this}
-    depends_on:
-      install:
-        condition: service_completed_successfully
-    restart: "no"
-
   web:
     <<: *copy
     deploy:
       replicas: 2
     depends_on:
-      seed:
+      install:
         condition: service_completed_successfully
     stop_grace_period: 30s
 
   worker:
     <<: *copy
-    # The library's queue first, then the application's own.
-    command: ["queue:work", "--queue=media,default", "--sleep=1"]
+    # The removal of deleted files first, then the sizes of new pictures, then the
+    # application's own work: a deleted file never waits behind someone's pictures.
+    command: ["queue:work", "--queue=media,media-sizes,default", "--sleep=1"]
+    # What a worker was measured to take for the largest pictures the library lets in, with
+    # room to spare: README, "Sizes". A worker held to less is killed by one such picture,
+    # and again each time it starts.
+    mem_limit: 512m
+    memswap_limit: 512m
     depends_on:
-      seed:
+      install:
         condition: service_completed_successfully
     stop_grace_period: 90s
 
@@ -104,12 +118,16 @@ services:
     ports:
       - "127.0.0.1:8961:8080"
     depends_on: [web]
-    networks: [servers]
+    networks:
+      servers:
+        # The one address the copies believe about visitors: TRUSTED_PROXIES above.
+        ipv4_address: 172.31.96.10
     labels:
       media-tests.run: ${MEDIA_STACK_RUN}
 
 networks:
-  # The network of tests/databases.yml, which this file joins and never makes or removes.
+  # The network of tests/databases.yml, which this file joins and never makes or removes. Its
+  # addresses are 172.31.96.0/24, named there.
   servers:
     name: media-tests_default
     external: true

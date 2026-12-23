@@ -12,12 +12,16 @@ It is never printed.
 
 It exits 1 if any check failed, and says which.
 """
+import http.client
 import http.cookiejar
 import json
 import os
+import re
+import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -35,6 +39,10 @@ PASSWORD = os.environ.get("STACK_PASSWORD", "")
 if not PASSWORD or not RUN:
     sys.exit("Run this through ./test-all.sh, which starts the stack and makes up the password.")
 RUN_LABEL = "media-tests.run=" + RUN
+# The load balancer's one address on the stack's network, as tests/stack/compose.yml names it,
+# and an address there that nothing else has, for a visitor of the test's own.
+BALANCER = "172.31.96.10"
+VISITOR = "172.31.96.77"
 FOLDER = f"{STORE}/{BUCKET}/{RUN}/"
 # Texts planted in what a camera writes beside a picture.
 SECRETS = [b"SECRET-CAMERA-MAKE", b"SECRET-GPS-51.5074N", b"SECRET-COMMENT"]
@@ -91,12 +99,22 @@ def in_the_bucket():
     return int(listed.stdout.strip() or 0)
 
 
+def logged(container, since):
+    """What a container wrote to its log from `since` (seconds since 1970) on."""
+    done = docker("logs", "--since", f"{since:.3f}", container, check_status=False)
+    return done.stdout + done.stderr
+
+
+def files_in(container, folder="/tmp"):
+    """The files in a container's folder, by their paths, but for the one nginx keeps its number in."""
+    done = docker("exec", container, "find", folder, "-type", "f", "!", "-name", "nginx.pid", check_status=False)
+    return [line for line in done.stdout.splitlines() if line.strip()]
+
+
 class Answer:
     def __init__(self, status, headers, body):
         self.status = status
         self.location = headers.get("Location", "") or headers.get("X-Inertia-Location", "")
-        # After a copy that was passed over, the load balancer lists both: the last one answered.
-        self.copy = headers.get("X-Copy", "").split(",")[-1].strip().rsplit(":", 1)[0]
         self.headers = headers
         self.body = body
 
@@ -123,7 +141,8 @@ def client():
 
 def send(session, request, timeout=60):
     request.add_header("Sec-Fetch-Site", "same-origin")
-    request.add_header("Origin", BASE)
+    # The origin of the address the request goes to: the load balancer's, or a copy's own.
+    request.add_header("Origin", "http://" + urllib.parse.urlsplit(request.full_url).netloc)
     request.add_header("Connection", "close")
     try:
         answer = session.open(request, timeout=timeout)
@@ -132,24 +151,64 @@ def send(session, request, timeout=60):
         return Answer(error.code, error.headers, error.read())
 
 
-def call(session, method, path, form=None, inertia=False):
+def call(session, method, path, form=None, inertia=False, at=None):
+    """Asks through the load balancer, or one copy by its own address when `at` names it."""
     data = urllib.parse.urlencode(form, doseq=True).encode() if form is not None else None
-    request = urllib.request.Request(BASE + path, data=data, method=method)
+    request = urllib.request.Request((at or BASE) + path, data=data, method=method)
     if inertia:
         request.add_header("X-Inertia", "true")
         request.add_header("X-Inertia-Version", VERSION)
     return send(session, request)
 
 
-def upload(session, name, content):
-    """Sends one file to the library, as the upload screen does."""
+def multipart(name, content):
+    """A form with one file in it, and the type that says where its parts end."""
     boundary = uuid.uuid4().hex
     body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
             f"Content-Type: application/octet-stream\r\n\r\n").encode() + content + f"\r\n--{boundary}--\r\n".encode()
-    request = urllib.request.Request(BASE + "/admin/media/upload", data=body, method="POST")
-    request.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+def upload(session, name, content, at=None, timeout=60):
+    """Sends one file to the library, as the upload screen does."""
+    body, kind = multipart(name, content)
+    request = urllib.request.Request((at or BASE) + "/admin/media/upload", data=body, method="POST")
+    request.add_header("Content-Type", kind)
     request.add_header("Accept", "application/json")
-    return send(session, request)
+    return send(session, request, timeout=timeout)
+
+
+def raw(method, path, headers, body=b"", chunks=None, port=8961, timeout=30):
+    """One request on a connection of its own, with exactly these headers, as a stranger's program
+    sends one. Answers with the status and the headers, or with what went wrong on the way: a
+    server may answer and close before it was sent everything."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.putrequest(method, path, skip_accept_encoding=True)
+        for key, value in headers.items():
+            connection.putheader(key, value)
+        if chunks is not None:
+            connection.putheader("Transfer-Encoding", "chunked")
+        elif body or method == "POST":
+            connection.putheader("Content-Length", str(len(body)))
+        connection.endheaders()
+        try:
+            if chunks is not None:
+                for chunk in chunks:
+                    connection.send(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                connection.send(b"0\r\n\r\n")
+            elif body:
+                connection.send(body)
+        except OSError:
+            # The answer may be there all the same: read it.
+            pass
+        answer = connection.getresponse()
+        answer.read()
+        return answer.status, dict(answer.getheaders())
+    except (OSError, http.client.HTTPException) as error:
+        return type(error).__name__, {}
+    finally:
+        connection.close()
 
 
 def fetched(address):
@@ -178,13 +237,23 @@ def sign_in(email):
     return session
 
 
-def from_copy(wanted, ask, tries=60):
-    """Asks until the copy at `wanted` is the one that answers, and returns that answer."""
-    for _ in range(tries):
-        answer = ask()
-        if answer.copy == wanted:
-            return answer
-    raise RuntimeError(f"the copy at {wanted} answered none of {tries} requests")
+def own_address(container):
+    """Where one web copy answers on this machine, past the load balancer: the test's own way to
+    ask one copy and not the other (tests/stack/compose.test.yml)."""
+    listens = docker("port", container, "8000").stdout.split()
+    if not listens or not listens[0].startswith("127.0.0.1:"):
+        raise RuntimeError(f"a web copy listens on {listens!r}, and not on this machine's own address")
+    return "http://" + listens[0]
+
+
+def took(item, since):
+    """The web copy whose log says it took the upload that became `item`."""
+    said = re.compile(r"a file was uploaded.*\bitem\W+" + re.escape(str(item)) + r"\b|\bitem\W+" + re.escape(str(item))
+                      + r"\b.*a file was uploaded")
+    for container in containers("web"):
+        if any(said.search(line) for line in logged(container, since).splitlines()):
+            return container
+    return None
 
 
 def until(what, ask, seconds=90):
@@ -213,13 +282,65 @@ def png(width, height, notes=True):
     return b"\x89PNG\r\n\x1a\n" + picture
 
 
+def png_of(width, height, bits=8, colours=2):
+    """A PNG of one colour and of any size, a few hundred kilobytes at most: `bits` for each
+    channel, and the colour type `colours` (2 is red, green and blue; 6 the same with what shows
+    through)."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    channels = {2: 3, 6: 4}[colours]
+    row = b"\x00" + b"\x40" * (width * channels * bits // 8)
+    packer = zlib.compressobj(6)
+    data = b"".join(packer.compress(row) for _ in range(height)) + packer.flush()
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, bits, colours, 0, 0, 0))
+            + chunk(b"IDAT", data) + chunk(b"IEND", b""))
+
+
+def jpeg_of(width, height, channels=3, progressive=False):
+    """A JPEG of one colour and of any size, written here, with one table: of three channels, or of
+    four as a printer's picture has them (CMYK); baseline, or progressive, of which this is the
+    first scan and the whole picture. A progressive JPEG of four channels is the kind of picture
+    that takes a worker the most memory: its decoder keeps every number of every block."""
+    def segment(marker, data):
+        return b"\xff" + bytes([marker]) + struct.pack(">H", len(data) + 2) + data
+
+    picture = b"\xff\xd8"
+    if channels == 4:
+        # Adobe's record: the four channels are cyan, magenta, yellow and black, as they are.
+        picture += segment(0xEE, b"Adobe\x00\x64\x00\x00\x00\x00\x00")
+    else:
+        picture += segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+    picture += segment(0xDB, b"\x00" + bytes([16] * 64))
+    frame = struct.pack(">BHHB", 8, height, width, channels)
+    for number in range(1, channels + 1):
+        frame += bytes([number, 0x11, 0])
+    picture += segment(0xC2 if progressive else 0xC0, frame)
+    # Tables that hold what a picture of one colour needs: "no change", and "the block ends here".
+    picture += segment(0xC4, b"\x00" + bytes([1] + [0] * 15) + b"\x00")
+    if not progressive:
+        picture += segment(0xC4, b"\x10" + bytes([1] + [0] * 15) + b"\x00")
+    scan = bytes([channels])
+    for number in range(1, channels + 1):
+        scan += bytes([number, 0x00])
+    # A baseline scan holds every number of a block, a progressive picture's first scan the first.
+    picture += segment(0xDA, scan + (b"\x00\x00\x00" if progressive else b"\x00\x3f\x00"))
+    # Each block of each channel says "the same grey as the block before", and a baseline one
+    # then "the block ends here": a bit each, both nothing.
+    blocks = ((width + 7) // 8) * ((height + 7) // 8) * channels
+    picture += b"\x00" * ((blocks * (1 if progressive else 2) + 7) // 8)
+    return picture + b"\xff\xd9"
+
+
 def measures(png_bytes):
     """A PNG's width and height, from its header."""
     return struct.unpack(">II", png_bytes[16:24])
 
 
 VERSION = version()
-COPIES = sorted(address(container) for container in containers("web"))
+# Each web copy, by the address it answers at on this machine.
+COPIES = sorted(own_address(container) for container in containers("web"))
+STARTED = time.time() - 5
 
 
 def rows_of(session, query=""):
@@ -229,19 +350,23 @@ def rows_of(session, query=""):
 def both_copies_take_uploads_and_show_each_others(art):
     scenario = "both copies"
     check(scenario, "how many web copies run", len(COPIES), 2)
-    took = {}
+    sent = []
     for number in range(8):
         answer = upload(art, f"Both Copies {number}.png", png(400 + number, 300))
         check(scenario, f"upload {number}", answer.status, 201)
         if answer.status == 201:
-            took[answer.json()["row"]["id"]] = answer.copy
-    holds(scenario, "each copy took an upload", set(took.values()) == set(COPIES), str(set(took.values())))
+            sent.append(answer.json()["row"]["id"])
+    # Which copy took each is read from the copies' own logs.
+    by = {item: took(item, STARTED) for item in sent}
+    holds(scenario, "each upload was taken by a copy that says so", None not in by.values(), str(by))
+    holds(scenario, "each copy took an upload", set(by.values()) == set(containers("web")), str(set(by.values())))
     # What one copy took, the other lists: nothing of it lives in a copy.
     for copy in COPIES:
-        listed = from_copy(copy, lambda: call(art, "GET", "/admin/media/pick"))
-        ids = {row["id"] for row in listed.json()["rows"]}
-        holds(scenario, f"the copy at {copy} lists every upload", set(took) <= ids, f"{len(ids)} of {len(took)}")
-    return list(took)
+        listed = call(art, "GET", "/admin/media/pick", at=copy)
+        check(scenario, f"the list of the copy at {copy}", listed.status, 200)
+        ids = {row["id"] for row in listed.json()["rows"]} if listed.status == 200 else set()
+        holds(scenario, f"the copy at {copy} lists every upload", set(sent) <= ids, f"{len(ids)} of {len(sent)}")
+    return sent
 
 
 def the_worker_makes_the_sizes_and_the_store_serves_them(art):
@@ -305,9 +430,9 @@ def who_may_not_upload_is_refused_by_both_copies():
     for email in ["contributor@example.test", "subscriber@example.test"]:
         session = sign_in(email)
         for copy in COPIES:
-            answer = from_copy(copy, lambda: upload(session, "not-mine.png", png(8, 8)))
+            answer = upload(session, "not-mine.png", png(8, 8), at=copy)
             check(scenario, f"{email}'s upload at {copy}", answer.status, 403)
-            check(scenario, f"{email} at the library at {copy}", from_copy(copy, lambda: call(session, "GET", "/admin/media/pick")).status, 403)
+            check(scenario, f"{email} at the library at {copy}", call(session, "GET", "/admin/media/pick", at=copy).status, 403)
     guest = upload(client(), "guest.png", png(8, 8))
     holds(scenario, "a guest's upload is not taken", guest.status in (401, 409, 302), str(guest.status))
     check(scenario, "items in the database", sql("select count(*) from media_items"), items)
@@ -329,7 +454,7 @@ def a_picture_put_into_a_text_is_shown_to_visitors(art, item):
           body, f'<p>Here: <img class="alignleft size-medium wp-image-{item}" src="{medium["url"]}" alt="A view" '
                 f'width="{medium["width"]}" height="{medium["height"]}"></p>')
     for copy in COPIES:
-        shown = from_copy(copy, lambda: call(client(), "GET", f"/notes/{note}"))
+        shown = call(client(), "GET", f"/notes/{note}", at=copy)
         holds(scenario, f"the copy at {copy} shows the picture", medium["url"].encode() in shown.body)
     check(scenario, "the picture a visitor's browser then fetches", fetched(medium["url"])[:2], (200, "image/png"))
     # The form that writes such a text is told of the library, and the admin's pages may load its pictures.
@@ -370,7 +495,7 @@ def a_deleted_file_goes_from_the_store(art, items):
     eve = sign_in("editor@example.test")
     theirs = upload(eve, "eves.png", png(8, 8)).json()["row"]["id"]
     for copy in COPIES:
-        refused = from_copy(copy, lambda: call(art, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", theirs)]))
+        refused = call(art, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", theirs)], at=copy)
         check(scenario, f"an author deleting an editor's file at {copy}", refused.status, 403)
     holds(scenario, "the editor's file is still there", theirs in {row["id"] for row in rows_of(eve)})
 
@@ -378,32 +503,273 @@ def a_deleted_file_goes_from_the_store(art, items):
 def one_copy_is_stopped_and_the_other_goes_on(art):
     scenario = "one copy stopped"
     stopped = containers("web")[0]
-    gone = address(stopped)
     docker("stop", "-t", "20", stopped)
-    # The load balancer learns that the copy is gone from a request it couldn't hand on, and
-    # hands a request for a page to the next copy. An upload is handed on as it arrives and
-    # can't be handed on twice, so the test waits until the load balancer has learnt it.
-    settled = 0
-    for _ in range(120):
-        answer = call(client(), "GET", "/up")
-        settled = settled + 1 if answer.status == 200 and answer.copy != gone else 0
-        if settled >= 10:
-            break
-        time.sleep(0.25)
-    holds(scenario, "the load balancer leaves the stopped copy out", settled >= 10)
-    took = 0
+    left = containers("web")
+    check(scenario, "how many web copies are left", len(left), 1)
+    # For a moment the load balancer still names the copy that is gone. A request it hands
+    # there waits two seconds for a connection and is then handed to the copy that is left,
+    # or, while the name is being dropped, answered 504. That moment is over within seconds,
+    # and nothing a visitor is answered in it is anything else.
+    stopped_at = time.time()
+    answers, settled = {}, 0
+    while settled < 10 and time.time() - stopped_at < 30:
+        status = call(client(), "GET", "/up").status
+        answers[status] = answers.get(status, 0) + 1
+        settled = settled + 1 if status == 200 else 0
+    holds(scenario, "visitors are answered again within seconds", settled >= 10 and time.time() - stopped_at < 15,
+          f"{time.time() - stopped_at:.1f} s, {answers}")
+    holds(scenario, "a visitor was answered 200, or 504 in that moment", set(answers) <= {200, 504}, str(answers))
+    holds(scenario, "at most a few were not answered", answers.get(504, 0) <= 4, str(answers))
+    since = time.time() - 1
+    taken = []
     for number in range(6):
         answer = upload(art, f"After the stop {number}.png", png(200 + number, 200))
-        took += answer.status == 201
-        holds(scenario, f"upload {number} was not sent to the stopped copy", answer.copy != gone, answer.copy)
-    check(scenario, "uploads taken by the copy that is left", took, 6)
+        check(scenario, f"upload {number}", answer.status, 201)
+        if answer.status == 201:
+            taken.append(answer.json()["row"]["id"])
+    holds(scenario, "each was taken by the copy that is left", all(took(item, since) == left[0] for item in taken))
+    for number in range(20):
+        check(scenario, f"a visitor's page, {number}", call(client(), "GET", "/up").status, 200)
     listed = [row for row in rows_of(art, "?s=After+the+stop")]
     check(scenario, "uploads listed afterwards", len(listed), 6)
     until(f"{scenario}: the worker made their sizes",
           lambda: all(len(row["file"]["sizes"]) == 1 for row in rows_of(art, "?s=After+the+stop")))
 
 
+def refused_uploads_take_no_copy_out():
+    """Anyone can send uploads the admin refuses without reading them. The copies answer and
+    close; the load balancer must not count that against a copy, or a stream of such requests
+    answers every visitor with 502."""
+    scenario = "refused uploads"
+    body, kind = multipart("flood.png", b"\x00" * (256 * 1024))
+    headers = {"Content-Type": kind}
+    stop = threading.Event()
+    sent = {"/admin/media/upload": 0, "/admin/media/bulk": 0}
+
+    def flood(path):
+        while not stop.is_set():
+            raw("POST", path, headers, body, timeout=10)
+            sent[path] += 1
+
+    strangers = [threading.Thread(target=flood, args=(path,), daemon=True) for path in sent for _ in range(2)]
+    for stranger in strangers:
+        stranger.start()
+    answers = {}
+    until_then = time.time() + 12
+    while time.time() < until_then:
+        for path in ["/", "/up"]:
+            status, _ = raw("GET", path, {}, timeout=10)
+            answers[status] = answers.get(status, 0) + 1
+    stop.set()
+    for stranger in strangers:
+        stranger.join(timeout=30)
+    holds(scenario, "strangers sent uploads to both addresses all the while", min(sent.values()) >= 20, str(sent))
+    holds(scenario, "a visitor asked many times meanwhile", sum(answers.values()) >= 100, str(answers))
+    check(scenario, "what a visitor was answered while strangers sent refused uploads", answers, {200: answers.get(200, 0)})
+    for container in containers("web"):
+        check(scenario, "a web copy's temporary folder afterwards", files_in(container), [])
+    check(scenario, "items the strangers left", sql("select count(*) from media_items where title like 'flood%'"), "0")
+
+
+def the_load_balancer_keeps_nothing_it_does_not_hand_on():
+    """A proxy writes a request's body to its own disk before it hands it on, at every address.
+    This one takes 64 kB at most anywhere but at the address for uploads, and hands an upload
+    on as it arrives."""
+    scenario = "the load balancer"
+    proxy = containers("proxy")[0]
+    host = {"Content-Type": "application/x-www-form-urlencoded"}
+    ten = b"a=" + b"b" * (10 * 1024 * 1024)
+    pieces = [b"c" * 65536] * 160
+    for path in ["/admin/login", "/", "/up", "/admin/media/bulk", "/admin/media/upload/", "/admin/media/upload/x",
+                 "/admin/upload", "/admin/media/new/upload", "/nowhere"]:
+        status, headers = raw("POST", path, host, ten)
+        check(scenario, f"10 MB sent to {path}, its length said", status, 413)
+        holds(scenario, f"{path}: refused by the load balancer itself", "Server" in headers and "nginx" in headers.get("Server", ""), str(headers))
+        check(scenario, f"{path}: what the load balancer holds afterwards", files_in(proxy), [])
+        # The same with no length said: it is refused once more than the limit has arrived.
+        status, headers = raw("POST", path, host, chunks=pieces)
+        check(scenario, f"10 MB sent to {path} in pieces, no length said", status, 413)
+        check(scenario, f"{path}, in pieces: what the load balancer holds afterwards", files_in(proxy), [])
+    # A form the size of the admin's own is taken there.
+    status, _ = raw("POST", "/admin/login", host, b"email=nobody%40example.test&password=" + b"x" * 2000)
+    holds(scenario, "a form of two kilobytes is handed on", status not in (413, 502), str(status))
+    # At the address for uploads a stranger's 10 MB is handed on as it arrives, refused by the
+    # admin without being read, and written nowhere: not here, and not in a copy.
+    body, kind = multipart("stranger.pdf", b"%PDF-1.4\n" + b"\n" * (10 * 1024 * 1024))
+    status, headers = raw("POST", "/admin/media/upload", {"Content-Type": kind}, body)
+    holds(scenario, "a stranger's upload is refused", status != 201 and status != 413, str(status))
+    check(scenario, "what the load balancer holds after a stranger's upload", files_in(proxy), [])
+    for container in containers("web"):
+        check(scenario, "what a web copy holds after a stranger's upload", files_in(container), [])
+
+
+def a_file_as_large_as_the_library_takes_goes_through(art):
+    scenario = "a large file"
+    sent = b"%PDF-1.4\n" + b"\n" * (9 * 1024 * 1024) + b"%%EOF\n"
+    answer = upload(art, "Nine Megabytes.pdf", sent)
+    check(scenario, "an author's upload of 9 MB through the load balancer", answer.status, 201)
+    if answer.status == 201:
+        status, kind, body = fetched(answer.json()["row"]["file"]["url"])
+        check(scenario, "the file, fetched from the store", (status, kind, len(body)), (200, "application/pdf", len(sent)))
+    check(scenario, "what the load balancer holds afterwards", files_in(containers("proxy")[0]), [])
+    for container in containers("web"):
+        check(scenario, "what a web copy holds afterwards", files_in(container), [])
+
+
+def clients_of_refused_sign_ins():
+    """Whom each copy wrote down as the client of each sign-in it refused, so far."""
+    found = {}
+    for container in containers("web"):
+        found[container] = []
+        for line in logged(container, 0).splitlines():
+            if "sign-in refused" in line:
+                found[container] += re.findall(r"client\W+((?:\d{1,3}\.){3}\d{1,3})", line)
+    return found
+
+
+def since_then(before):
+    """The clients of the sign-ins refused since `before` was read."""
+    now = clients_of_refused_sign_ins()
+    return [client for container, clients in now.items() for client in clients[len(before.get(container, [])):]]
+
+
+def from_the_network(*arguments):
+    """Sends one request from a visitor on the stack's own network: a container of this run that
+    has the address VISITOR there, and is gone when it has asked."""
+    done = docker("run", "--rm", "--network", "media-tests_default", "--ip", VISITOR, "--label", RUN_LABEL,
+                  "--read-only", "--cap-drop", "ALL", "--entrypoint", "wget", "nginx:1.29-alpine", "-q", "-O", "/dev/null",
+                  "-T", "20", *arguments, check_status=False)
+    # The sign-in is refused, which this program calls an error: only that it was answered counts.
+    return done.stderr.strip()
+
+
+def the_copies_know_who_a_visitor_is():
+    """The copies sit behind the load balancer and are told its address, and no other, as the one
+    whose word about a visitor counts. So a visitor is known by their own address: a count of
+    wrong passwords is theirs, and not everyone's."""
+    scenario = "the visitor's address"
+    stack = {address(container) for service in ["web", "worker", "proxy"] for container in containers(service)}
+    check(scenario, "the load balancer's address", address(containers("proxy")[0]), BALANCER)
+    form = "email=visitor%40example.test&password=wrong-on-purpose"
+
+    # From this machine, through the load balancer, saying to be someone else on the way.
+    before = clients_of_refused_sign_ins()
+    session = client()
+    call(session, "GET", "/admin/login")
+    request = urllib.request.Request(BASE + "/admin/login", data=form.encode(), method="POST")
+    request.add_header("X-Forwarded-For", "203.0.113.7")
+    request.add_header("Forwarded", "for=203.0.113.7")
+    send(session, request)
+    seen = since_then(before)
+    check(scenario, "refused sign-ins the copies wrote down", len(seen), 1)
+    holds(scenario, "the client is not the load balancer, nor anything of the stack", not (set(seen) & stack), str(seen))
+    holds(scenario, "nor who the visitor said they were", "203.0.113.7" not in seen, str(seen))
+
+    # From an address of the stack's own network, through the load balancer: that address.
+    before = clients_of_refused_sign_ins()
+    # Under the site's own name, as a visitor's browser asks: the application answers to no other.
+    headers = ["--header", "Host: 127.0.0.1:8961", "--header", f"Origin: {BASE}", "--header",
+               "Sec-Fetch-Site: same-origin", "--post-data", form]
+    said = from_the_network("--header", "X-Forwarded-For: 203.0.113.8", *headers,
+                            f"http://{BALANCER}:8080/admin/login")
+    check(scenario, f"the client of a sign-in sent through the load balancer ({said[:120]})", since_then(before), [VISITOR])
+
+    # From the same address straight to a copy, with a word about the visitor that only the
+    # load balancer may give: it is not believed, though it comes from the stack's own network.
+    before = clients_of_refused_sign_ins()
+    copy = address(containers("web")[0])
+    said = from_the_network("--header", "X-Forwarded-For: 203.0.113.9", *headers,
+                            f"http://{copy}:8000/admin/login")
+    check(scenario, f"the client of a sign-in sent past the load balancer with a forged word ({said[:120]})",
+          since_then(before), [VISITOR])
+
+
+def passwords_are_stored_at_the_cost_the_framework_sets():
+    """Nothing in the example lowers what a stored password costs to guess."""
+    scenario = "stored passwords"
+    # The cost is the two digits after `$2y$`; nothing else of a hash leaves the database.
+    lowest = sql("select min(cast(substr(password, 5, 2) as integer)) from accounts where password like '$2_$__$%'")
+    others = sql("select count(*) from accounts where password not like '$2_$__$%'")
+    check(scenario, "accounts whose password is stored some other way", others, "0")
+    holds(scenario, "the lowest cost of a stored password is the framework's own or more", lowest.isdigit() and int(lowest) >= 12, lowest)
+
+
+def the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art):
+    """The worker is held to the memory the README names for it. The pictures that take a worker
+    the most, at the largest the library lets in, each get their sizes there, and the worker is
+    not killed."""
+    scenario = "the worker's memory"
+    worker = containers("worker")[0]
+    limit = json.loads(docker("inspect", worker).stdout)[0]["HostConfig"]["Memory"]
+    check(scenario, "the worker's memory limit, in megabytes", limit // (1024 * 1024), 512)
+    largest = [
+        # A progressive JPEG of four channels, as a printer's picture has them: the heaviest kind.
+        ("Largest Print.jpg", jpeg_of(6324, 6324, 4, progressive=True)),
+        # Eight bits and what shows through, at every pixel the library takes.
+        ("Largest Clear.png", png_of(6324, 6324, 8, 6)),
+        # Sixteen bits a channel, at the two thirds of the pixels the library takes of it.
+        ("Largest Deep.png", png_of(5163, 5163, 16, 2)),
+    ]
+    for name, sent in largest:
+        answer = upload(art, name, sent, timeout=120)
+        check(scenario, f"{name}: the upload", answer.status, 201)
+        if answer.status != 201:
+            continue
+        item = answer.json()["row"]["id"]
+
+        def sized():
+            found = [row for row in rows_of(art, "?s=Largest") if row["id"] == item]
+            return found and len(found[0]["file"]["sizes"]) == 3
+
+        until(f"{scenario}: {name} got its three sizes", sized, seconds=240)
+    state = json.loads(docker("inspect", worker).stdout)[0]
+    check(scenario, "the worker is still the one that started", containers("worker"), [worker])
+    check(scenario, "the worker was killed for its memory", state["State"]["OOMKilled"], False)
+    check(scenario, "how often the worker was started again", state["RestartCount"], 0)
+    check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
+    # What the kernel counted for the worker at its fullest: these pictures were heavy, and fitted.
+    counted = docker("exec", worker, "cat", "/sys/fs/cgroup/memory.peak", check_status=False).stdout.strip()
+    peak = int(counted) // (1024 * 1024) if counted.isdigit() else 0
+    holds(scenario, "the worker held a picture of hundreds of megabytes, within its limit", 250 <= peak <= 512, f"{peak} MB")
+    print(f"The worker's memory at its fullest, for the three heaviest kinds of picture: {peak} MB of 512.")
+    # One sixteen-bit picture more than the library takes is refused at the door, and says why.
+    refused = upload(art, "Too Deep.png", png_of(6324, 3163, 16, 6), timeout=120)
+    check(scenario, "a picture of sixteen bits over half the pixels", refused.status, 422)
+
+
+def a_deleted_file_does_not_wait_behind_pictures(art):
+    """Sizes wait on a queue of their own, which the worker takes after the removals: a file
+    someone deletes is gone from the store while another person's pictures still wait."""
+    scenario = "a deletion and many pictures"
+    eve = sign_in("editor@example.test")
+    doomed = upload(eve, "Doomed.pdf", b"%PDF-1.4\n%%EOF\n")
+    check(scenario, "the upload of the file to delete", doomed.status, 201)
+    if doomed.status != 201:
+        return
+    row = doomed.json()["row"]
+    check(scenario, "the file, before", fetched(row["file"]["url"])[0], 200)
+    # Twelve pictures of forty megapixels, sent at once: 36 sizes, about a second of work each.
+    picture = png_of(6324, 6324)
+    senders = [threading.Thread(target=lambda n=number: upload(art, f"Waiting {n}.png", picture, timeout=120))
+               for number in range(12)]
+    for sender in senders:
+        sender.start()
+    for sender in senders:
+        sender.join()
+    waiting = int(sql("select count(*) from jobs where queue = 'media-sizes'") or 0)
+    holds(scenario, "many sizes wait", waiting >= 18, str(waiting))
+    deleted = call(eve, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", row["id"])])
+    holds(scenario, "the file is deleted", deleted.status in (302, 303), str(deleted.status))
+    gone = until(f"{scenario}: the deleted file left the store", lambda: fetched(row["file"]["url"])[0] in (403, 404), seconds=45)
+    still = int(sql("select count(*) from jobs where queue = 'media-sizes'") or 0)
+    holds(scenario, "sizes were still waiting when it had gone", bool(gone) and still >= waiting - 8, f"{still} of {waiting}")
+    until(f"{scenario}: the worker then made every size", lambda: sql("select count(*) from jobs") == "0", seconds=600)
+    check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
+
+
 def main():
+    passwords_are_stored_at_the_cost_the_framework_sets()
+    the_copies_know_who_a_visitor_is()
     art = sign_in("author@example.test")
     first = both_copies_take_uploads_and_show_each_others(art)
     item = the_worker_makes_the_sizes_and_the_store_serves_them(art)
@@ -411,6 +777,11 @@ def main():
     who_may_not_upload_is_refused_by_both_copies()
     if item:
         a_picture_put_into_a_text_is_shown_to_visitors(art, item)
+    refused_uploads_take_no_copy_out()
+    the_load_balancer_keeps_nothing_it_does_not_hand_on()
+    a_file_as_large_as_the_library_takes_goes_through(art)
+    the_worker_makes_the_sizes_of_the_largest_pictures_within_its_memory(art)
+    a_deleted_file_does_not_wait_behind_pictures(art)
     a_copy_keeps_nothing()
     a_deleted_file_goes_from_the_store(art, first[:3])
     one_copy_is_stopped_and_the_other_goes_on(art)

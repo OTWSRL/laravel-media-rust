@@ -1,0 +1,31 @@
+# For the two-copy test only: nothing here is for a site to copy. `./test-all.sh` hands it to
+# Compose after compose.yml, the example.
+#
+# - The test accounts, one for each role, with the password the script made up for the run. They
+#   are made by a copy with the example's own settings, so what the example sets for a stored
+#   password is what the test finds stored.
+# - Each web copy's own port, on this machine's own address: how the test asks one copy and
+#   not the other. A site's copies are reached through the load balancer and no other way.
+services:
+  seed:
+    extends:
+      file: compose.yml
+      service: install
+    command: ["e2e:seed"]
+    environment:
+      E2E_PASSWORD: ${STACK_PASSWORD:?test-all.sh sets this}
+    depends_on:
+      install:
+        condition: service_completed_successfully
+
+  web:
+    ports:
+      - "127.0.0.1:8971-8972:8000"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+  worker:
+    depends_on:
+      seed:
+        condition: service_completed_successfully

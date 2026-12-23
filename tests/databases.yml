@@ -19,6 +19,15 @@
 # server that answers on its socket only, and a check through the socket would say "ready" then.
 name: media-tests
 
+# The network's addresses are named, so that the two-copy stack (tests/stack/compose.yml), which
+# joins this network, can give its load balancer one fixed address and tell its copies to
+# believe that address and no other about who a visitor is.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.31.96.0/24
+
 services:
   postgres:
     image: postgres:17
