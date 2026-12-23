@@ -2720,6 +2720,82 @@ async fn a_deletion_asks_first_whether_the_files_place_can_be_used_where_a_worke
     assert_eq!(in_the_bucket(FIRST, &folder).await, Vec::<String>::new());
     assert_eq!(rows("failed_jobs").await, 0);
 
+    // A file whose place is no longer in the table is deleted from the library, here too, and
+    // the answer says that the file itself is left: no request removes it, and no worker can.
+    let gone_folder = format!("{folder}-gone");
+    let gone_place = bucket_added(&app, &adas, FIRST, &gone_folder).await;
+    let gone = uploaded(&app, &arts, "gone.pdf", &files::pdf()).await;
+    db::table("media_storage")
+        .filter(db::col("id").eq(gone_place))
+        .delete()
+        .await?;
+    let deleted = bulk(&app, &arts, "delete", &[gone]).await;
+    let said = notice(&app, &deleted, "/admin/media").await.to_string();
+    assert!(
+        said.contains("permanently deleted") && said.contains("are still at their addresses"),
+        "{said}"
+    );
+    assert!(self::item(gone).await.is_none());
+    assert_eq!(in_the_bucket(FIRST, &gone_folder).await.len(), 1);
+    empty(FIRST, &gone_folder).await;
+
+    Ok(())
+}
+
+/// The host, whose operator named the test store as a service of their own by a name.
+fn with_the_store_by_its_name() -> Application {
+    bare()
+        .with_env("MEDIA_STORAGE_TRUSTED", store().replace("127.0.0.1", "localhost"))
+        .create()
+}
+
+#[laravel::test(app = with_the_store_by_its_name)]
+async fn a_row_that_puts_the_bucket_in_front_of_a_named_host_writes_no_address_into_a_page(
+    app: Application,
+) -> laravel::Result<()> {
+    if !stored() || !store().contains("127.0.0.1") {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let (key, secret) = key_and_secret().expect("the store's key");
+    let folder = folder();
+    let by_name = store().replace("127.0.0.1", "localhost");
+    let mut form = bucket_form(FIRST, &folder, &key, &secret);
+    form[3].1 = by_name.clone();
+    add(&app, &adas, &form).await.assert_redirect();
+    let place = kept().await.last().expect("the bucket").id;
+    uploaded(&app, &adas, "named.pdf", &files::pdf()).await;
+    let listed = page(&app, &adas, "/admin/media").await;
+    assert!(
+        listed["rows"][0]["file"]["url"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with(&format!("{by_name}/{FIRST}/{folder}/")),
+        "{listed}"
+    );
+
+    // The row as something outside the screen wrote it: the bucket in front of the host's name.
+    // The storage client would write the file's address at `media-tests.localhost`, a host
+    // nobody named. No page writes that address: the file is shown as one that can't be reached.
+    db::table("media_storage")
+        .filter(db::col("id").eq(place))
+        .update(db::values! { path_style: false })
+        .await?;
+    for path in ["/admin/media", "/admin/media?mode=list", "/admin/media/pick"] {
+        let answer = visit(&app, &adas, path).await;
+        answer.assert_ok();
+        assert!(!answer.text().contains(&format!("{FIRST}.localhost")), "{path}");
+        assert!(answer.text().contains("the file can't be reached"), "{path}");
+    }
+    assert!(sources(&document(&app, &adas, "/admin/media").await).len() <= 1);
+    db::table("media_storage")
+        .filter(db::col("id").eq(place))
+        .update(db::values! { path_style: true })
+        .await?;
+    empty(FIRST, &folder).await;
+
     Ok(())
 }
 
