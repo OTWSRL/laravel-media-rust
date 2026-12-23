@@ -109,6 +109,22 @@ pub async fn account_as(name: &str, role: &str) -> laravel::Result<Account> {
     Ok(account)
 }
 
+/// An account that is given the key `key`, as a users table that gives a deleted user's key
+/// out again would give it.
+pub async fn account_with_key(key: i64, name: &str, role: &str) -> laravel::Result<Account> {
+    let account = create!(Account {
+        id: key,
+        name: name,
+        email: format!("{}@example.test", name.to_lowercase()),
+        password: PASSWORD,
+        staff: false,
+    })
+    .await?;
+    account.assign_role(role).await?;
+
+    Ok(account)
+}
+
 /// One account of each of WordPress's roles, named for its role.
 pub struct People {
     pub administrator: Account,

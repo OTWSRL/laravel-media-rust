@@ -8,6 +8,7 @@ use common::files;
 use common::*;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use otwdesign_admin::AdminUser;
 use otwdesign_media::capability::{DELETE_OTHERS_MEDIA, EDIT_OTHERS_MEDIA, UPLOAD_FILES};
 
 const ROLES: [&str; 5] = ["administrator", "editor", "author", "contributor", "subscriber"];
@@ -453,6 +454,58 @@ async fn the_uploader_is_whoever_is_signed_in_and_only_what_the_form_shows_is_sa
     // And an action the library doesn't have is run for nobody.
     assert_eq!(bulk(&app, &arts, "trash", &[id]).await.status().as_u16(), 403);
     assert!(item(id).await.is_some());
+
+    Ok(())
+}
+
+/// What the README says of a deleted user: their files stay in the library, shown without a
+/// name, for whoever may edit and delete other people's files; and where the users table gives
+/// the deleted user's key to the next new user, that user is taken for the uploader.
+#[laravel::test(app = create)]
+async fn a_deleted_users_files_stay_and_are_theirs_who_is_given_the_key(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Eve", "editor").await?;
+    let art = account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let id = uploaded(&app, &arts, "left.pdf", &files::pdf()).await;
+    let key = art.id;
+    art.admin_delete().await?;
+
+    // The file stays, with the key it had, and is shown without a name.
+    let eves = enter(&app, "Eve").await;
+    let list = page(&app, &eves, "/admin/media?mode=list").await;
+    assert_eq!(titles(&list), ["left"]);
+    assert_eq!(list["rows"][0]["cells"]["author"], "—");
+    assert_eq!(item(id).await.expect("the item").uploader_id, key);
+    assert!(media_of(id).await.is_some());
+
+    // The next new user is another author to it, where the users table gives no key out twice:
+    // the four databases' tables, made as the framework makes them, don't.
+    let abe = account_as("Abe", "author").await?;
+    assert_ne!(abe.id, key);
+    let abes = enter(&app, "Abe").await;
+    assert_eq!(
+        save(&app, &abes, id, &[("title", "Abe's")]).await.status().as_u16(),
+        403
+    );
+    assert_eq!(item(id).await.expect("the item").title, "left");
+    // A new user who is given the deleted user's key is taken for the uploader: the library
+    // knows an uploader by the key and by nothing else.
+    let heir = account_with_key(key, "Ann", "author").await?;
+    assert_eq!(heir.id, key);
+    let anns = enter(&app, "Ann").await;
+    let listed = page(&app, &anns, "/admin/media?mode=list").await;
+    assert_eq!(listed["rows"][0]["cells"]["author"], "Ann");
+    save(&app, &anns, id, &[("title", "Ann's now")]).await.assert_redirect();
+    assert_eq!(item(id).await.expect("the item").title, "Ann's now");
+
+    // Whoever may edit and delete other people's files does both with this one.
+    save(&app, &eves, id, &[("title", "Kept by Eve")])
+        .await
+        .assert_redirect();
+    assert_eq!(item(id).await.expect("the item").title, "Kept by Eve");
+    bulk(&app, &eves, "delete", &[id]).await.assert_redirect();
+    assert!(item(id).await.is_none());
 
     Ok(())
 }
