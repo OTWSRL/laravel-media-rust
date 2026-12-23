@@ -1,6 +1,7 @@
 //! The example site, started as a program: what it does with `TRUSTED_PROXIES`, the setting that
-//! names whose word about a visitor is believed. A value that is everyone stops it when it
-//! starts, and what it read is said back in its log, once.
+//! names whose word about a visitor is believed. A value that names a wider network than any
+//! proxy's, or that is no address and no network, stops it when it starts, and what it read is
+//! said back in its log, once.
 
 use std::process::{Command, Output};
 
@@ -8,10 +9,12 @@ use std::process::{Command, Output};
 /// in a folder of its own with nothing of this shell's environment. The command lists the
 /// routes: it needs the application started, and no database.
 fn started_with(proxies: Option<&str>) -> Output {
+    // A folder for each run: the tests here run side by side.
+    static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let folder = std::env::temp_dir().join(format!(
         "media-site-proxies-{}-{}",
         std::process::id(),
-        proxies.map_or(0, str::len)
+        RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     ));
     std::fs::create_dir_all(&folder).expect("a folder for the run");
     let mut site = Command::new(env!("CARGO_BIN_EXE_media-site"));
@@ -40,33 +43,65 @@ fn said(output: &Output) -> String {
     )
 }
 
+/// The spellings a reviewer started the site with, one by one, and a few more: what stops it,
+/// with which reason, and what it starts with.
 #[test]
-fn a_setting_that_believes_everyone_stops_the_site_when_it_starts() {
-    for everyone in [
-        "*",
-        "0.0.0.0/0",
-        "::/0",
-        "10.1.2.3/0",
-        "172.31.96.10,0.0.0.0/0",
-        "172.31.96.10, *",
+fn a_setting_wider_than_a_proxy_or_unreadable_stops_the_site_when_it_starts() {
+    for (setting, why) in [
+        ("0.0.0.0/0", "is a wider network than any proxy's"),
+        ("::/0", "is a wider network than any proxy's"),
+        ("10.1.2.3/0", "is a wider network than any proxy's"),
+        ("0.0.0.0/00", "is a wider network than any proxy's"),
+        // Everyone, in two halves; and each half alone.
+        ("0.0.0.0/1,128.0.0.0/1", "is a wider network than any proxy's"),
+        ("0.0.0.0/1, 128.0.0.0/1", "is a wider network than any proxy's"),
+        ("0.0.0.0/1", "is a wider network than any proxy's"),
+        ("::/1,8000::/1", "is a wider network than any proxy's"),
+        ("::ffff:0.0.0.0/96", "is a wider network than any proxy's"),
+        ("10.0.0.0/7", "is a wider network than any proxy's"),
+        ("172.31.96.10,0.0.0.0/0", "is a wider network than any proxy's"),
+        ("*", "neither an address nor a network"),
+        ("172.31.96.10, *", "neither an address nor a network"),
+        ("\"*\"", "neither an address nor a network"),
+        ("'0.0.0.0/0'", "neither an address nor a network"),
+        ("000.000.000.000/0", "neither an address nor a network"),
+        ("0/0", "neither an address nor a network"),
+        ("proxy.internal", "neither an address nor a network"),
     ] {
-        let output = started_with(Some(everyone));
+        let output = started_with(Some(setting));
         let said = said(&output);
-        assert!(!output.status.success(), "{everyone}: the site started: {said}");
+        assert!(!output.status.success(), "{setting}: the site started: {said}");
         assert!(
-            said.contains("TRUSTED_PROXIES") && said.contains("is everyone"),
-            "{everyone}: {said}"
+            said.contains("TRUSTED_PROXIES") && said.contains(why),
+            "{setting}: {said}"
         );
         // Nothing was served or listed: the site stopped before it did anything.
-        assert!(!said.contains("/admin"), "{everyone}: {said}");
+        assert!(!said.contains("/admin"), "{setting}: {said}");
     }
-    let output = started_with(Some("proxy.internal"));
-    assert!(!output.status.success());
-    assert!(
-        said(&output).contains("neither an address nor a network"),
-        "{}",
-        said(&output)
-    );
+}
+
+/// An address, and a network no wider than a proxy's, start the site, and the log says the
+/// setting back as it was read.
+#[test]
+fn an_address_and_a_network_of_a_proxys_width_start_the_site() {
+    for setting in [
+        "127.0.0.1",
+        "127.0.0.0/8",
+        "::ffff:127.0.0.1",
+        "10.0.0.0/8, 2001:db8::/32",
+    ] {
+        let output = started_with(Some(setting));
+        let said = said(&output);
+        assert!(output.status.success(), "{setting}: {said}");
+        let lines: Vec<&str> = said
+            .lines()
+            .filter(|line| line.contains("about who a visitor is"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{setting}: {said}");
+        for entry in setting.split(',').map(str::trim) {
+            assert!(lines[0].contains(entry), "{setting}: {}", lines[0]);
+        }
+    }
 }
 
 #[test]
