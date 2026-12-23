@@ -153,14 +153,22 @@ async fn a_photo_goes_to_the_bucket_and_is_served_from_there_as_what_it_is(app: 
     }
     assert_eq!(in_the_bucket().await.len(), 3);
 
-    // The admin's pages are told that pictures come from the store, and nothing else does.
+    // The admin's pages are told that pictures come from this application's folder of the
+    // bucket, by its path, and nothing else does: the store's host is every bucket's.
     let policy = app
         .get("/admin/login")
         .await
         .header("content-security-policy")
         .unwrap_or_default()
         .to_owned();
-    assert!(policy.contains(&format!("img-src 'self' data: {STORE};")), "{policy}");
+    let folder = address[format!("{STORE}/{BUCKET}/").len()..]
+        .split('/')
+        .next()
+        .expect("the application's folder of the bucket");
+    assert!(
+        policy.contains(&format!("img-src 'self' data: {STORE}/{BUCKET}/{folder}/;")),
+        "{policy}"
+    );
     assert_eq!(policy.matches("http").count(), 1, "{policy}");
 
     // Deleted, it is gone from the bucket with its sizes.

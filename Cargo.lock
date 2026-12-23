@@ -3320,6 +3320,7 @@ dependencies = [
 name = "media-site"
 version = "0.0.0"
 dependencies = [
+ "ipnet",
  "laravel-rust",
  "otwdesign-laravel-admin",
  "otwdesign-laravel-media",

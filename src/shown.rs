@@ -43,23 +43,20 @@ async fn address(library: &MediaLibrary, media: &Media, size: &str) -> laravel::
     })
 }
 
-/// The site the library's files are served from, when it is not this one: the scheme, host
-/// and port of the address a file on `disk` would have. The admin's pages may load pictures
-/// from there, once they are told of it.
-pub(crate) async fn origin_of(library: &MediaLibrary, disk: &str) -> laravel::Result<Option<String>> {
+/// Where the library's files on `disk` are served from, when it is not this site: the address
+/// of the folder they lie in, as the disk itself writes a file's address. For a bucket that is
+/// addressed by a path it is the bucket's own folder, and the folder under it when the disk
+/// keeps its files under one: `https://storage.example.com/my-bucket/site/`. The admin's pages
+/// may load pictures from there, once they are told of it.
+pub(crate) async fn served_from(disk: &str) -> laravel::Result<Option<String>> {
     if served_here(disk) {
         return Ok(None);
     }
+    // The address of a file named `x` at the top of the disk, without that name. An address
+    // that doesn't end in the name is handed on as it is, for the admin to judge.
     let address = laravel::storage::disk(disk)?.url("x").await?;
-    let _ = library;
-    let Some(after_scheme) = address.find("://").map(|at| at + 3) else {
-        return Ok(None);
-    };
-    let end = address[after_scheme..]
-        .find(['/', '?', '#'])
-        .map_or(address.len(), |at| after_scheme + at);
 
-    Ok(Some(address[..end].to_ascii_lowercase()))
+    Ok(Some(address.strip_suffix('x').unwrap_or(&address).to_owned()))
 }
 
 /// What a screen shows of an item, whichever of its rows were read.

@@ -28,6 +28,7 @@ mod shown;
 mod sizes;
 mod when;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -161,17 +162,44 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
             ));
         }
         // The admin's pages show the library's pictures. When those are served from another
-        // site (a bucket, a content delivery network), the admin is told which.
+        // site (a bucket, a content delivery network), the admin is told which, with the path
+        // the files lie under: a bucket addressed by a path shares its host with others'.
         let mut disks = vec![library.config.disk.clone()];
         disks.extend(library.config.conversions_disk.clone());
         let admin = app.resolve::<Admin>().await?;
+        let mut told = BTreeSet::new();
         for disk in disks {
-            if let Some(origin) = shown::origin_of(&library, &disk).await? {
-                admin.pictures_from(&origin).map_err(laravel::Error::msg)?;
+            let Some(folder) = shown::served_from(&disk).await? else {
+                continue;
+            };
+            if !told.insert(folder.clone()) {
+                continue;
+            }
+            // An address the admin's policy can't name doesn't stop the application: the
+            // pictures don't show in the admin's pages, and the log says why, once.
+            if let Err(why) = admin.pictures_from(&folder) {
+                tracing::warn!(
+                    disk = %disk,
+                    reason = %said_without_a_password(&folder, &why),
+                    "Media: the admin's pages can't be told where the library's pictures come from. They will not \
+                     show there until the disk's public address is one a content security policy can name. The \
+                     application starts all the same."
+                );
             }
         }
 
         Ok(())
+    }
+}
+
+/// Why the admin couldn't name an address, as the log says it. The admin's own words repeat
+/// the address, and an address can be written with a user and a password in it: such a one is
+/// not written into the log, and the reason is said without it.
+fn said_without_a_password<'a>(address: &str, why: &'a str) -> &'a str {
+    if address.contains('@') {
+        "the address names a user, and is not written here"
+    } else {
+        why
     }
 }
 

@@ -1,0 +1,194 @@
+//! Where the admin's pages are told the library's pictures come from: the folder the disk's
+//! files lie in, with its path, and nothing at all when that address is one a content security
+//! policy can't name. No store is asked: a disk's addresses are made from its settings.
+
+mod common;
+
+use std::fmt::{Debug, Write};
+use std::sync::{Mutex, Once};
+
+use common::*;
+use laravel::testing::prelude::*;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Metadata, Subscriber};
+
+/// Every warning the package logged, as `field=value` pairs.
+static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+struct Kept;
+
+struct Line<'a>(&'a mut String);
+
+impl Visit for Line<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl Subscriber for Kept {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.is_event()
+            && metadata.target().starts_with("otwdesign_media")
+            && *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut line = String::new();
+        event.record(&mut Line(&mut line));
+        WARNINGS.lock().unwrap().push(line);
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+/// The warnings logged so far that name `address`.
+fn warned_of(address: &str) -> Vec<String> {
+    WARNINGS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains(address))
+        .cloned()
+        .collect()
+}
+
+/// The host, with its files in a bucket whose public address is `address`, and under `folder`
+/// of it when one is named. The warnings of every application made here are kept: the one
+/// about the address is logged while the application starts.
+fn served_from(address: &str, folder: &str) -> Application {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| tracing::subscriber::set_global_default(Kept).expect("no other log is installed"));
+
+    bare()
+        .with_env("MEDIA_DISK", "s3")
+        .with_env("AWS_BUCKET", "my-bucket")
+        .with_env("AWS_DEFAULT_REGION", "us-east-1")
+        .with_env("AWS_ACCESS_KEY_ID", "a-key-for-no-store")
+        .with_env("AWS_SECRET_ACCESS_KEY", "a-secret-for-no-store")
+        .with_env("AWS_URL", address)
+        .with_env("AWS_PREFIX", folder)
+        .create()
+}
+
+/// The policy an admin page is sent.
+async fn policy(app: &Application) -> String {
+    app.get("/admin/login")
+        .await
+        .header("content-security-policy")
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn by_path() -> Application {
+    served_from("https://storage.example.com/my-bucket", "")
+}
+
+fn by_path_under_a_folder() -> Application {
+    served_from("https://storage.example.com/my-bucket", "site-a/")
+}
+
+fn by_host() -> Application {
+    served_from("https://cdn.example.com", "")
+}
+
+#[laravel::test(app = by_path)]
+async fn a_bucket_addressed_by_a_path_is_named_with_its_path(app: Application) -> laravel::Result<()> {
+    let policy = policy(&app).await;
+    assert!(
+        policy.contains("img-src 'self' data: https://storage.example.com/my-bucket/;"),
+        "{policy}"
+    );
+    assert_eq!(policy.matches("https://").count(), 1, "{policy}");
+
+    Ok(())
+}
+
+#[laravel::test(app = by_path_under_a_folder)]
+async fn a_disk_that_keeps_its_files_under_a_folder_is_named_with_that_folder(app: Application) -> laravel::Result<()> {
+    let policy = policy(&app).await;
+    assert!(
+        policy.contains("img-src 'self' data: https://storage.example.com/my-bucket/site-a/;"),
+        "{policy}"
+    );
+    assert_eq!(policy.matches("https://").count(), 1, "{policy}");
+
+    Ok(())
+}
+
+#[laravel::test(app = by_host)]
+async fn a_site_of_its_own_is_named_as_the_site(app: Application) -> laravel::Result<()> {
+    let policy = policy(&app).await;
+    assert!(
+        policy.contains("img-src 'self' data: https://cdn.example.com;"),
+        "{policy}"
+    );
+    assert_eq!(policy.matches("https://").count(), 1, "{policy}");
+
+    Ok(())
+}
+
+fn at_an_ipv6_address() -> Application {
+    served_from("http://[::1]:9841/media", "")
+}
+
+fn at_a_host_with_an_underscore() -> Application {
+    served_from("https://my_files.example.com/media", "")
+}
+
+fn with_a_user_in_it() -> Application {
+    served_from("https://someone:a-made-up-word@storage.example.com/media", "")
+}
+
+/// What holds for an application whose disk has an address the admin's policy can't name: it
+/// started (this test runs), a console command runs, an admin page is answered and its policy
+/// names nothing beside the site itself, and the log said so once.
+async fn starts_without_the_address(app: &Application, address: &str) {
+    app.command("migrate:status").await.assert_successful();
+    let policy = policy(app).await;
+    assert!(policy.contains("img-src 'self' data:;"), "{policy}");
+    assert_eq!(policy.matches("http").count(), 0, "{policy}");
+    let warned = warned_of(address);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("will not show"), "{warned:?}");
+}
+
+#[laravel::test(app = at_an_ipv6_address)]
+async fn an_address_no_policy_can_name_does_not_stop_the_application(app: Application) -> laravel::Result<()> {
+    starts_without_the_address(&app, "[::1]:9841").await;
+    assert!(warned_of("[::1]:9841")[0].contains("IPv6"));
+
+    Ok(())
+}
+
+#[laravel::test(app = at_a_host_with_an_underscore)]
+async fn a_host_with_an_underscore_does_not_stop_the_application(app: Application) -> laravel::Result<()> {
+    starts_without_the_address(&app, "my_files.example.com").await;
+
+    Ok(())
+}
+
+/// An address written with a user and a password is not named, and the log doesn't repeat it.
+#[laravel::test(app = with_a_user_in_it)]
+async fn an_address_with_a_password_in_it_is_not_written_into_the_log(app: Application) -> laravel::Result<()> {
+    let policy = policy(&app).await;
+    assert_eq!(policy.matches("http").count(), 0, "{policy}");
+    let all = WARNINGS.lock().unwrap().join("\n");
+    assert!(
+        !all.contains("a-made-up-word") && !all.contains("someone"),
+        "the log repeats the address"
+    );
+    assert_eq!(warned_of("names a user").len(), 1);
+
+    Ok(())
+}

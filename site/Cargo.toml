@@ -21,6 +21,8 @@ mysql = ["laravel/database-mysql"]
 s3 = ["laravel/s3"]
 
 [dependencies]
+# Reads an address or a network as the framework reads a trusted proxy, with the same reader.
+ipnet = "2"
 laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["inertia", "minijinja"] }
 otwdesign-laravel-admin = { path = "../../laravel-admin-rust" }
 otwdesign-laravel-media = { path = ".." }
