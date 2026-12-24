@@ -100,6 +100,10 @@ services:
     depends_on:
       install:
         condition: service_completed_successfully
+    # A copy that is told to stop ends what is on its way, for up to twenty seconds
+    # (SERVER_SHUTDOWN_TIMEOUT). It needs longer than that here: killed earlier, an upload it was
+    # storing can be left without its item (README, "What becomes of a file whose upload is not
+    # kept"). Docker gives a few seconds unless it is told.
     stop_grace_period: 30s
 
   worker:

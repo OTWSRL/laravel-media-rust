@@ -466,11 +466,12 @@ async fn store_new_files_in(held: &Places, chosen: Option<i64>) -> laravel::Resu
     Ok(true)
 }
 
-/// Whether a small file can be written to this server's disk and removed again at this moment.
-/// It runs to its end whatever becomes of the request that asked, so that the file is removed.
-async fn this_servers_disk_takes_a_file() -> laravel::Result<bool> {
+/// Whether a small file can be written to this server's disk and removed again at this moment,
+/// or why it was not tried. The trial runs to its end whatever becomes of the request that
+/// asked, so that the file is removed.
+async fn this_servers_disk_takes_a_file() -> laravel::Result<Result<bool, NotNow>> {
     let Ok(disk) = laravel::storage::disk(place::THIS_SERVER) else {
-        return Ok(false);
+        return Ok(Ok(false));
     };
     let file = format!("storage-test-{}.txt", laravel::str::random(32).to_lowercase());
     let trial = async move {
@@ -478,10 +479,10 @@ async fn this_servers_disk_takes_a_file() -> laravel::Result<bool> {
         // Tried whatever became of the write: a write that failed halfway may have left the file.
         let removed = disk.delete(&file).await.is_ok();
 
-        Ok(written && removed)
+        Ok(Ok(written && removed))
     };
 
-    actor::to_the_end(trial, |_| Ok(false)).await
+    actor::to_the_end(trial, |why| Ok(Err(why))).await
 }
 
 impl<U: AdminUser> Resource for Storage<U> {
@@ -1153,15 +1154,17 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
                 return Ok(Err(why));
             }
         }
-        Chosen::ThisServer => {
-            if !this_servers_disk_takes_a_file().await? {
+        Chosen::ThisServer => match this_servers_disk_takes_a_file().await? {
+            Ok(true) => {}
+            Ok(false) => {
                 return Ok(Err(
                     "Nothing was changed: a small test file could not be written to this server's disk and \
                      removed again at this moment. A disk that can't be written keeps no file."
                         .to_owned(),
                 ));
             }
-        }
+            Err(why) => return Ok(Err(not_now(why))),
+        },
         Chosen::Environment => {}
     }
 

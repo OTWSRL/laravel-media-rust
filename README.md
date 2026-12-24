@@ -216,7 +216,7 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   is not there is no error. Where the store does not let the file be removed at that moment either, its removal is
   queued on `MEDIA_QUEUE` as a job of this package's own (`media.remove`), which is tried eight times over six and a
   half hours and leaves the file where it is when it finds a record of it; after the last try it lies in
-  `failed_jobs` with the file's path. Where the queue doesn't take the job, the log names the file that is left, as an
+  `failed_jobs` with the file's path, and `queue:retry` runs it again. Where the queue doesn't take the job, the log names the file that is left, as an
   error. The upload is answered `503` in its own JSON, "The file was not stored: the site could
   not finish storing it. Send it again.", and not with the error page, wherever the site can still answer.
   `tests/waits/slow.py` sets each of the two limits to three seconds, on PostgreSQL and on MariaDB, and sends a
@@ -228,7 +228,9 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
 - *Its sender hangs up.* An upload that was read whole runs to its end as work of its own: it is stored and
   recorded, or neither (`tests/waits/slow.py` hangs up at four moments of a file's way, on the three servers).
 - *Its copy is told to stop*, as a deployment does it: SIGTERM, and up to twenty seconds for what is on its way
-  (`SERVER_SHUTDOWN_TIMEOUT`). The framework waits for its requests, and for the background work of requests whose
+  (`SERVER_SHUTDOWN_TIMEOUT`). Whatever stops the copy has to give it longer than that before it kills it:
+  `tests/stack/compose.yml` gives thirty seconds. Docker, told nothing, gives a few: a container that ignored the
+  signal was killed after three (Docker 29.8). The framework waits for its requests, and for the background work of requests whose
   sender has gone, and an upload is such work, with the line it leaves in the log. So is a save, a deletion with
   the files it removes itself, each change of the storages, and a connection test with the removal of its file. An
   upload whose last bytes arrive once the copy is stopping is stored too. (From the moment it is stopping the
@@ -1207,6 +1209,19 @@ kept in a bucket ("SQLite: files on this server's disk").
 lint, the Rust tests on SQLite with the files in a folder, and the crate as it is packed. With its rows in SQLite
 the library keeps no file in a bucket, so the tests of a bucket, of the environment's and of the Media Settings
 screen's, say so there and do nothing: they are held by the whole script, on the three servers.
+
+The quick check doesn't hold everything: some of it needs a server's locks, a store that fails or a copy that is
+stopped. With one of these taken out, the run named beside it fails.
+
+| What is held | By which run |
+| --- | --- |
+| A change runs to its end when its sender leaves and its copy is told to stop, one whose last bytes come after that too | `tests/waits/stops.sh`, on the four databases |
+| Taking an upload back holds Spatie's record, so that no size a worker writes at that moment is left | `tests/waits/waits.sh`, on the three servers; its statement is counted in the quick check |
+| A file whose adding failed is removed by the path that was noted, and later when the store doesn't let go of it | `tests/waits/slow.sh`, on the three servers |
+| A wait or a statement the server ended is not run again, and is told in words | `tests/waits/waits.sh` and `places.sh`, on the three servers (SQLite's own is in the quick check) |
+| One person's third save or deletion is refused at the door | `tests/waits/waits.sh`, on the three servers |
+| An upload's place and its turn are kept until its work is done | `tests/waits/waits.sh`, on the three servers |
+| A character that Spatie's table can't keep is refused with the reason | the Rust tests on MySQL and MariaDB |
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL and MariaDB with the
 tests of the library in a real bucket, the test of changes that wait (`tests/waits/waits.sh`: the example site as

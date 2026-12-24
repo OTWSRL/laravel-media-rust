@@ -557,10 +557,12 @@ def a_change_that_cant_be_begun_any_more(copy, author, admin, place):
         counted(scenario, copy, before, 0, {}, "")
         if path.endswith("/upload"):
             w.check(scenario, "the answer", status, 503)
+            why = "Send it again."
         else:
             w.holds(scenario, "the answer sends the person back to the page", status in (302, 303), str(status))
             said = w.said_to(session)
-        w.holds(scenario, "it says that nothing was changed, and to try again", words in said and "again" in said, said[:300])
+            why = ": the site was being stopped or restarted just then. Try again in a moment."
+        w.holds(scenario, "it says that nothing was changed, why, and to try again", words in said and why in said, said[:300])
         w.check(scenario, "files of a connection test", slow.objects("connection-test-"), tests)
     w.check("a change that can't be begun any more", "the file's title", w.item(key), "Stays as it is")
 

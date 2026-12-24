@@ -49,9 +49,10 @@ serde_json = "1"
 # Stores every file, makes every smaller size and keeps the `media` table. Held to the exact
 # release this package was tested with: its patch releases change its API.
 spatie-laravel-medialibrary = "=0.1.14"
-# The framework's own runtime, named here for two things: counting the uploads that are being
-# looked at, so that only a few hold a picture in memory at once, and a mark that goes with a
-# task, by which the library's own deletion is known to the listener in `gone`. The places an
+# The framework's own runtime, named here for three things: counting the uploads that are being
+# looked at, so that only a few hold a picture in memory at once; a mark that goes with a
+# task, by which the library's own deletion is known to the listener in `gone`; and handing the
+# answer of a change back to the request that asked for it, which may be gone by then. The places an
 # administrator chooses look a name up and bound their waits with it (`net`, `time`).
 tokio = { version = "1", default-features = false, features = ["sync", "rt", "net", "time"] }
 tracing = "0.1"
