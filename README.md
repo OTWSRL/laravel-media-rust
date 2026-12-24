@@ -190,15 +190,20 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
 - *Spatie's library itself fails once the file is written.* Its transaction is one that is idle while the file
   is on its way, and a database can end such a session by a limit of its own: PostgreSQL's
   `idle_in_transaction_session_timeout`, MariaDB's `idle_transaction_timeout`, a pooler's, a failover. The file is
-  then in the store and its record is not kept. The library notes the one path Spatie's library asked about for
-  that upload (through its path generator, with the upload's own task and nowhere else), asks Spatie's library
-  afterwards whether the record was kept, and removes that path when it was not. A path of another upload is never
-  touched, and a file that is not there is no error. The upload is answered `503` in its own JSON, "The file was
-  not stored: the site could not finish storing it. Send it again.", and not with the error page.
+  then in the store and its record is not kept. Spatie's library looks for the record afterwards and removes the
+  file itself when there is none. (Inside a transaction of the library's that look failed with the session, and
+  the file was left: that is what this version took out.) When Spatie's library can't ask either, because the
+  database is away, the library removes the file: it notes the one path Spatie's library asked about for that
+  upload (through its path generator, with the upload's own task and nowhere else), and removes that path unless
+  Spatie's library answers that the record was kept. A path of another upload is never touched, and a file that
+  is not there is no error. The upload is answered `503` in its own JSON, "The file was not stored: the site could
+  not finish storing it. Send it again.", and not with the error page, wherever the site can still answer.
   `tests/waits/slow.py` sets each of the two limits to three seconds, on PostgreSQL and on MariaDB, and sends a
   file that is six seconds on its way: `503`, those words, and nothing left in the bucket; a file that is there
-  within the limit is taken. **Such a limit shorter than a file's way to the store means that file can't be
-  uploaded**: the write inside the transaction is Spatie's, and stays.
+  within the limit is taken. And on each of the three servers it takes the database away while a file is on its
+  way, every connection ended and none let in: the bucket holds nothing more afterwards, and no record and no item
+  are there when the database is back. **A limit on idle transactions shorter than a file's way to the store
+  means that file can't be uploaded**: the write inside the transaction is Spatie's, and stays.
 - *Its sender hangs up.* An upload that was read whole runs to its end as a task of its own: it is stored and
   recorded, or neither (`tests/waits/slow.py` hangs up at four moments of a file's way, on the three servers).
 - *The copy is killed* between Spatie's commit and the item's: the file and Spatie's record of it are there and no
