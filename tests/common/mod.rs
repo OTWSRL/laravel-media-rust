@@ -336,20 +336,50 @@ pub async fn admin_version(app: &Application) -> String {
     html[start..end].replace("\\/", "/")
 }
 
-/// An admin page as the Inertia client receives it, whatever its status.
-pub async fn visit(app: &Application, session: &TestResponse, path: &str) -> TestResponse {
-    let version = admin_version(app).await;
+/// The site's own address, as the tests' requests are asked under it.
+pub const SITE: &str = "http://localhost";
 
-    app.get(path)
-        .header("x-inertia", "true")
-        .header("x-inertia-version", &version)
-        .with_cookies_from(session)
-        .await
+/// A page of the admin come to from elsewhere, as the admin's own script asks for it inside the
+/// open page, whatever its status. The admin asks the library where its pictures come from before
+/// it draws such a page of the library's, and answers with a load of it as a document (`409`)
+/// when an administrator saved a bucket: see `visit_itself` for the page asking for itself.
+pub async fn visit(app: &Application, session: &TestResponse, path: &str) -> TestResponse {
+    visit_from(app, session, path, None).await
 }
 
-/// An admin page's props.
+/// The same page asking for itself again: by its own search, its paging and its links, and by the
+/// redirect that follows a save on it. A browser says so by the page's own address as the
+/// request's one `Referer`. It is drawn inside the open page, and nobody is asked anything.
+pub async fn visit_itself(app: &Application, session: &TestResponse, path: &str) -> TestResponse {
+    let page = path.split('?').next().unwrap_or(path);
+
+    visit_from(app, session, path, Some(page)).await
+}
+
+/// The same, come to from the page at `from`, or with no word of where it comes from.
+pub async fn visit_from(app: &Application, session: &TestResponse, path: &str, from: Option<&str>) -> TestResponse {
+    let version = admin_version(app).await;
+    let mut request = app
+        .get(path)
+        .header("x-inertia", "true")
+        .header("x-inertia-version", &version)
+        .with_cookies_from(session);
+    if let Some(from) = from {
+        request = request.header("referer", format!("{SITE}{from}"));
+    }
+
+    request.await
+}
+
+/// A page as a browser loads it anew: a whole document, with the policy it comes with.
+pub async fn document(app: &Application, session: &TestResponse, path: &str) -> TestResponse {
+    app.get(path).with_cookies_from(session).await
+}
+
+/// An admin page's props, as the page gets them when it asks for itself: what a list shows after
+/// its search, and what a form or a notice says after a change.
 pub async fn page(app: &Application, session: &TestResponse, path: &str) -> Value {
-    let response = visit(app, session, path).await;
+    let response = visit_itself(app, session, path).await;
     response.assert_ok();
 
     response.json()["props"].clone()
@@ -441,6 +471,38 @@ pub const WORKER: &str = "queue:work --queue=media,default,media-sizes";
 /// How many rows a table holds.
 pub async fn rows(table: &'static str) -> u64 {
     laravel::db::table(table).count().await.expect("a count")
+}
+
+/// A bucket as another copy of the application saved it on the Media Settings screen: a row this
+/// process never wrote, whose files are served from `served_from`. New files go to it when
+/// `current` says so.
+pub async fn planted(bucket: &str, folder: &str, served_from: &str, current: Option<bool>) -> laravel::Result<i64> {
+    let now = laravel::now().timestamp();
+    laravel::db::table("media_storage")
+        .insert(laravel::db::values! {
+            kind: "bucket",
+            service: "other",
+            bucket: bucket,
+            region: "us-east-1",
+            endpoint: "https://storage.example.com",
+            path_style: true,
+            folder: folder,
+            public_url: "",
+            served_from: served_from,
+            keys: "written by another copy",
+            current: current,
+            what: format!("https://storage.example.com {bucket} {folder}"),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+    let id: Option<i64> = laravel::db::table("media_storage")
+        .filter(laravel::db::col("bucket").eq(bucket))
+        .filter(laravel::db::col("folder").eq(folder))
+        .value("id")
+        .await?;
+
+    Ok(id.expect("the planted place"))
 }
 
 /// The item `id` as the table has it now, or `None` when it is gone.

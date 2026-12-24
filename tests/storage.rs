@@ -16,8 +16,10 @@ use std::sync::{Arc, Mutex, Once, PoisonError};
 use common::files;
 use common::*;
 use laravel::db;
+use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use otwdesign_admin::{Action, Column, ListQuery, Listing, RegistersAdmin, Resource, Values};
 use serde_json::Value;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -736,6 +738,13 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
     let folder = folder();
     let mut answers = Vec::new();
     let mut keep = |what: &str, answer: &TestResponse| {
+        // What is looked at is the page itself, or a change's redirect: an answer that only tells
+        // the open page to load a document (`409`) would hold no key whatever the page holds.
+        assert!(
+            matches!(answer.status().as_u16(), 200 | 302 | 303),
+            "{what}: {}",
+            answer.status()
+        );
         let headers: String = answer
             .headers()
             .iter()
@@ -751,19 +760,19 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
     keep("a refused form", &refused);
     keep(
         "the form after a refusal",
-        &visit(&app, &refused, "/admin/media-settings/new").await,
+        &visit_itself(&app, &refused, "/admin/media-settings/new").await,
     );
 
     let id = bucket_added(&app, &adas, FIRST, &folder).await;
     let edit = format!("/admin/media-settings/{id}/edit");
-    keep("the list", &visit(&app, &adas, "/admin/media-settings").await);
-    keep("the form of a saved bucket", &visit(&app, &adas, &edit).await);
+    keep("the list", &visit_itself(&app, &adas, "/admin/media-settings").await);
+    keep("the form of a saved bucket", &visit_itself(&app, &adas, &edit).await);
     keep(
         "the list as a document",
         &app.get("/admin/media-settings").with_cookies_from(&adas).await,
     );
     keep("the form as a document", &app.get(&edit).with_cookies_from(&adas).await);
-    keep("the library", &visit(&app, &adas, "/admin/media").await);
+    keep("the library", &visit_itself(&app, &adas, "/admin/media").await);
     // A change that fails its test, with new keys typed.
     let refused = change(
         &app,
@@ -773,7 +782,10 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
     )
     .await;
     keep("a refused change", &refused);
-    keep("the form after a refused change", &visit(&app, &refused, &edit).await);
+    keep(
+        "the form after a refused change",
+        &visit_itself(&app, &refused, &edit).await,
+    );
     // New files go where the environment says for a moment, so that choosing the bucket below
     // is a change.
     act(&app, &adas, "use", &["environment"]).await.assert_redirect();
@@ -782,14 +794,14 @@ async fn a_buckets_keys_are_in_no_answer_no_page_and_no_log(app: Application) ->
         keep(action, &done);
         keep(
             "the list after an action",
-            &visit(&app, &done, "/admin/media-settings").await,
+            &visit_itself(&app, &done, "/admin/media-settings").await,
         );
     }
     // An upload to the bucket, and its file's own screen.
     let item = uploaded(&app, &adas, "photo.png", &files::png(40, 30)).await;
     keep(
         "a file's screen",
-        &visit(&app, &adas, &format!("/admin/media/{item}/edit")).await,
+        &visit_itself(&app, &adas, &format!("/admin/media/{item}/edit")).await,
     );
 
     for (what, answer) in &answers {
@@ -1271,13 +1283,24 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
     let _queue = laravel::queue::fake();
     let on_the_disk = uploaded(&app, &adas, "disk.png", &files::png(40, 30)).await;
     let queries = Queries::listen();
+    // The page asking for itself: its search, its paging, the redirect after a save.
     let count = |path: String| {
         let (app, adas, queries) = (&app, &adas, &queries);
         async move {
             queries.take();
-            visit(app, adas, &path).await.assert_ok();
+            visit_itself(app, adas, &path).await.assert_ok();
 
             queries.take()
+        }
+    };
+    // The same page come to from elsewhere inside the open page: how it was answered, too.
+    let count_coming = |path: String| {
+        let (app, adas, queries) = (&app, &adas, &queries);
+        async move {
+            queries.take();
+            let answer = visit(app, adas, &path).await;
+
+            (answer.status().as_u16(), queries.take())
         }
     };
     // The same page as a browser loads it anew: a whole document.
@@ -1295,9 +1318,9 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
     for path in others {
         before.push(count(path.to_owned()).await.len());
     }
-    // A document of one of the library's pages asks where the buckets' pictures come from, to
-    // name them in its policy: the places, read once, also where none is saved. It is the one
-    // query a document runs that a visit of the same page does not.
+    // Whoever comes to one of the library's pages, inside the open page or by a document, has
+    // the library asked where the buckets' pictures come from: the places, read once, also
+    // where none is saved. It is the one query more than the page runs when it asks for itself.
     let library_pages = [
         "/admin/media".to_owned(),
         "/admin/media?mode=list".to_owned(),
@@ -1305,28 +1328,28 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
         format!("/admin/media/{on_the_disk}/edit"),
     ];
     for path in &library_pages {
-        let visited = count(path.clone()).await;
-        let loaded = count_document(path.clone()).await;
-        assert_eq!(of_the_places(&visited), 0, "{path}: {visited:#?}");
-        assert_eq!(of_the_places(&loaded), 1, "{path}: {loaded:#?}");
-        assert_eq!(loaded.len(), visited.len() + 1, "{path}: {loaded:#?}");
-    }
-    // A document of a page that shows nothing of the library reads no place.
-    for path in ["/admin", "/admin/users", "/admin/profile", "/admin/media-settings/new"] {
-        let visited = count(path.to_owned()).await;
-        let loaded = count_document(path.to_owned()).await;
-        assert_eq!(loaded.len(), visited.len(), "{path}: {loaded:#?}");
-        if !path.contains("media-settings") {
-            assert_eq!(of_the_places(&loaded), 0, "{path}");
+        let itself = count(path.clone()).await;
+        assert_eq!(of_the_places(&itself), 0, "{path}: {itself:#?}");
+        let (status, come_to) = count_coming(path.clone()).await;
+        assert_eq!(status, 200, "{path}");
+        for ran in [come_to, count_document(path.clone()).await] {
+            assert_eq!(of_the_places(&ran), 1, "{path}: {ran:#?}");
+            assert_eq!(ran.len(), itself.len() + 1, "{path}: {ran:#?}");
         }
     }
-    // With nothing saved, a page of the library reads no place: every file is on a disk the
-    // environment names. An upload reads the places once, to learn that none was chosen.
-    assert_eq!(of_the_places(&count("/admin/media".to_owned()).await), 0);
-    assert_eq!(
-        of_the_places(&count(format!("/admin/media/{on_the_disk}/edit")).await),
-        0
-    );
+    // A page that shows nothing of the library asks it nothing, however it is come to.
+    for path in ["/admin", "/admin/users", "/admin/profile", "/admin/media-settings/new"] {
+        let itself = count(path.to_owned()).await;
+        let (status, come_to) = count_coming(path.to_owned()).await;
+        assert_eq!(status, 200, "{path}");
+        for ran in [come_to, count_document(path.to_owned()).await] {
+            assert_eq!(ran.len(), itself.len(), "{path}: {ran:#?}");
+            if !path.contains("media-settings") {
+                assert_eq!(of_the_places(&ran), 0, "{path}");
+            }
+        }
+    }
+    // An upload reads the places once, to learn that none was chosen.
     queries.take();
     uploaded(&app, &adas, "disk-2.png", &files::png(40, 30)).await;
     assert_eq!(of_the_places(&queries.take()), 1);
@@ -1353,17 +1376,30 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
         of_the_places(&count(format!("/admin/media/{on_the_disk}/edit")).await),
         0
     );
-    // A document of a page that read the places to show a file reads them no second time to
-    // name them: the same number of queries as its visit, and one reading of the places.
+    // A coming to one of them inside the open page is told to load a document, for the admin's
+    // own two and the one reading of the places, with nothing of the page run.
+    for path in library_pages
+        .iter()
+        .chain([&format!("/admin/media/{in_the_bucket}/edit")])
+    {
+        let (status, ran) = count_coming(path.clone()).await;
+        assert_eq!(
+            (status, ran.len(), of_the_places(&ran)),
+            (409, 3, 1),
+            "{path}: {ran:#?}"
+        );
+    }
+    // The document of a page that read the places to show a file reads them no second time to
+    // name them: the same number of queries as when it asks for itself, and one reading.
     for path in [
         "/admin/media".to_owned(),
         "/admin/media?mode=list".to_owned(),
         format!("/admin/media/{in_the_bucket}/edit"),
     ] {
-        let visited = count(path.clone()).await;
+        let itself = count(path.clone()).await;
         let loaded = count_document(path.clone()).await;
         assert_eq!(of_the_places(&loaded), 1, "{path}: {loaded:#?}");
-        assert_eq!(loaded.len(), visited.len(), "{path}: {loaded:#?}");
+        assert_eq!(loaded.len(), itself.len(), "{path}: {loaded:#?}");
     }
     // A deletion of a file kept in a bucket asks whether the bucket's keys can be read before
     // any row goes: the places, once. A deletion of a file on the environment's disk reads none.
@@ -1463,11 +1499,6 @@ fn sources(answer: &TestResponse) -> Vec<String> {
         .collect()
 }
 
-/// A page as a browser loads it anew: a whole document, with the policy it comes with.
-async fn document(app: &Application, session: &TestResponse, path: &str) -> TestResponse {
-    app.get(path).with_cookies_from(session).await
-}
-
 #[laravel::test(app = with_the_store)]
 async fn a_saved_buckets_address_is_named_by_a_document_of_the_librarys_pages_and_by_no_other_answer(
     app: Application,
@@ -1521,12 +1552,16 @@ async fn a_saved_buckets_address_is_named_by_a_document_of_the_librarys_pages_an
         let policy = answer.header("content-security-policy").unwrap_or_default();
         assert_eq!(policy.matches(&store()).count(), 1, "{path}: {policy}");
     }
-    // No other answer does: a visit inside the open page, the chooser's rows, the screen that
-    // saved it, the dashboard, the sign-in page.
+    // No other answer does: a page drawn inside the open page, the answer that tells the open
+    // page to load a document, the chooser's rows, the screen that saved it, the dashboard, the
+    // sign-in page.
     for path in ["/admin/media", "/admin/media/pick", "/admin/media-settings", "/admin"] {
-        let answer = visit(&app, &adas, path).await;
+        let answer = visit_itself(&app, &adas, path).await;
         answer.assert_ok();
-        assert_eq!(sources(&answer), Vec::<String>::new(), "a visit of {path}");
+        assert_eq!(sources(&answer), Vec::<String>::new(), "{path}, asking for itself");
+        let answer = visit(&app, &adas, path).await;
+        answer.assert_status(if path == "/admin/media" { 409 } else { 200 });
+        assert_eq!(sources(&answer), Vec::<String>::new(), "{path}, come to from elsewhere");
     }
     for path in ["/admin", "/admin/media-settings", "/admin/users", "/admin/profile"] {
         let answer = document(&app, &adas, path).await;
@@ -1548,34 +1583,252 @@ async fn a_saved_buckets_address_is_named_by_a_document_of_the_librarys_pages_an
     Ok(())
 }
 
-/// A bucket as another copy of the application saved it: a row this process never wrote.
-async fn planted(bucket: &str, folder: &str, served_from: &str, current: Option<bool>) -> laravel::Result<i64> {
-    let now = laravel::now().timestamp();
-    db::table("media_storage")
-        .insert(db::values! {
-            kind: "bucket",
-            service: "other",
-            bucket: bucket,
-            region: "us-east-1",
-            endpoint: "https://storage.example.com",
-            path_style: true,
-            folder: folder,
-            public_url: "",
-            served_from: served_from,
-            keys: "written by another copy",
-            current: current,
-            what: format!("https://storage.example.com {bucket} {folder}"),
-            created_at: now,
-            updated_at: now,
-        })
-        .await?;
-    let id: Option<i64> = db::table("media_storage")
-        .filter(db::col("bucket").eq(bucket))
-        .filter(db::col("folder").eq(folder))
-        .value("id")
-        .await?;
+/// A screen of the application's own with formatted text, so with the "Add Media" button for
+/// whoever may see the library, and nothing else of the library's. It has one letter, `7`.
+struct Letters;
 
-    Ok(id.expect("the planted place"))
+impl Resource for Letters {
+    fn slug(&self) -> &str {
+        "letters"
+    }
+
+    fn label(&self) -> &str {
+        "Letters"
+    }
+
+    fn capability(&self, _: Action<'_>) -> &str {
+        "write_letters"
+    }
+
+    fn columns(&self) -> Vec<Column> {
+        vec![Column::new("title", "Title")]
+    }
+
+    fn creatable(&self) -> bool {
+        true
+    }
+
+    fn editable(&self) -> bool {
+        true
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<otwdesign_admin::Field>> {
+        Ok(vec![otwdesign_admin::Field::rich_text("body", "Body")])
+    }
+
+    async fn find(&self, _: &Request, id: &str) -> laravel::Result<Option<Values>> {
+        Ok((id == "7").then(|| Values::from([("body".to_owned(), "<p>Dear all</p>".to_owned())])))
+    }
+
+    async fn list(&self, _: &Request, _: &ListQuery) -> laravel::Result<Listing> {
+        Ok(Listing::default())
+    }
+}
+
+/// The host whose operator named the test store, with a screen of its own that has formatted text.
+fn with_the_store_and_letters() -> Application {
+    bare()
+        .with_env("MEDIA_STORAGE_TRUSTED", store())
+        .with_services(|app| {
+            let admin = app.admin();
+            admin.capability("write_letters", "Write letters");
+            admin.resource(Letters);
+        })
+        .create()
+}
+
+/// That `answer` is the page itself, drawn inside the open page.
+#[track_caller]
+fn assert_drawn(answer: &TestResponse, path: &str) {
+    assert_eq!(answer.status().as_u16(), 200, "{path}: {}", answer.text());
+    assert!(answer.header("x-inertia-location").is_none(), "{path}");
+    assert!(answer.json()["component"].is_string(), "{path}: {}", answer.text());
+}
+
+/// That `answer` tells the open page to load `path` as a document, with nothing of the page in it.
+#[track_caller]
+fn assert_sent_to_load(answer: &TestResponse, path: &str) {
+    assert_eq!(answer.status().as_u16(), 409, "{path}: {}", answer.text());
+    assert_eq!(answer.header("x-inertia-location"), Some(path));
+    assert!(
+        !answer.text().contains("\"component\""),
+        "{path}: a page came with it: {}",
+        answer.text()
+    );
+}
+
+/// Whoever comes to a page of the library, or to another screen's form that shows its files, is
+/// given a whole document once a bucket is saved, so that its policy names the bucket before
+/// anything is drawn. A page that asks for itself is drawn where it stands. It runs on every
+/// database: on the three servers the bucket is one of the test store's, saved on the screen and
+/// holding a file; on SQLite, where the library adds none, its row is written as a site leaves it
+/// that was moved there.
+#[laravel::test(app = with_the_store_and_letters)]
+async fn a_coming_to_a_page_that_shows_a_buckets_files_is_a_document_and_a_page_asking_for_itself_is_drawn(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    role_with("writer", &["access_admin", "upload_files", "write_letters"]).await?;
+    account_as("Wes", "writer").await?;
+    role_with("correspondent", &["access_admin", "write_letters"]).await?;
+    account_as("Cor", "correspondent").await?;
+    let (adas, wess, cors) = (
+        enter(&app, "Ada").await,
+        enter(&app, "Wes").await,
+        enter(&app, "Cor").await,
+    );
+    // Forty files on the disk, a page of the library: with one more there is a second page.
+    let _queue = laravel::queue::fake();
+    let mut own = 0;
+    for number in 0..40 {
+        own = uploaded(&app, &wess, &format!("file-{number}.pdf"), &files::pdf()).await;
+    }
+    let edit = format!("/admin/media/{own}/edit");
+    let librarys = [
+        "/admin/media",
+        "/admin/media?mode=list",
+        "/admin/media?mode=list&s=file",
+        "/admin/media/new",
+        edit.as_str(),
+    ];
+    let letters = ["/admin/letters/new", "/admin/letters/7/edit"];
+
+    // With no place saved each of them is drawn, inside the open page and as a document, and
+    // names nothing.
+    for path in librarys.into_iter().chain(letters) {
+        assert_drawn(&visit(&app, &wess, path).await, path);
+        assert_drawn(&visit_itself(&app, &wess, path).await, path);
+        let loaded = document(&app, &wess, path).await;
+        loaded.assert_ok();
+        assert_eq!(sources(&loaded), Vec::<String>::new(), "{path}");
+    }
+
+    let folder = folder();
+    let (place, source) = if stored() {
+        let place = bucket_added(&app, &adas, FIRST, &folder).await;
+        (place, format!("{}/{FIRST}/{folder}/", store()))
+    } else {
+        let source = format!("https://cdn.example.com/{folder}/");
+        (planted("files", &folder, &source, None).await?, source)
+    };
+    let last = uploaded(&app, &wess, "file-40.pdf", &files::pdf()).await;
+    if stored() {
+        assert_eq!(item(last).await.expect("the file").storage, Some(place));
+    }
+
+    // Come to from another page of the admin, or with no word of where from: a load of exactly
+    // that address, and the document that follows names the bucket.
+    for path in librarys.into_iter().chain(letters) {
+        for from in [None, Some("/admin"), Some("/admin/media/pick"), Some("/admin/letters")] {
+            assert_sent_to_load(&visit_from(&app, &wess, path, from).await, path);
+        }
+        let loaded = document(&app, &wess, path).await;
+        loaded.assert_ok();
+        assert_eq!(sources(&loaded), std::slice::from_ref(&source), "{path}");
+    }
+    // The page asking for itself, by its search, its paging and its views: drawn, a second page
+    // of files too.
+    for path in librarys
+        .into_iter()
+        .chain(letters)
+        .chain(["/admin/media?paged=2", "/admin/media?mode=list&paged=2"])
+    {
+        let answer = visit_itself(&app, &wess, path).await;
+        assert_drawn(&answer, path);
+        if path.contains("paged=2") {
+            assert_eq!(titles(&answer.json()["props"]).len(), 1, "{path}");
+        }
+    }
+    // The redirect that follows a save leads back to the form, which is drawn with the save's word.
+    let saved = save(&app, &wess, own, &[("title", "Renamed")]).await;
+    saved.assert_redirect();
+    assert_eq!(saved.header("location"), Some(edit.as_str()));
+    let form = visit_itself(&app, &saved, &edit).await;
+    assert_drawn(&form, &edit);
+    assert!(form.text().contains("File updated."), "{}", form.text());
+    // A file deleted on its own screen leads to the list, another page: a document, which has the
+    // word of the deletion.
+    let deleted = bulk(&app, &wess, "delete", &[last]).await;
+    deleted.assert_redirect();
+    assert_eq!(deleted.header("location"), Some("/admin/media"));
+    let gone_from = format!("/admin/media/{last}/edit");
+    let sent = visit_from(&app, &deleted, "/admin/media", Some(&gone_from)).await;
+    assert_sent_to_load(&sent, "/admin/media");
+    let list = document(&app, &deleted, "/admin/media").await;
+    assert!(
+        list.text().contains("permanently deleted"),
+        "the deletion's word is lost"
+    );
+
+    // Someone who may open the form and may not see the library: the form is drawn, and nothing
+    // in it, its headers included, says that there is a bucket or where. The library's own pages
+    // refuse them, and tell them to load nothing.
+    let site = source.split_once("://").expect("an address").1;
+    let host = site.split('/').next().expect("a host");
+    for path in letters {
+        let (come_to, itself) = (visit(&app, &cors, path).await, visit_itself(&app, &cors, path).await);
+        assert_drawn(&come_to, path);
+        assert_drawn(&itself, path);
+        for answer in [come_to, itself, document(&app, &cors, path).await] {
+            answer.assert_ok();
+            assert_eq!(sources(&answer), Vec::<String>::new(), "{path}");
+            let told = format!("{:?}\n{}", answer.headers(), answer.text());
+            for word in [host, folder.as_str()] {
+                assert!(!told.contains(word), "{path} says {word}");
+            }
+        }
+    }
+    for path in librarys {
+        let refused = visit(&app, &cors, path).await;
+        assert_eq!(refused.status().as_u16(), 403, "{path}");
+        assert!(refused.header("x-inertia-location").is_none(), "{path}");
+    }
+    if stored() {
+        empty(FIRST, &folder).await;
+    }
+
+    Ok(())
+}
+
+/// What another screen's form with formatted text runs, on every database: the admin's own two,
+/// and the reading of the places when someone who may see the library comes to it from elsewhere.
+#[laravel::test(app = with_the_store_and_letters)]
+async fn a_form_that_shows_the_librarys_files_reads_the_places_for_who_may_see_the_library_and_comes_from_elsewhere(
+    app: Application,
+) -> laravel::Result<()> {
+    role_with("writer", &["access_admin", "upload_files", "write_letters"]).await?;
+    account_as("Wes", "writer").await?;
+    role_with("correspondent", &["access_admin", "write_letters"]).await?;
+    account_as("Cor", "correspondent").await?;
+    let (wess, cors) = (enter(&app, "Wes").await, enter(&app, "Cor").await);
+    let queries = Queries::listen();
+    // How many queries the last request ran, and how many of them read the places.
+    let ran = || {
+        let ran = queries.take();
+
+        (ran.len(), of_the_places(&ran))
+    };
+    for saved in [false, true] {
+        if saved {
+            planted("files", "site", "https://cdn.example.com/site/", None).await?;
+        }
+        for path in ["/admin/letters/new", "/admin/letters/7/edit"] {
+            ran();
+            let come_to = visit(&app, &wess, path).await;
+            assert_eq!(come_to.status().as_u16(), if saved { 409 } else { 200 }, "{path}");
+            assert_eq!(ran(), (3, 1), "{path}, come to by a writer, a bucket saved: {saved}");
+            document(&app, &wess, path).await.assert_ok();
+            assert_eq!(ran(), (3, 1), "{path}, a writer's document, a bucket saved: {saved}");
+            visit_itself(&app, &wess, path).await.assert_ok();
+            assert_eq!(ran(), (2, 0), "{path}, asking for itself, a bucket saved: {saved}");
+            visit(&app, &cors, path).await.assert_ok();
+            document(&app, &cors, path).await.assert_ok();
+            assert_eq!(ran(), (4, 0), "{path}, for a correspondent, a bucket saved: {saved}");
+        }
+    }
+
+    Ok(())
 }
 
 #[laravel::test(app = create)]
@@ -2595,7 +2848,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
     // Every page of the library answers an editor, with every file on it. A file that can't be
     // reached is drawn with its title and its name, and says so; the others are drawn as ever.
     for path in ["/admin/media", "/admin/media?mode=list", "/admin/media/pick"] {
-        let answer = visit(&app, &eves, path).await;
+        let answer = visit_itself(&app, &eves, path).await;
         assert_eq!(answer.status().as_u16(), 200, "{path}: {}", answer.text());
         let list = if path.ends_with("pick") {
             answer.json()
@@ -2629,7 +2882,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
             let answer = if load {
                 document(&app, &eves, &path).await
             } else {
-                visit(&app, &eves, &path).await
+                visit_itself(&app, &eves, &path).await
             };
             assert_eq!(answer.status().as_u16(), 200, "{path}");
         }
@@ -2899,7 +3152,7 @@ async fn a_row_that_puts_the_bucket_in_front_of_a_named_host_writes_no_address_i
         .update(db::values! { path_style: false })
         .await?;
     for path in ["/admin/media", "/admin/media?mode=list", "/admin/media/pick"] {
-        let answer = visit(&app, &adas, path).await;
+        let answer = visit_itself(&app, &adas, path).await;
         answer.assert_ok();
         assert!(!answer.text().contains(&format!("{FIRST}.localhost")), "{path}");
         assert!(answer.text().contains("the file can't be reached"), "{path}");

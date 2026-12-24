@@ -45,35 +45,69 @@ impl Queries {
     }
 }
 
-/// What each page may run. The admin's own two come first on every page: the signed-in user,
-/// and everything they hold. Raising a number here is a decision, not a fix.
-const PAGES: [(&str, usize); 10] = [
+/// What each page may run: when the page asks for itself (its search, its paging, its links, the
+/// redirect after a save), and when it is come to from elsewhere, inside the open page or as a
+/// document. The admin's own two come first on every page: the signed-in user, and everything
+/// they hold. A coming to one of the library's pages also asks the library where its pictures
+/// come from, which is the reading of the saved places: one more. Raising a number here is a
+/// decision, not a fix.
+const PAGES: [(&str, usize, usize); 10] = [
     // The counts behind the filters and the total: one. The page of items: one. Their media,
     // from Spatie's table: one.
-    ("/admin/media", 5),
-    ("/admin/media?paged=2", 5),
-    ("/admin/media?filter[kind]=image&orderby=title&order=asc", 5),
+    ("/admin/media", 5, 6),
+    ("/admin/media?paged=2", 5, 6),
+    ("/admin/media?filter[kind]=image&orderby=title&order=asc", 5, 6),
     // A search has to be counted: one more.
-    ("/admin/media?s=file", 6),
+    ("/admin/media?s=file", 6, 7),
     // The table names who uploaded each file: one more, however many uploaders.
-    ("/admin/media?mode=list", 6),
-    ("/admin/media?mode=list&s=file", 7),
-    // The chooser reads what the grid reads.
-    ("/admin/media/pick", 5),
-    ("/admin/media/pick?s=file&paged=2", 6),
+    ("/admin/media?mode=list", 6, 7),
+    ("/admin/media?mode=list&s=file", 7, 8),
+    // The chooser reads what the grid reads. Its rows are no page: nobody is asked for them.
+    (CHOOSER, 5, 5),
+    ("/admin/media/pick?s=file&paged=2", 6, 6),
     // The upload screen reads nothing of its own.
-    ("/admin/media/new", 2),
+    ("/admin/media/new", 2, 3),
     // A file's own screen: the item, its media, its uploader's name.
-    ("/admin/media/{item}/edit", 5),
+    ("/admin/media/{item}/edit", 5, 6),
 ];
 
-async fn assert_within_budget(app: &Application, session: &TestResponse, queries: &Queries, item: i64) {
-    for (path, budget) in PAGES {
+/// Where the chooser reads the library's rows.
+const CHOOSER: &str = "/admin/media/pick";
+
+/// What a coming to one of the library's pages runs inside the open page once an administrator
+/// saved a bucket: the admin's own two and the reading of the places, and nothing of the page. It
+/// is answered with a load of the page as a document, which then runs what a document runs.
+const SENT_TO_LOAD: usize = 3;
+
+/// Asks for each page in each way, and holds it to its number. `saved` says whether an
+/// administrator saved a bucket.
+async fn assert_within_budget(app: &Application, session: &TestResponse, queries: &Queries, item: i64, saved: bool) {
+    for (path, itself, come_to) in PAGES {
         let path = path.replace("{item}", &item.to_string());
+        let held = |how: &str, answer: &TestResponse, status: u16, budget: usize| {
+            let ran = queries.take();
+            assert_eq!(answer.status().as_u16(), status, "{path}, {how}: {}", answer.text());
+            assert_eq!(ran.len(), budget, "{path}, {how}, ran:\n  {}", ran.join("\n  "));
+        };
         queries.take();
-        visit(app, session, &path).await.assert_ok();
-        let ran = queries.take();
-        assert_eq!(ran.len(), budget, "{path} ran:\n  {}", ran.join("\n  "));
+        held(
+            "asking for itself",
+            &visit_itself(app, session, &path).await,
+            200,
+            itself,
+        );
+        let (status, budget) = if saved && !path.starts_with(CHOOSER) {
+            (409, SENT_TO_LOAD)
+        } else {
+            (200, come_to)
+        };
+        held(
+            "come to from elsewhere",
+            &visit(app, session, &path).await,
+            status,
+            budget,
+        );
+        held("as a document", &document(app, session, &path).await, 200, come_to);
     }
 }
 
@@ -90,7 +124,7 @@ async fn a_page_runs_a_fixed_number_of_queries_however_many_files_there_are(app:
         uploaded(&app, session, &format!("file-{number}.png"), &files::png(8, 8)).await;
     }
     let queries = Queries::listen();
-    assert_within_budget(&app, &eves, &queries, first).await;
+    assert_within_budget(&app, &eves, &queries, first, false).await;
 
     // Sixty more files of three more kinds, from five more people: the same numbers.
     for number in 0..5 {
@@ -106,7 +140,12 @@ async fn a_page_runs_a_fixed_number_of_queries_however_many_files_there_are(app:
         uploaded(&app, &session, &name, &bytes).await;
     }
     queries.take();
-    assert_within_budget(&app, &eves, &queries, first).await;
+    assert_within_budget(&app, &eves, &queries, first, false).await;
+
+    // With a bucket saved, and every file still where the environment says: a coming inside the
+    // open page runs three and no page, and the others what they ran.
+    planted("files", "site", "https://cdn.example.com/site/", None).await?;
+    assert_within_budget(&app, &eves, &queries, first, true).await;
 
     Ok(())
 }

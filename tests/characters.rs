@@ -268,7 +268,7 @@ async fn with_a_table_of_three_bytes(app: &Application) -> laravel::Result<()> {
             refused.status(),
             refused.text()
         );
-        let page = visit(app, &refused, &format!("/admin/media/{id}/edit")).await;
+        let page = visit_itself(app, &refused, &format!("/admin/media/{id}/edit")).await;
         assert!(page.text().contains("can't keep a character"), "{}", page.text());
         let kept = item(id).await.expect("the item");
         assert_eq!((kept.title.as_str(), kept.alt.as_str()), ("plain", ""));
