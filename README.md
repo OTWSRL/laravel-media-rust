@@ -91,6 +91,12 @@ providers.add(otwdesign_media::service_provider::<User>().library(|library| {
 Don't put a `MediaLibrary` of the application's own into the container: it would take this one's place, and pictures
 would be kept in no smaller size. The application doesn't start in that case, and says why.
 
+Two things of Spatie's library are handed to the provider itself, and one set inside `.library(..)` would be
+replaced: a `DiskProvider` of the application's own (`.disk_provider(..)`: the package sets its own, which asks the
+application's for every disk that is no place of the Media Settings screen), and a `PathGenerator`
+(`.path_generator(..)`: the package sets its own around it, which decides no path and notes the one an upload's
+file is written to, so that the file can be removed when the upload fails after it was written).
+
 ## The screens
 
 **Media** in the menu, at `{admin}/media`, for everyone who may upload:
@@ -141,8 +147,8 @@ As in WordPress:
 **A change asks who is asking again, as late as it can.** A request carries what was true when it arrived, and a
 change takes time: it may wait for a row someone else holds, or for its turn, and an upload's file takes as long
 to reach the store as the store takes. So each change asks again inside its transaction: a save and a deletion
-once the rows they change are held, an upload when its file is written and nothing is left but to keep the change.
-They ask the admin's own function for it (`Access::now`), which answers `403` unless the person
+once the rows they change are held, an upload when its file is written, in a transaction that begins after the
+write. They ask the admin's own function for it (`Access::now`), which answers `403` unless the person
 
 - is still a user the admin knows,
 - has the password the request was let in with (a new password takes the account back from whoever holds a
@@ -151,30 +157,64 @@ They ask the admin's own function for it (`Access::now`), which answers `403` un
 - may still enter the admin (`access_admin`),
 
 and the library then asks for the right the change needs: `upload_files`, and for someone else's file
-`edit_others_media` or `delete_others_media`. A change that is refused changes nothing and stores nothing: an
-upload refused when its file is written is undone, and the file is removed from the store again.
-`tests/waits/waits.py` makes a save, a deletion and an upload wait on PostgreSQL, MySQL and MariaDB, changes the
-person in each of these ways meanwhile, and finds each refused, with no item and no file left.
+`edit_others_media` or `delete_others_media`. A save or a deletion that is refused changes nothing: its
+transaction is undone. An upload that is refused when its file is written has stored the file by then: the record
+Spatie's library made of it is deleted through Spatie's library, and the request removes the file from the store
+itself, before it answers. `tests/waits/waits.py` makes a save, a deletion and an upload wait on PostgreSQL, MySQL
+and MariaDB, changes the person in each of these ways meanwhile, and finds each refused, with no item and no file
+left.
+
+**An upload is three steps, and the library holds nothing of the database while the file is on its way.** The
+file's own checks, with no database. Then Spatie's library alone: it adds the file in a transaction of its own,
+which writes the file's record, then the file, and keeps both. Then one short transaction of the library's: who is
+sending, read again, and the item's row. No transaction of the library's is open while the file is written, and
+the library has written no row by then: while a file of nine megabytes was nine seconds on its way to a store made
+slow, the one transaction the site had open was Spatie's, which had written to Spatie's table and to no other
+(`tests/waits/slow.py`, asked of each of the three servers).
+
+Since the look stands in a transaction that begins after the write, it sees what became of the person while the
+file was on its way, **on every database**: a person who gets a role without the right, loses the right from their
+role, is deleted, gets a new password or signs out meanwhile is refused when the file is written, and nothing of
+the upload is left: no item, no record of Spatie's, no file in the bucket, and the work that was queued for it
+(its sizes, and the removal Spatie's library queues) ends with nothing made and nothing failed.
+`tests/waits/slow.py` asks each of the five on PostgreSQL, MySQL and MariaDB, with the file three seconds on its
+way to a bucket; on SQLite, where a file is not long on its way, it holds the database's one writer back while the
+account is deleted, given another password or loses its sessions; and `tests/kept.rs` takes the right away at the
+moment the file is written, on each of the four databases, in the quick check too. (Until this version an upload
+was one transaction around Spatie's, and on MySQL and MariaDB such a change was noticed one request late.)
+
+**What becomes of a file whose upload is not kept.**
+
+- *Refused, or its item can't be written*: as above, the record goes through Spatie's library and the file by the
+  request's own removal, in the task that runs the upload to its end, outside any transaction.
+- *Spatie's library itself fails once the file is written.* Its transaction is one that is idle while the file
+  is on its way, and a database can end such a session by a limit of its own: PostgreSQL's
+  `idle_in_transaction_session_timeout`, MariaDB's `idle_transaction_timeout`, a pooler's, a failover. The file is
+  then in the store and its record is not kept. The library notes the one path Spatie's library asked about for
+  that upload (through its path generator, with the upload's own task and nowhere else), asks Spatie's library
+  afterwards whether the record was kept, and removes that path when it was not. A path of another upload is never
+  touched, and a file that is not there is no error. The upload is answered `503` in its own JSON, "The file was
+  not stored: the site could not finish storing it. Send it again.", and not with the error page.
+  `tests/waits/slow.py` sets each of the two limits to three seconds, on PostgreSQL and on MariaDB, and sends a
+  file that is six seconds on its way: `503`, those words, and nothing left in the bucket; a file that is there
+  within the limit is taken. **Such a limit shorter than a file's way to the store means that file can't be
+  uploaded**: the write inside the transaction is Spatie's, and stays.
+- *Its sender hangs up.* An upload that was read whole runs to its end as a task of its own: it is stored and
+  recorded, or neither (`tests/waits/slow.py` hangs up at four moments of a file's way, on the three servers).
+- *The copy is killed* between Spatie's commit and the item's: the file and Spatie's record of it are there and no
+  item is. No screen lists it. Spatie's table names it, under the owner kind `media_item` and a key no item has,
+  and `media-library:clear` with its key removes the record and the file.
 
 **It is a look, and it holds nothing.** The person's own row is read and not locked, so no request of theirs, and
 nobody else's, waits for a change of theirs: while one person's file of nine megabytes was nine seconds on its way
 to a store made slow, and fourteen small changes of the same person arrived, another author's upload, an editor's
 page, an editor's save and a stranger's sign-in page were each answered in 0.04 s or less, as fast as with
-nothing on its way, and the site held one connection of its database: the upload's (`tests/waits/slow.py`, on the
-three servers, with the example site built for development on an M2 Max; the test asks for under three seconds,
-and that each was answered while the file was still on its way). What the look can see of something that becomes
-of the person *while the file is on its way* depends on the database:
-
-- **PostgreSQL** answers each question as things stand when it is asked. A person who gets a role without the
-  right, loses the right from their role, is deleted, gets a new password or signs out while their file is on its
-  way is refused when the file is written, and the file is removed (`tests/waits/slow.py`: each of the five).
-- **MySQL and MariaDB** answer every question of a transaction as things stood at its first reading, and an
-  upload's transaction reads when it begins. What becomes of the person after that is not seen by that upload: the
-  file is kept, and the person's next request is refused (the same test: none of the five is seen there). What
-  became of them *before* the transaction read anything is seen there too: a change that waited for a row, or an
-  upload that waited for its turn, is refused on all three.
-- **SQLite** has one writer. Whatever would change the person waits until the upload is done, and is then made:
-  the upload is kept.
+nothing on its way (`tests/waits/slow.py`, on the three servers, with the example site built for development on an
+M2 Max; the test asks for under three seconds, and that each was answered while the file was still on its way). A
+save and a deletion ask inside a transaction that has read before: on MySQL and MariaDB such a transaction answers
+every question as things stood at its first reading, which for both comes once the rows are held, so what became
+of the person while the change waited for a row is seen on all three, and what becomes of them in the moment
+between that reading and the commit is seen by their next request.
 
 What is not noticed on any of them: **a session that was ended while the change was on its way, where the admin
 can't ask the session's store.** It asks for `SESSION_DRIVER=database` and `file`. With `redis`, `memory` or a
@@ -183,9 +223,10 @@ request of that session is turned away as usual. Sessions kept in a cookie can't
 which is why the admin doesn't run on them unless told to.
 
 **What a change holds, and whom it can make wait.** A save holds the file's row, and Spatie's row for the file when
-the title changed. A deletion holds the rows of the files it deletes, and Spatie's rows for them. An upload holds the
-rows it writes itself, which nobody else knows of. So a change waits for another change of the same file, and for
-nothing else; nothing slow is done while a row of an existing file is held, since only an upload writes to the store.
+the title changed. A deletion holds the rows of the files it deletes, and Spatie's rows for them. An upload holds no
+row of the library's: Spatie's library holds the record it writes, which nobody else knows of, while the file is
+written. So a change waits for another change of the same file, and for nothing else; nothing slow is done while a row
+of an existing file is held, since only an upload writes to the store.
 Every row is held by its own key, and on MySQL and MariaDB by a statement that names that one key: those two hold each
 row that a statement which holds or deletes looks at, whether or not it is one of the rows named, and which rows it
 looks at is the server's choice. Asked for Spatie's rows by their owner, MariaDB walked that whole table; asked to
@@ -199,8 +240,11 @@ way, on the three servers, and none waits for it; `tests/queries.rs` holds every
 that holds rows to naming them by their key, one key each on those two. Whether a file is the person's to change is
 settled before any of its rows is held, by what the request arrived with: a save or a deletion that is refused for
 that holds nothing, and nobody waits for it (`tests/waits/waits.py` holds the rows such a change would need and finds
-it refused at once, on the three servers; `tests/queries.rs`: no statement of it holds a row). The right is then asked
-once more behind the rows.
+it refused at once, on the three servers; `tests/queries.rs`: no statement of it holds a row). Through the admin's
+screens a save is refused by the reading of the file for its form, which comes first; the library's own refusal behind
+it is asked with nothing in front, by a save handed straight to the library: it runs four queries on every database,
+none of which holds a row or reads the person again (`tests/queries.rs`, in the quick check). The right is then
+asked once more behind the rows.
 
 **One person has two changes on their way in a copy; a third is refused at the door.** A change that waits for a
 row another change holds keeps one of the copy's connections of the database while it waits (ten a copy, unless
@@ -228,9 +272,24 @@ permanently" in a row, is told to send it again.
 
 Two changes of the same files wait for each other and meet in no deadlock. Where the database ends a change to
 break one all the same (another program of the application that holds the same rows in another order; the places
-between rows that MySQL and MariaDB hold beside the rows), the library runs it again from the start, up to five
-times: `tests/waits/waits.py` makes such a deadlock with a second connection on each of the three servers, for a
-save and, on MySQL and MariaDB, for an upload, and the change that was ended is answered as done.
+between rows that MySQL and MariaDB hold beside the rows), or for a serialization failure, the library runs it
+again from the start, up to five times: `tests/waits/waits.py` makes such a deadlock with a second connection on
+each of the three servers, for a save, and the save that was ended is answered as saved. An upload holds no row of
+the library's while it waits for one, so the two holds that ended an upload on MySQL and MariaDB end nothing now
+(the same test), and its file is never written a second time: only the short transaction of its item is run again.
+
+**A wait for a row that the database itself ends is not run again.** The database waits for a row as long as
+whoever runs it lets it: `innodb_lock_wait_timeout` on MySQL and MariaDB (fifty seconds as they come),
+`lock_timeout` on PostgreSQL, the busy timeout of SQLite. When it gives up (1205, 55P03, SQLite's busy), the change
+ends there, with nothing changed, and the person is told in the form their address answers a refusal: a save's
+form comes back with what was typed and "Nothing was saved: this file is being changed by someone else just now.
+Try again in a moment."; a deletion and a change of the storages say the same as their notice. After the last try
+of a deadlock the answer is those words too, and not the error page. The status is the one a refused form has, not
+`503`: the admin draws a status of its own as its error page and takes the form away. `tests/waits/waits.py` sets
+the limit to two seconds on each of the three servers and holds a file's row from a second connection: a save and
+a deletion are each answered after one wait, with those words, and nothing is changed. (Run again as a deadlock
+is, they were answered with the error page after five waits: ten seconds there, and four minutes at the servers'
+own fifty.)
 
 **A deleted user's files stay in the library.** An item keeps the key of the user who uploaded it. When that user
 is deleted, their files are still there, shown without a name, for whoever may edit and delete other people's
@@ -526,10 +585,15 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   (the framework's `trust_proxies`; the example site reads it from `TRUSTED_PROXIES`). Without it every visitor is
   the load balancer: one count of wrong passwords for everyone. Name the load balancer's own address, not a whole
   network: whoever is believed can say they are any visitor. The example site says at start, in one line of its
-  log, whom it believes, as it read the setting. It takes an address, and a network no wider than a proxy's can
-  be: of IPv4 addresses up to a `/8`, of IPv6 addresses up to a `/16`. It doesn't start with a wider one, however
-  it is written (`0.0.0.0/0`, `::/0`, the two halves `0.0.0.0/1,128.0.0.0/1`, alone or in a list), nor with an
-  entry that is no address and no network, `*` among them (`site/src/app.rs`, `site/tests/proxies.rs`).
+  log, whom it believes, as it read the setting. It takes addresses and networks that hold, all of them together,
+  no more addresses than a proxy's network can: of IPv4 addresses as many as one `/8` holds, of IPv6 addresses as
+  many as one `/16`. The rule is on the sum: it doesn't start with `0.0.0.0/0` or `::/0`, with the two halves
+  `0.0.0.0/1,128.0.0.0/1`, with the 256 networks `0.0.0.0/8` to `255.0.0.0/8` or the sixty-four from `64.0.0.0/8`
+  up, each of which is no wider than a proxy's, with an IPv6 network that holds every IPv4 address written as an
+  IPv6 one (`::/16`, `::ffff:0.0.0.0/95`), nor with an entry that is no address and no network, `*` among them
+  (`site/src/app.rs`, `site/tests/proxies.rs`). An address two entries both hold is counted twice. What an
+  honest setting loses: `10.0.0.0/8` is taken alone and not beside another IPv4 entry, so the three private
+  ranges together are not taken; name the proxy's own address or its own network.
 - **The admin's pages are told where pictures come from.** When the library's files are served from another site
   than the application (a bucket, a content delivery network), the package reads from the disk, as the application
   starts, the address of the folder its files lie in, and names it in the admin's content security policy, for
@@ -546,13 +610,14 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
 What several copies cost, as Spatie's library works:
 
 - An upload holds one database connection while the file is written to the store, since Spatie's library writes
-  the file inside the transaction that records it. On PostgreSQL, MySQL and MariaDB that is all it holds: nobody
-  waits for it. **SQLite has one writer, and there that transaction is it**: every request that writes waits until
-  the file is written, and with sessions kept in the database that is every request of someone signed in. On the
-  local disk a file is written in milliseconds. With a store made to take a megabyte a second and a file of nine,
-  pages of the example site that took 0.01 s took 7.8 s, and requests that had waited too long were answered with
-  an error (the example site built for development, on an M2 Max, 23 December 2026). A site that keeps its files
-  in a bucket runs on a database server.
+  the file inside the transaction that records it: Spatie's own, with nothing of this package's around it. On
+  PostgreSQL, MySQL and MariaDB that is all there is: nobody waits for it. **SQLite has one writer, and there that
+  transaction is it**: every request that writes would wait until the file is written, and with sessions kept in
+  the database that is every request of someone signed in. On the local disk a file is written in milliseconds.
+  With a store made to take a megabyte a second and a file of nine, pages of the example site that took 0.01 s
+  took 7.8 s, and requests that had waited too long were answered with an error (the example site built for
+  development, on an M2 Max, 23 December 2026). **So with SQLite the library keeps its files on this server's
+  disk and in no bucket**: "SQLite: files on this server's disk" below.
 - A deleted file's row is gone at once, and its files when the worker has run their removal: until then the
   address still answers. The removal is the worker's next job once the one it is doing has ended, however many
   sizes wait (`tests/queue.rs`). It is queued when the deletion has committed. If the queue doesn't take it then,
@@ -575,8 +640,10 @@ What several copies cost, as Spatie's library works:
   thread's stack: `tests/waits/depth.sh` deletes the most files one request may name, two hundred, and runs the
   command over three hundred, against the site as cargo builds it for development, on each database, with the
   stack a thread usually has and again with half of it.
-- A copy that dies between writing a file to the store and recording it leaves a file nothing points to. Spatie's
-  `media-library:clean` finds such files; it asks for every writer to be stopped while it runs.
+- A copy that dies while Spatie's library writes a file leaves a file nothing points to. Spatie's
+  `media-library:clean` finds such files; it asks for every writer to be stopped while it runs. A copy that dies
+  between Spatie's record of a file and the library's own item leaves the file with Spatie's record and no item
+  ("What becomes of a file whose upload is not kept").
 
 ## Where the files are kept
 
@@ -616,6 +683,47 @@ row.
   the same bucket added by two administrators at the same moment is one place, twenty times; a change whose
   sender lost the right to the screen while it waited is refused, for each change there is; a twelfth place added
   while another is being added is refused.
+
+### SQLite: files on this server's disk
+
+Every database the framework runs on is supported: PostgreSQL, MySQL, MariaDB and SQLite. One pairing is not:
+**with its rows in SQLite the library keeps no file in a bucket.** A bucket is for a site that runs as several
+copies; SQLite is one server's file and lets one writer in at a time; and the library's file is written inside a
+database transaction (Spatie's), so every request that writes would wait for each file's way to the bucket, and
+fail when the bucket is slow. SQLite with the files on this server's disk works as before. What decides is what
+is true, not a name: the database is the driver of the connection the library's rows are written on, whatever the
+connection is called, and a bucket is what the disk for new files is by the application's own configuration of it
+(a local disk is none; an S3 or a Laravel Cloud disk is one; a disk that reads through to another is what the disk
+that takes its writes is), or, where the application has a `DiskProvider` of its own, by the disk that provider
+answers with.
+
+- **The application does not start** with SQLite and `MEDIA_DISK` or `MEDIA_CONVERSIONS_DISK` on a bucket: the
+  server and a worker stop with the reasons above and what to change (set `MEDIA_DISK` to a disk of this server,
+  such as `public`, or run the site on PostgreSQL, MySQL or MariaDB). The commands that put a site right still
+  run: `migrate` and its relatives, `key:generate`, `admin:install`, `list`, `help`. The framework starts a
+  package before it knows which command it was started for and gives it nothing to ask, so the package reads the
+  process's first argument: only one of those commands, to the letter, as the first argument, is let through
+  (`site/tests/start.rs` starts the example site each way). An application's own `DiskProvider` is not asked at
+  start, since it may answer for a request; each upload asks it.
+- **Every upload asks again**, of what is true when it arrives: the same question, by the same function. That is
+  what holds for a site that was **moved to SQLite with a bucket chosen on the Media Settings screen**. Such a site
+  starts, since nothing of the saved places is read at start. Its uploads are refused, `422` in the upload's own
+  JSON: whoever holds `manage_media_settings` is told why and to choose this server's disk, everyone else that the
+  library's storage can't be used at the moment and that an administrator has to look. Files that already lie in
+  the bucket are still listed, opened, edited and deleted.
+- **The Media Settings screen on SQLite** says so in its first row, with the reasons, and at each bucket's row
+  ("None: the site's database is SQLite", or, for one that was chosen before, "Chosen, and no file is stored").
+  It has no "Add Storage" and no form for a bucket, and the route that takes one answers `404`. "Store new files
+  here" under a bucket is refused at its route with the reason; the action is under every row, since the admin
+  draws a list's actions for all its rows alike. This server's disk is chosen on its own screen, as everywhere.
+  "Test connection" and a saved bucket's own form (its keys, its public address) stay: old files are served from
+  it, and deleted from it.
+- A deletion of a file that lies in a bucket, on SQLite, removes the items' rows in its transaction and the files
+  afterwards, by the worker or, with the `sync` queue, once the transaction is kept: no request to the bucket is
+  made while SQLite's writer is held.
+
+`tests/sqlite.rs` asks all of it on SQLite, in the quick check, and the part about files that lie in a bucket in
+the whole script, against the test store.
 
 **Add Storage** adds a bucket: the service (Amazon S3, or another service that speaks S3), the bucket, the region, the
 service's address for one that isn't Amazon's, whether the bucket is part of the path, a folder inside the bucket,
@@ -788,7 +896,8 @@ if let Some(file) = otwdesign_media::attachment(id).await? {
 ```
 
 Everything in it is text to escape where it is printed. `otwdesign_media::Item` is the row itself, a Laravel model
-over `media_items`; the file belongs to Spatie's library, under the owner kind `media_item` and the item's key.
+over `media_items`; the file belongs to Spatie's library, under the owner kind `media_item` and the key the item
+keeps in `owner`: a number made for the upload, since the file is stored before the item has a key of its own.
 
 ## Settings
 
@@ -961,19 +1070,23 @@ A featured image on a post, cropping and rotating, replacing a file, galleries, 
 attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash. Changing where
 new files are kept moves no file: a tool that copies the library's files to the new place is the next version's,
 and with it removing a place that was used. A bucket that not everyone may read can't be a place: addresses signed
-for a private bucket are the next version's too.
+for a private bucket are the next version's too. With the site's database in SQLite the library's files are not
+kept in a bucket ("SQLite: files on this server's disk").
 
 ## Developing
 
 `./test-all.sh --quick` is the check before a push, a few minutes long and with no Docker: the lock file, format,
-lint, the Rust tests on SQLite with the files in a folder, and the crate as it is packed.
+lint, the Rust tests on SQLite with the files in a folder, and the crate as it is packed. With its rows in SQLite
+the library keeps no file in a bucket, so the tests of a bucket, of the environment's and of the Media Settings
+screen's, say so there and do nothing: they are held by the whole script, on the three servers.
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL and MariaDB with the
 tests of the library in a real bucket, the test of changes that wait (`tests/waits/waits.sh`: the example site as
 a program of its own on each of the three servers, with rows held from a second connection), the test of the
 places two administrators change at once (`tests/waits/places.sh`, the same way), the test of a store
-that is slow (`tests/waits/slow.sh`: the same site on each of the four databases, with its files in the bucket
-behind a proxy that hands a megabyte a second on), the largest deletions with half a thread's stack
+that is slow (`tests/waits/slow.sh`: the same site on each of the three servers, with its files in the bucket
+behind a proxy that hands a megabyte a second on, and on SQLite with its files in a folder and the database's one
+writer held back), the largest deletions with half a thread's stack
 (`tests/waits/depth.sh`), the browser tests of the
 library's screens (`e2e/media.spec.ts`, Playwright, against the example site in `site/` on SQLite), and the
 two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,

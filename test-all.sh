@@ -8,12 +8,14 @@
 # It is the check before a push; the whole script is the check before a release.
 #
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
-# the library in a real bucket, the test of changes that wait on each of those three (the
+# the library in a real bucket (on SQLite the library keeps no file in a bucket, and the tests
+# of that run in their place), the test of changes that wait on each of those three (the
 # example site on 127.0.0.1:8963, started and stopped by tests/waits/waits.sh), the test of the
 # places two administrators change at once on each of those three (the same site and port,
 # tests/waits/places.sh), the test of a
-# store that is slow on each of the four databases (the same site and port, and a proxy in front
-# of the store on 127.0.0.1:9963, started and stopped by tests/waits/slow.sh), the largest
+# store that is slow on each of the three servers and of an upload that waits for SQLite's one
+# writer (the same site and port, and a proxy in front of the store on 127.0.0.1:9963, started
+# and stopped by tests/waits/slow.sh), the largest
 # deletions against the site with half a thread's stack (tests/waits/depth.sh), the browser
 # tests of the library's screens (the example site on 127.0.0.1:8961, started and stopped by
 # the test runner), and the two-copy test: the example site built into an image, two web copies
@@ -296,7 +298,10 @@ MEDIA_TEST_STORE_SECRET=$(store MINIO_ROOT_PASSWORD)
 MEDIA_TEST_STORE_REQUIRED=1
 export MEDIA_TEST_STORE_KEY MEDIA_TEST_STORE_SECRET MEDIA_TEST_STORE_REQUIRED
 
-step "Rust tests on SQLite, with the library in a folder and in the bucket"
+# With its rows in SQLite the library keeps no file in a bucket: the tests of a bucket say so
+# there and do nothing, and tests/sqlite.rs asks the store what a site that was moved to SQLite
+# with a bucket chosen still does with the files that lie in it.
+step "Rust tests on SQLite, with the library in a folder and the store for what a moved site left in a bucket"
 cargo test --workspace --locked
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
 while IFS='|' read -r name url <&3; do
@@ -331,8 +336,10 @@ for server in postgres mysql mariadb; do
 done
 
 # A store that takes seconds to take a file: what everyone else gets meanwhile, and what becomes
-# of an upload whose sender is changed while its file is on its way. On SQLite too, which is a
-# file of the test's own folder.
+# of an upload whose sender is changed while its file is on its way, whose sender hangs up, and
+# whose session the database ends. On SQLite, which is a file of the test's own folder, the
+# library keeps no file in a bucket: there the files are in a folder, and what is asked is what
+# becomes of an upload whose sender is changed while it waits for the database's one writer.
 for server in sqlite postgres mysql mariadb; do
     step "A store that is slow, on $server"
     ./tests/waits/slow.sh "$server"

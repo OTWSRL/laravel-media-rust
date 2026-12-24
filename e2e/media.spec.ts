@@ -250,7 +250,7 @@ test('whoever may not upload has no library, and an author\'s file is their own'
     }
 });
 
-test('an administrator chooses where new files are kept, and a bucket whose address leads inside is not saved', async ({ page, browser }) => {
+test('an administrator chooses where new files are kept, and a bucket is not added where it would not be saved', async ({ page, browser }) => {
     const problems = problemsOf(page);
     await signIn(page, 'admin@example.test');
     await page.getByRole('link', { name: 'Media Settings' }).click();
@@ -289,24 +289,36 @@ test('an administrator chooses where new files are kept, and a bucket whose addr
     await expect(environment).toContainText('Stored here');
     await expect(disk).not.toContainText('Stored here since');
 
-    // A bucket's form: the keys are typed into boxes that show nothing, and an address that
-    // leads to a machine's own service is refused in words, with nothing saved and nothing
-    // that was typed into those boxes sent back.
-    await page.getByRole('link', { name: 'Add Storage' }).click();
-    await expect(page.getByRole('heading', { name: 'Add Storage', level: 1 })).toBeVisible();
-    await page.getByLabel('Service').selectOption('other');
-    await page.getByLabel('Bucket (required)').fill('some-bucket');
-    await page.getByLabel('Address', { exact: true }).fill('https://169.254.169.254');
-    await expect(page.getByLabel('Secret access key')).toHaveAttribute('type', 'password');
-    await expect(page.getByLabel('Access key ID')).toHaveAttribute('type', 'password');
-    await page.getByLabel('Access key ID').fill('AKIAEXAMPLEKEY');
-    await page.getByLabel('Secret access key').fill('a-secret-nobody-has');
-    await page.getByRole('button', { name: 'Add Storage' }).click();
-    await expect(page.getByText('It has to name its host by a name')).toBeVisible();
-    await expect(page.getByLabel('Secret access key')).toHaveValue('');
-    expect(await page.content()).not.toContain('a-secret-nobody-has');
-    await page.goto('/admin/media-settings');
-    await expect(page.locator('tbody tr')).toHaveCount(2);
+    if ((process.env.E2E_DATABASE ?? 'sqlite') === 'sqlite') {
+        // With the site's database in SQLite the library keeps its files on this server's disk
+        // and in no bucket: the screen says why in its first row, and has no way to add one.
+        const why = page.getByRole('row', { name: /with SQLite the library keeps its files on this server's disk only/ });
+        await expect(why).toContainText('lets one writer in at a time');
+        await expect(why).toContainText('No bucket is added here');
+        await expect(page.getByRole('link', { name: 'Add Storage' })).toHaveCount(0);
+        expect((await page.goto('/admin/media-settings/new'))?.status()).toBe(404);
+        await page.goto('/admin/media-settings');
+        await expect(page.locator('tbody tr')).toHaveCount(3);
+    } else {
+        // A bucket's form: the keys are typed into boxes that show nothing, and an address that
+        // leads to a machine's own service is refused in words, with nothing saved and nothing
+        // that was typed into those boxes sent back.
+        await page.getByRole('link', { name: 'Add Storage' }).click();
+        await expect(page.getByRole('heading', { name: 'Add Storage', level: 1 })).toBeVisible();
+        await page.getByLabel('Service').selectOption('other');
+        await page.getByLabel('Bucket (required)').fill('some-bucket');
+        await page.getByLabel('Address', { exact: true }).fill('https://169.254.169.254');
+        await expect(page.getByLabel('Secret access key')).toHaveAttribute('type', 'password');
+        await expect(page.getByLabel('Access key ID')).toHaveAttribute('type', 'password');
+        await page.getByLabel('Access key ID').fill('AKIAEXAMPLEKEY');
+        await page.getByLabel('Secret access key').fill('a-secret-nobody-has');
+        await page.getByRole('button', { name: 'Add Storage' }).click();
+        await expect(page.getByText('It has to name its host by a name')).toBeVisible();
+        await expect(page.getByLabel('Secret access key')).toHaveValue('');
+        expect(await page.content()).not.toContain('a-secret-nobody-has');
+        await page.goto('/admin/media-settings');
+        await expect(page.locator('tbody tr')).toHaveCount(2);
+    }
 
     // An editor has no such screen.
     const eves = await pageOf(browser, 'editor@example.test');
@@ -314,5 +326,7 @@ test('an administrator chooses where new files are kept, and a bucket whose addr
     expect((await eves.goto('/admin/media-settings'))?.status()).toBe(403);
     await eves.context().close();
 
-    expect(problems.filter((problem) => !problem.includes('422') && !problem.includes('403'))).toEqual([]);
+    expect(
+        problems.filter((problem) => !problem.includes('422') && !problem.includes('403') && !problem.includes('404')),
+    ).toEqual([]);
 });
