@@ -219,6 +219,13 @@ async fn in_a_database_of_three_bytes_a_character_the_library_keeps_an_emoji_and
     in_a_database_of_three_bytes(&app).await
 }
 
+/// That no item, no record of Spatie's and no file is kept of an upload that was refused.
+async fn assert_nothing_kept() {
+    assert_eq!(rows("media_items").await, 0, "an item was stored");
+    assert_eq!(rows("media").await, 0, "a media row was stored");
+    assert_eq!(stored_files().await, Vec::<String>::new(), "a file was stored");
+}
+
 async fn with_a_table_of_three_bytes(app: &Application) -> laravel::Result<()> {
     let _disk = laravel::storage::fake("public")?;
     the_database_keeps_three_bytes().await?;
@@ -227,16 +234,25 @@ async fn with_a_table_of_three_bytes(app: &Application) -> laravel::Result<()> {
     account_as("Art", "author").await?;
     let arts = enter(app, "Art").await;
 
-    // The upload is refused, with the reason, and nothing of it is kept anywhere.
+    // The upload is refused, with the reason, and nothing of it is kept: no item, no record of
+    // Spatie's, no file. The library's table refuses the character when the file is stored
+    // already: the record is deleted again and the file removed by the request itself, since
+    // the queue's table, which keeps three bytes too, does not take the removal. What stays for
+    // a moment is the work that was queued for the picture's sizes, which ends with nothing made.
     let said = refusal(&upload(app, &arts, NAME, &files::png(400, 300)).await);
     assert!(
         said.contains("can't keep a character") && said.contains("utf8mb4"),
         "{said}"
     );
-    assert_nothing_stored().await;
+    assert_nothing_kept().await;
     // So is the same file that isn't a picture, which the store is handed in another way.
     let said = refusal(&upload(app, &arts, "party 😀 paper.pdf", &files::pdf()).await);
     assert!(said.contains("can't keep a character"), "{said}");
+    assert_nothing_kept().await;
+    app.command(&format!("{WORKER} --stop-when-empty --sleep=0"))
+        .await
+        .assert_successful();
+    assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
     assert_nothing_stored().await;
 
     // A save with the character is refused with the reason, and the file's details stay.

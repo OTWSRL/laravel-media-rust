@@ -556,7 +556,9 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
 - **On MySQL and MariaDB the database is `utf8mb4`.** The library's own table names that character set, so a title,
   a text or a file's name with an emoji is kept there in any database. A table that keeps three bytes a character
   (`utf8mb3`: the application's own, or the queue's) refuses such a character: the upload or the save is then
-  refused with that reason, and nothing of it is kept.
+  refused with that reason, and no item, no record and no file of it is kept. Where it is the library's own table
+  that refuses, the file was stored by then: its record is deleted again and the request removes the file itself;
+  the sizes that were queued for a picture end with nothing made when the worker takes them.
 - **Sessions and the cache are shared too**, as the admin asks.
 - **Each copy needs a temporary folder it can write** (`/tmp`, or `TMPDIR`), **of a size that is a sum.** The
   framework writes each upload to a temporary file there as it arrives, and Spatie's library writes a second one
