@@ -322,14 +322,20 @@ def one_administrator_has_two_changes_of_the_places_on_their_way(admin, second):
     both_wait = w.until_waiting(before + 2, scenario)
     w.holds(scenario, "two changes of one administrator are let in", both_wait)
     # What everyone else gets while every place is held and changes of the places wait: what
-    # they get otherwise. An upload and a page of the library read the places and hold nothing.
+    # they get otherwise. An upload, a page of the library and a coming to one read the places
+    # and hold nothing. The coming is answered with a load of the page as a document, whose
+    # policy names the buckets that are saved.
     author = w.sign_in("author@example.test")
     started = time.time()
     taken = w.upload(author, f"Beside the places {uuid.uuid4().hex[:6]}.pdf", w.PDF)
     listed = w.call(author, "GET", "/admin/media", inertia=True)
+    come_to = w.call(author, "GET", "/admin/media", inertia=True, come_from="/admin")
+    loaded = w.call(author, "GET", "/admin/media")
     w.holds(scenario, "an author's upload and library page are answered while the places are held",
-            taken.status == 201 and listed.status == 200 and time.time() - started < 5,
-            f"{taken.status}, {listed.status}, {time.time() - started:.1f} s")
+            taken.status == 201 and listed.status == 200 and loaded.status == 200 and time.time() - started < 5,
+            f"{taken.status}, {listed.status}, {loaded.status}, {time.time() - started:.1f} s")
+    w.check(scenario, "what a coming to the library from the dashboard is told", (come_to.status, come_to.location),
+            (409, "/admin/media"))
     if taken.status == 201:
         w.call(author, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", taken.json()["row"]["id"])])
     # A third is refused at once, with the reason, whichever change of the places it is: each

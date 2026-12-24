@@ -242,12 +242,16 @@ def version():
     return VERSION[0]
 
 
-def call(session, method, path, form=None, inertia=False, timeout=120):
+def call(session, method, path, form=None, inertia=False, timeout=120, come_from=None):
+    """With `inertia` the request is a visit inside the open page, which says where it comes from
+    as a browser does: from the very page it asks for, as a list's search and the redirect after
+    a save do, or from the page at `come_from`."""
     data = urllib.parse.urlencode(form, doseq=True).encode() if form is not None else None
     request = urllib.request.Request(BASE + path, data=data, method=method)
     if inertia:
         request.add_header("X-Inertia", "true")
         request.add_header("X-Inertia-Version", version())
+        request.add_header("Referer", BASE + (come_from or path))
     return send(session, request, timeout=timeout)
 
 
