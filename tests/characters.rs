@@ -3,8 +3,8 @@
 //! character set is `utf8mb3` keeps three at most and refuses the rest.
 //!
 //! The library's own table names `utf8mb4`, so it keeps every character in any database. A
-//! table that doesn't (one made by an application's own schema, or the queue's) still refuses,
-//! and then the person is told why, and nothing is kept.
+//! table that doesn't (one made by an application's own schema, Spatie's in such a schema, or the
+//! queue's) still refuses, and then the person is told why, and nothing is kept.
 
 mod common;
 
@@ -21,6 +21,7 @@ fn has_character_sets() -> bool {
 }
 
 laravel::db::migrations!(fn of_three_bytes_a_character = "tests/migrations-of-three-bytes");
+laravel::db::migrations!(fn of_three_bytes_in_spaties_table = "tests/migrations-of-spaties-three-bytes");
 
 /// The character set of a table of the test's own database, as the server says it.
 async fn character_set_of(table: &'static str) -> laravel::Result<String> {
@@ -67,6 +68,18 @@ fn three_bytes_in_the_librarys_table_too() -> Application {
             .with_env("QUEUE_CONNECTION", "database")
             .with_env("DATABASE_URL", format!("{url}_table"))
             .with_migrations(of_three_bytes_a_character())
+            .create(),
+        None => queued(),
+    }
+}
+
+/// The same again, where it is Spatie's table that keeps three bytes a character.
+fn three_bytes_in_spaties_table() -> Application {
+    match of_three_bytes() {
+        Some(url) => bare()
+            .with_env("QUEUE_CONNECTION", "database")
+            .with_env("DATABASE_URL", format!("{url}_spaties"))
+            .with_migrations(of_three_bytes_in_spaties_table())
             .create(),
         None => queued(),
     }
@@ -303,4 +316,34 @@ async fn a_table_that_cant_keep_a_character_refuses_it_with_the_reason_and_nothi
     }
 
     with_a_table_of_three_bytes(&app).await
+}
+
+/// Where Spatie's own table can't keep a character of a file's name, the file is refused before
+/// anything of it is stored: with the reason, and not with the words for a store that failed.
+#[laravel::test(app = three_bytes_in_spaties_table)]
+async fn a_character_spaties_table_cant_keep_is_refused_with_the_reason_and_nothing_is_kept(
+    app: Application,
+) -> laravel::Result<()> {
+    if !runs() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    the_database_keeps_three_bytes().await?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+
+    // A picture, and a file that Spatie's library is handed in another way.
+    for (name, bytes) in [(NAME, files::png(400, 300)), ("party 😀 paper.pdf", files::pdf())] {
+        let said = refusal(&upload(&app, &arts, name, &bytes).await);
+        assert!(
+            said.contains("can't keep a character") && said.contains("utf8mb4"),
+            "{name}: {said}"
+        );
+        assert_nothing_stored().await;
+        assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0), "{name}");
+    }
+    // The control: without the character the same table takes the file.
+    uploaded(&app, &arts, "plain photo.png", &files::png(400, 300)).await;
+
+    Ok(())
 }

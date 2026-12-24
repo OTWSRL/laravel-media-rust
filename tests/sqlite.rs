@@ -179,6 +179,24 @@ async fn on_sqlite_the_screen_adds_no_bucket_and_says_why(app: Application) -> l
         .await;
     assert_eq!(added.status().as_u16(), 404, "{}", added.text());
     assert_eq!(rows("media_storage").await, 0, "a storage was saved");
+    // "Test connection" is under every row, since the admin draws a list's actions for all its
+    // rows alike. Under the row that only says why, it says that the row is no storage; under
+    // the two storages that are the server's own, that there is nothing to test.
+    for (row, kind, words) in [
+        ("sqlite", "error", "Nothing was tested: this row is no storage."),
+        (
+            "environment",
+            "success",
+            "Nothing to test: this storage is the server's own",
+        ),
+        ("disk", "success", "Nothing to test: this storage is the server's own"),
+        ("7", "error", "That storage is no longer there."),
+        ("anything", "error", "That storage is no longer there."),
+    ] {
+        let tested = act(&app, &adas, "test", row).await;
+        let notice = page(&app, &tested, "/admin/media-settings").await["admin"]["notice"].to_string();
+        assert!(notice.contains(words) && notice.contains(kind), "{row}: {notice}");
+    }
 
     // The files are kept on this server's disk, as they were: an upload is taken.
     account_as("Art", "author").await?;
