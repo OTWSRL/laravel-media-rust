@@ -83,9 +83,12 @@ fn a_setting_wider_than_a_proxy_or_unreadable_stops_the_site_when_it_starts() {
             "hold more addresses together than any proxy's network does",
         ),
         (
-            "::ffff:0.0.0.0/96",
-            "hold more addresses together than any proxy's network does",
+            "::ffff:127.0.0.1",
+            "an IPv4 address written inside an IPv6 one: it would be believed by nobody",
         ),
+        ("::ffff:127.0.0.1", "Write `127.0.0.1` instead"),
+        ("::ffff:127.0.0.0/104", "Write `127.0.0.0/8` instead"),
+        ("172.31.96.10,::ffff:7f00:1", "Write `127.0.0.1` instead"),
         (
             "10.0.0.0/7",
             "hold more addresses together than any proxy's network does",
@@ -130,12 +133,7 @@ fn a_setting_wider_than_a_proxy_or_unreadable_stops_the_site_when_it_starts() {
 /// setting back as it was read.
 #[test]
 fn an_address_and_a_network_of_a_proxys_width_start_the_site() {
-    for setting in [
-        "127.0.0.1",
-        "127.0.0.0/8",
-        "::ffff:127.0.0.1",
-        "10.0.0.0/8, 2001:db8::/32",
-    ] {
+    for setting in ["127.0.0.1", "127.0.0.0/8", "::1", "10.0.0.0/8, 2001:db8::/32"] {
         let output = started_with(Some(setting));
         let said = said(&output);
         assert!(output.status.success(), "{setting}: {said}");

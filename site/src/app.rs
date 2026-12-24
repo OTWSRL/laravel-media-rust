@@ -25,28 +25,48 @@ const MOST_OF_IPV6: u128 = 1 << 112;
 
 /// How many IPv4 addresses and how many IPv6 addresses one entry holds.
 ///
-/// A network of IPv4 addresses written as IPv6 ones (`::ffff:10.0.0.0/104`) holds the IPv4
-/// addresses it stands for. An IPv6 network wide enough to hold all of those (`::/16`,
-/// `::ffff:0.0.0.0/95`) holds every IPv4 address there is, besides its own.
+/// An IPv6 network wide enough to hold every IPv4 address written as an IPv6 one (`::/16`,
+/// `::ffff:0.0.0.0/95`) is counted as all of them, besides its own.
 fn holds(network: IpNet) -> (u128, u128) {
     match network {
         IpNet::V4(network) => (1 << (32 - u32::from(network.prefix_len())), 0),
         IpNet::V6(network) => {
-            let prefix = u32::from(network.prefix_len());
             let every_ipv4_written_as_ipv6 = std::net::Ipv6Addr::from(0xffff_0000_0000_u128);
-            if prefix >= 96 && network.addr().to_ipv4_mapped().is_some() {
-                (1 << (128 - prefix), 0)
+            let of_ipv4 = if network.contains(&every_ipv4_written_as_ipv6) {
+                1 << 32
             } else {
-                let of_ipv4 = if network.contains(&every_ipv4_written_as_ipv6) {
-                    1 << 32
-                } else {
-                    0
-                };
+                0
+            };
+            let of_ipv6 = 1_u128.checked_shl(128 - u32::from(network.prefix_len()));
 
-                (of_ipv4, 1_u128.checked_shl(128 - prefix).unwrap_or(u128::MAX))
-            }
+            (of_ipv4, of_ipv6.unwrap_or(u128::MAX))
         }
     }
+}
+
+/// The IPv4 address, or the network of them, that `network` writes inside an IPv6 one, in the
+/// spelling of its own: `127.0.0.1` for `::ffff:127.0.0.1` and for the older `::127.0.0.1`,
+/// `10.0.0.0/8` for `::ffff:10.0.0.0/104`.
+///
+/// The framework compares a sender by the address it came from, and a sender with an IPv4
+/// address is never one of these: the entry would be taken, said at start to be believed, and
+/// believed by nothing. `::` and `::1` are addresses of IPv6's own.
+fn an_ipv4_inside(network: IpNet) -> Option<String> {
+    let IpNet::V6(network) = network else {
+        return None;
+    };
+    let prefix = network.prefix_len().checked_sub(96)?;
+    let address = network.addr();
+    let written_the_older_way = address.to_bits() >> 32 == 0 && address.to_bits() > 0xffff;
+    let inside = address
+        .to_ipv4_mapped()
+        .or_else(|| address.to_ipv4().filter(|_| written_the_older_way))?;
+
+    Some(if prefix == 32 {
+        inside.to_string()
+    } else {
+        format!("{inside}/{prefix}")
+    })
 }
 
 /// The addresses and networks `named` lists, or why they are not taken.
@@ -58,8 +78,9 @@ fn holds(network: IpNet) -> (u128, u128) {
 /// each entry: 256 networks that are each a `/8` are everyone, as the two halves of the
 /// internet are, and as one `/0` is. An address two entries both hold is counted twice, which
 /// errs on the side of refusing. Nothing here knows the ways of writing "everyone", and every
-/// entry that is neither an address nor a network is refused, `*` among them. Each entry is
-/// read as the framework reads it, by the same reader.
+/// entry that is neither an address nor a network is refused, `*` among them, and so is an IPv4
+/// address written inside an IPv6 one, which the framework takes and never matches. Each entry
+/// is read as the framework reads it, by the same reader.
 fn believed(named: &str) -> Result<Vec<String>, String> {
     // The setting as a message says it back: whole when it is short, and its beginning when not.
     let said: String = if named.chars().count() > 200 {
@@ -81,6 +102,13 @@ fn believed(named: &str) -> Result<Vec<String>, String> {
                 ));
             }
         };
+        if let Some(ipv4) = an_ipv4_inside(network) {
+            return Err(format!(
+                "{TRUSTED_PROXIES} is `{said}`, and `{entry}` is an IPv4 address written inside an IPv6 one: it would \
+                 be believed by nobody, since what comes from an IPv4 address is known by that address. Write \
+                 `{ipv4}` instead."
+            ));
+        }
         let (ipv4, ipv6) = holds(network);
         of_ipv4 = of_ipv4.saturating_add(ipv4);
         of_ipv6 = of_ipv6.saturating_add(ipv6);
@@ -200,10 +228,7 @@ mod tests {
             "2000::/3",
             "fc00::/7",
             "2001::/15",
-            // Every IPv4 address, written as IPv6 ones, and IPv6 networks that hold all of those.
-            "::ffff:0.0.0.0/96",
-            "::ffff:0.0.0.0/97",
-            "::ffff:10.0.0.0/103",
+            // IPv6 networks that hold every IPv4 address written as an IPv6 one.
             "::ffff:0.0.0.0/95",
             "::/16",
             "::/80",
@@ -218,7 +243,6 @@ mod tests {
             "10.0.0.0/8,172.31.96.10",
             "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
             "10.0.0.0/9,10.128.0.0/9,192.168.0.0/16",
-            "::ffff:10.0.0.0/104,10.0.0.0/8",
             // The same of IPv6: two /16, and 65,536 times a /32 would be one more.
             "2001::/16,2002::/16",
             "2001:db8::/16,2001:db8::1",
@@ -265,6 +289,34 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv4_address_written_inside_an_ipv6_one_is_refused_and_its_own_spelling_is_named() {
+        for (written, ipv4) in [
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+            ("::ffff:7f00:1", "127.0.0.1"),
+            ("0:0:0:0:0:FFFF:127.0.0.1", "127.0.0.1"),
+            ("::ffff:127.0.0.1/128", "127.0.0.1"),
+            ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+            ("::ffff:172.31.96.0/120", "172.31.96.0/24"),
+            ("::ffff:0.0.0.0/96", "0.0.0.0/0"),
+            // The older way, which no sender has either.
+            ("::127.0.0.1", "127.0.0.1"),
+            ("::10.0.0.0/104", "10.0.0.0/8"),
+            // Beside an entry that is taken, in front of it and after it.
+            ("172.31.96.10, ::ffff:172.31.96.11", "172.31.96.11"),
+            ("::ffff:172.31.96.11,172.31.96.10", "172.31.96.11"),
+        ] {
+            let refused = believed(written).expect_err(written);
+            assert!(
+                refused.contains("an IPv4 address written inside an IPv6 one")
+                    && refused.contains(&format!("Write `{ipv4}` instead.")),
+                "{written}: {refused}"
+            );
+            // What it says to write is taken, unless it is everyone.
+            assert_eq!(believed(ipv4).is_ok(), !ipv4.ends_with("/0"), "{ipv4}");
+        }
+    }
+
+    #[test]
     fn addresses_and_networks_that_hold_no_more_than_a_proxys_are_taken_as_they_are_listed() {
         assert_eq!(believed(""), Ok(vec![]));
         assert_eq!(believed(" , "), Ok(vec![]));
@@ -289,8 +341,8 @@ mod tests {
             "172.16.0.0/12,192.168.0.0/16",
             // Exactly as many as one /8 holds, in two halves of it.
             "10.0.0.0/9,10.128.0.0/9",
-            "::ffff:127.0.0.1",
-            "::ffff:10.0.0.0/104",
+            "::1",
+            "::1/128",
             "2001:db8::/16",
             "2001:db8::/17,2001:8db8::/17",
             "fd00:1234::/32",
