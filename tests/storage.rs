@@ -1727,6 +1727,9 @@ async fn a_coming_to_a_page_that_shows_a_buckets_files_is_a_document_and_a_page_
         loaded.assert_ok();
         assert_eq!(sources(&loaded), std::slice::from_ref(&source), "{path}");
     }
+    // An address too long to be named in an answer's header is drawn inside the open page.
+    let long = format!("/admin/media?s={}", "a".repeat(600));
+    assert_drawn(&visit(&app, &wess, &long).await, "a long search");
     // The page asking for itself, by its search, its paging and its views: drawn, a second page
     // of files too.
     for path in librarys

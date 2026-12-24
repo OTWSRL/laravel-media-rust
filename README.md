@@ -878,7 +878,8 @@ buckets there: the library is not asked for them (`tests/storage.rs`).
   anything is drawn, and no page is drawn and then loaded again. The answer is the framework's own for "load this
   address": `409`, with the address in `X-Inertia-Location`, which the admin's script follows. What waited to be
   said, such as the word of a deletion made on the file's own screen, is on the document. Where no bucket is saved
-  such a coming is drawn inside the open page.
+  such a coming is drawn inside the open page, and so is one whose address, path and query, is longer than 512
+  bytes, since it goes back in a header: that page shows no picture of the bucket until it is loaded again.
 - **The library asking for itself is drawn where it stands.** The admin knows it by the browser's word of where a
   request comes from (`Referer`): this site's address, as the application was asked at it, with exactly the page's
   path. So a proxy in front has to hand on the address the browser uses, as `tests/stack/nginx.conf` does with
