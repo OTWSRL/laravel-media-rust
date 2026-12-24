@@ -287,9 +287,10 @@ form comes back with what was typed and "Nothing was saved: this file is being c
 Try again in a moment."; a deletion and a change of the storages say the same as their notice. The status is the
 one a refused form has, not `503`: the admin draws a status of its own as its error page and takes the form away. `tests/waits/waits.py` sets
 the limit to two seconds on each of the three servers and holds a file's row from a second connection: a save and
-a deletion are each answered after one wait, with those words, and nothing is changed. (Run again as a deadlock
-is, they were answered with the error page after five waits: ten seconds there, and four minutes at the servers'
-own fifty.)
+a deletion are each answered after one wait, with those words, and nothing is changed; `tests/waits/places.py`
+asks the same of each change of the storages. (Run again as a deadlock is, a save and a deletion were answered
+with the error page after five waits: ten seconds on MariaDB with the limit at two, which is four minutes at that
+server's own fifty.)
 
 **A deleted user's files stay in the library.** An item keeps the key of the user who uploaded it. When that user
 is deleted, their files are still there, shown without a name, for whoever may edit and delete other people's
