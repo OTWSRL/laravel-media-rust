@@ -93,16 +93,17 @@ async fn an_upload_that_is_taken_back_takes_along_its_sizes_and_an_item_that_was
 
     written::take_back(&library, &media, ours, 1).await;
 
-    let left: Vec<String> = Item::query().get().await?.into_iter().map(|item| item.title).collect();
-    assert_eq!(left, ["Someone else's"]);
+    let listed: Vec<String> = Item::query().get().await?.into_iter().map(|item| item.title).collect();
+    assert_eq!(listed, ["Someone else's"]);
     assert_eq!(rows("media").await, 1, "the record is still there");
-    assert_eq!(stored_files().await, [beside.original_path.clone()]);
+    let left = std::slice::from_ref(&beside.original_path);
+    assert_eq!(stored_files().await, left);
     assert_eq!(rows("jobs").await, 1, "its removal was not queued as well");
     // Taken back twice, it finds nothing to do and nothing wrong.
     written::take_back(&library, &media, ours, 1).await;
     work(&app).await;
     assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
-    assert_eq!(stored_files().await, [beside.original_path]);
+    assert_eq!(stored_files().await, left);
 
     Ok(())
 }
