@@ -334,6 +334,17 @@ async fn a_site_moved_to_sqlite_with_a_bucket_chosen_starts_refuses_uploads_and_
     );
     let fetched = laravel::http::client::get(&address).await?;
     assert_eq!(fetched.status().as_u16(), 200, "{address}");
+    // Its own screen opens, and its title is saved, which Spatie's library is told too.
+    let opened = page(&app, &eves, &format!("/admin/media/{}/edit", item.id)).await;
+    assert_eq!(opened["values"]["file_url"], address.as_str(), "{opened}");
+    save(&app, &eves, item.id, &[("title", "Still in the bucket")])
+        .await
+        .assert_redirect();
+    assert_eq!(
+        Item::find(item.id).await?.expect("the item").title,
+        "Still in the bucket"
+    );
+    assert_eq!(library.find(media.id).await?.name, "Still in the bucket");
     let deleted = bulk(&app, &eves, "delete", &[item.id]).await;
     deleted.assert_redirect();
     assert!(
