@@ -311,7 +311,9 @@ async fn a_file_that_is_two_things_at_once_is_refused_or_stored_as_the_picture_a
 async fn only_someone_who_may_upload_has_a_copy_take_a_file(app: Application) -> laravel::Result<()> {
     let _disk = laravel::storage::fake("public")?;
     people().await?;
-    let file = || laravel::http::client::Attachment::from_data(vec![b'a'; 200_000], "notes.pdf");
+    // Under the 64 kB that the sign-in and a list's action state as their limit: a longer form is
+    // the framework's to refuse there, by its length, in front of the admin (413).
+    let file = || laravel::http::client::Attachment::from_data(vec![b'a'; 50_000], "notes.pdf");
 
     // At an address that was not made for files, a form with a file in it is answered from its
     // headers, whoever sends it and whatever it says of where it comes from: the admin takes
@@ -331,37 +333,46 @@ async fn only_someone_who_may_upload_has_a_copy_take_a_file(app: Application) ->
             .await
             .assert_status(415);
     }
-    // At the address for uploads, and at the same address with a slash after it, which the
-    // router reads as the same: a stranger whose form proves nothing about where it comes from
+    // The same address with a slash after it, which the router reads as the address for uploads,
+    // is none of the admin's: nobody's file is taken there, someone's who may upload included.
+    let art = enter(&app, "Art").await;
+    for cookies in [None, Some(&cy), Some(&art)] {
+        let form = app.post("/admin/media/upload/").attach("file", file());
+        let answer = match cookies {
+            Some(cookies) => form.with_cookies_from(cookies).await,
+            None => form.await,
+        };
+        answer.assert_status(404);
+    }
+    // At the address for uploads: a stranger whose form proves nothing about where it comes from
     // is refused before anything of it is read, with a browser's word that it comes from
     // elsewhere and with a token that is nobody's. (The test's own client says `same-origin`
     // unless it is told what to say.)
-    for path in ["/admin/media/upload", "/admin/media/upload/"] {
+    let path = "/admin/media/upload";
+    app.post(path)
+        .header("sec-fetch-site", "cross-site")
+        .attach("file", file())
+        .await
+        .assert_forbidden();
+    app.post(path)
+        .header("sec-fetch-site", "none")
+        .header("x-csrf-token", "made-up")
+        .attach("file", file())
+        .await
+        .assert_forbidden();
+    // A stranger whose browser says the form comes from this site is sent to sign in.
+    app.post(path)
+        .attach("file", file())
+        .await
+        .assert_redirect_to("/admin/login");
+    // Someone signed in who may not upload.
+    for name in ["Cy", "Sue"] {
+        let cookies = enter(&app, name).await;
         app.post(path)
-            .header("sec-fetch-site", "cross-site")
+            .with_cookies_from(&cookies)
             .attach("file", file())
             .await
             .assert_forbidden();
-        app.post(path)
-            .header("sec-fetch-site", "none")
-            .header("x-csrf-token", "made-up")
-            .attach("file", file())
-            .await
-            .assert_forbidden();
-        // A stranger whose browser says the form comes from this site is sent to sign in.
-        app.post(path)
-            .attach("file", file())
-            .await
-            .assert_redirect_to("/admin/login");
-        // Someone signed in who may not upload.
-        for name in ["Cy", "Sue"] {
-            let cookies = enter(&app, name).await;
-            app.post(path)
-                .with_cookies_from(&cookies)
-                .attach("file", file())
-                .await
-                .assert_forbidden();
-        }
     }
     assert_nothing_stored().await;
 
