@@ -1483,6 +1483,17 @@ async fn the_places_cost_one_query_where_files_are_used_and_none_anywhere_else(
     Ok(())
 }
 
+/// How many bytes an answer's status line and headers are on the wire.
+fn head_bytes(answer: &TestResponse) -> usize {
+    let lines: usize = answer
+        .headers()
+        .iter()
+        .map(|(name, value)| name.as_str().len() + 2 + value.len() + 2)
+        .sum();
+
+    "HTTP/1.1 200 OK\r\n".len() + lines + 2
+}
+
 /// The picture sources an answer's content security policy names beside the application's own.
 fn sources(answer: &TestResponse) -> Vec<String> {
     let policy = answer.header("content-security-policy").unwrap_or_default();
@@ -2448,6 +2459,15 @@ async fn a_place_is_saved_only_when_its_address_fits_beside_the_others_in_one_an
     short[9].1 = String::new();
     add(&app, &adas, &short).await.assert_redirect();
     assert_eq!(rows("media_storage").await, saved + 1);
+    // This is the longest a page's headers get with saved storages: each of them is named, they
+    // fill what one answer names to its last hundred bytes, and the whole of the answer's
+    // headers still fits the smallest buffer a proxy has by default for them, nginx's 4,096.
+    let fullest = document(&app, &adas, "/admin/media").await;
+    let named = sources(&fullest);
+    let taken: usize = named.iter().map(|source| source.len() + 1).sum();
+    assert_eq!(named.len() as u64, saved + 1, "{named:?}");
+    assert!((924..=1024).contains(&taken), "{taken} bytes: {named:?}");
+    assert!(head_bytes(&fullest) < 4096, "{} bytes of headers", head_bytes(&fullest));
     let id = kept().await.last().expect("the short one").id;
     let mut longer = bucket_form(FIRST, &short_folder, "", "");
     longer[6].1 = long(11)[6].1.clone();

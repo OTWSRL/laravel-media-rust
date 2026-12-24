@@ -146,6 +146,26 @@ fn the_commands_that_put_a_site_right_run_on_sqlite_with_a_bucket_named() {
     let _ = std::fs::remove_dir_all(&folder);
 }
 
+/// The storages an administrator saved are read where files are used and at no start: a command
+/// that needs no database asks for none of the library's tables, which are not there before the
+/// first migration.
+#[test]
+fn a_command_that_needs_no_database_asks_for_none_of_the_librarys_tables() {
+    let folder = folder();
+    std::fs::write(folder.join(".env"), "APP_KEY=\n").expect("a file for the key");
+    let telling = [("MEDIA_DISK", "public"), ("LOG_LEVEL", "debug")];
+    for command in [vec!["key:generate", "--force"], vec!["list"], vec!["route:list"]] {
+        let output = ran(&folder, "sqlite", SQLITE, &telling, &command);
+        let said = said(&output);
+        assert!(output.status.success(), "{command:?}: {said}");
+        assert!(
+            !said.contains("media_storage") && !said.contains("no such table") && !said.contains("ERROR"),
+            "{command:?} asked for a table: {said}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
 #[test]
 fn what_decides_is_the_connections_driver_and_the_disks_kind_and_no_name() {
     let folder = folder();
