@@ -43,7 +43,9 @@ impl Resource for Notes {
     async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
         Ok(vec![
             Field::text("title", "Title").required().title(),
-            Field::rich_text("body", "Body"),
+            // As long as a long article. The column (a `MEDIUMTEXT` on MySQL and MariaDB) holds that
+            // many characters at four bytes each, which a `TEXT` there would not.
+            Field::rich_text("body", "Body").max(200_000),
         ])
     }
 

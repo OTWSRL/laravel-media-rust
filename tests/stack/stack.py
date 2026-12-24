@@ -686,9 +686,10 @@ def refused_uploads_take_no_copy_out():
         sender.join(timeout=30)
     for who, statuses in told.items():
         holds(scenario, f"{who}: sent refused uploads all the while", sum(statuses.values()) >= 20, str(statuses))
-        # Refused by the copy (redirected to sign in, forbidden, no form with files here), or
-        # that answer lost by the load balancer on the way. Never taken, and never a copy's error.
-        holds(scenario, f"{who}: every upload was refused", set(statuses) <= {302, 401, 403, 409, 415, 502}, str(statuses))
+        # Refused by the copy (redirected to sign in, forbidden, more than that address takes by the
+        # length it states, no form with files here), or that answer lost by the load balancer on
+        # the way. Never taken, and never a copy's error.
+        holds(scenario, f"{who}: every upload was refused", set(statuses) <= {302, 401, 403, 409, 413, 415, 502}, str(statuses))
     print("Refused uploads were answered: " + "; ".join(f"{who}: {statuses}" for who, statuses in told.items()))
     holds(scenario, "a visitor asked many times meanwhile", sum(answers.values()) >= 100, str(answers))
     check(scenario, "what a visitor was answered while refused uploads were sent", answers, {200: answers.get(200, 0)})
@@ -1214,10 +1215,11 @@ def from_the_network(*arguments):
     """Sends one request from a visitor on the stack's own network: a container of this run that
     has the address VISITOR there, and is gone when it has asked."""
     done = docker("run", "--rm", "--network", "media-tests_default", "--ip", VISITOR, "--label", RUN_LABEL,
-                  "--read-only", "--cap-drop", "ALL", "--entrypoint", "wget", "nginx:1.29-alpine", "-q", "-O", "/dev/null",
-                  "-T", "20", *arguments, check_status=False)
-    # The sign-in is refused, which this program calls an error: only that it was answered counts.
-    return done.stderr.strip()
+                  "--read-only", "--cap-drop", "ALL", "--entrypoint", "curl", "nginx:1.29-alpine", "-q", "-sS",
+                  "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "20", *arguments, check_status=False)
+    # A refused sign-in is sent back to its own page. The answer is not followed: a program that
+    # sends the form again to where it is sent would be counted for each time.
+    return (done.stdout + done.stderr).strip()
 
 
 def the_copies_know_who_a_visitor_is():
@@ -1257,10 +1259,11 @@ def the_copies_know_who_a_visitor_is():
     before = clients_of_refused_sign_ins()
     # Under the site's own name, as a visitor's browser asks: the application answers to no other.
     headers = ["--header", "Host: 127.0.0.1:8961", "--header", f"Origin: {BASE}", "--header",
-               "Sec-Fetch-Site: same-origin", "--post-data", form]
+               "Sec-Fetch-Site: same-origin", "--data", form]
     said = from_the_network("--header", "X-Forwarded-For: 203.0.113.8", *headers,
                             f"http://{BALANCER}:8080/admin/login")
-    check(scenario, f"the client of a sign-in sent through the load balancer ({said[:120]})", since_then(before), [VISITOR])
+    check(scenario, "what a sign-in sent through the load balancer is answered", said[:120], "302")
+    check(scenario, "the client of a sign-in sent through the load balancer", since_then(before), [VISITOR])
 
     # From the same address straight to a copy, with a word about the visitor that only the
     # load balancer may give: it is not believed, though it comes from the stack's own network.
@@ -1268,8 +1271,8 @@ def the_copies_know_who_a_visitor_is():
     copy = address(containers("web")[0])
     said = from_the_network("--header", "X-Forwarded-For: 203.0.113.9", *headers,
                             f"http://{copy}:8000/admin/login")
-    check(scenario, f"the client of a sign-in sent past the load balancer with a forged word ({said[:120]})",
-          since_then(before), [VISITOR])
+    check(scenario, "what a sign-in sent past the load balancer is answered", said[:120], "302")
+    check(scenario, "the client of a sign-in sent past the load balancer with a forged word", since_then(before), [VISITOR])
 
 
 def passwords_are_stored_at_the_cost_the_framework_sets():
