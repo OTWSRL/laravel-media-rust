@@ -40,7 +40,7 @@ ipnet = "2"
 # Awaits the lines of an answer one by one, to stop reading at a bound. Already built for
 # Spatie's media library and the framework.
 futures-util = { version = "0.3", default-features = false }
-laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = ["database"] }
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = ["database"] }
 # The admin this package adds its screens to. Here it is its repository, cloned beside this one;
 # a published crate asks for the version, which cargo puts in the path's place.
 otwdesign-laravel-admin = { version = "0.2.0", path = "../laravel-admin-rust" }
@@ -66,7 +66,7 @@ zip = { version = "9.8", default-features = false }
 [dev-dependencies]
 # Every driver, so that the same tests run on each database: `MEDIA_TEST_DATABASE_URL` picks one.
 # `s3` for the tests that keep their files in a bucket: `MEDIA_TEST_S3` names it.
-laravel = { package = "laravel-rust", version = "0.4", default-features = false, features = [
+laravel = { package = "laravel-rust", version = "0.5", default-features = false, features = [
     "inertia",
     "minijinja",
     "database-sqlite",

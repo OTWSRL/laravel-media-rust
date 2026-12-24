@@ -174,6 +174,60 @@ async fn a_deleted_files_own_files_go_with_the_workers_next_turn(app: Applicatio
     Ok(())
 }
 
+/// Puts everything that waits in the queue there a second time. The framework does that to a job
+/// whose insert was kept and whose answer was lost with its connection: it sends the insert again.
+async fn queued_twice() -> laravel::Result<()> {
+    laravel::db::query!(
+        "insert into jobs (queue, payload, attempts, reserved_at, available_at, created_at)
+         select queue, payload, attempts, reserved_at, available_at, created_at from jobs"
+    )
+    .statement()
+    .await?;
+
+    Ok(())
+}
+
+/// A job that waits twice is done twice, and the second time changes nothing: the sizes are
+/// there once, a deleted file's own files are gone, the other file's are not, and nothing failed.
+#[laravel::test(app = queued)]
+async fn a_job_that_is_queued_twice_does_no_harm(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let id = uploaded(&app, &arts, "medium.png", &files::png(640, 480)).await;
+    let kept = uploaded(&app, &arts, "kept.png", &files::png(640, 480)).await;
+    assert_eq!(waiting().await.len(), 4);
+    queued_twice().await?;
+    assert_eq!(waiting().await.len(), 8);
+
+    work(&app).await;
+
+    assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
+    let sizes = media_of(kept)
+        .await
+        .expect("the kept file's media")
+        .generated_conversions;
+    assert_eq!(sizes.len(), 2);
+    let with_both = stored_files().await;
+    assert_eq!(with_both.len(), 6);
+
+    bulk(&app, &arts, "delete", &[id]).await.assert_redirect();
+    queued_twice().await?;
+    assert_eq!(waiting().await, ["media"; 2]);
+
+    work(&app).await;
+
+    assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
+    let media = media_of(kept).await.expect("the kept file's media");
+    assert_eq!(media.generated_conversions, sizes);
+    let mut left: Vec<String> = sizes.into_values().collect();
+    left.push(media.original_path.clone());
+    left.sort();
+    assert_eq!(stored_files().await, left);
+
+    Ok(())
+}
+
 #[laravel::test(app = queued)]
 async fn a_file_deleted_before_its_sizes_are_made_leaves_nothing_behind(app: Application) -> laravel::Result<()> {
     let _disk = laravel::storage::fake("public")?;

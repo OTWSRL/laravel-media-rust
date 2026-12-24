@@ -1,5 +1,0 @@
-# A test here is one long future, and in a debug build with every database driver compiled in it
-# doesn't fit the 2 MB a test thread starts with. This reaches the tests and nothing an
-# application builds: the setting belongs to this workspace.
-[env]
-RUST_MIN_STACK = "8388608"

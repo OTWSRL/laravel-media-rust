@@ -80,13 +80,13 @@ mysql|mysql://root@127.0.0.1:33961
 mariadb|mariadb://root@127.0.0.1:33962'
 
 step "The lock file holds one version of the framework"
-# Spatie's crates take any Laravel Rust from 0.3 up, and the admin takes 0.4. A lock file made
-# anew holds the newest beside 0.4, and nothing compiles. See "Installing" in the README.
+# Spatie's crates take any Laravel Rust from 0.3 up, and the admin takes 0.5. A lock file can hold
+# an earlier or a later one beside 0.5, and nothing compiles. See "Installing" in the README.
 versions=$(awk '/^name = "laravel-rust"$/ { getline; print }' Cargo.lock)
-if [ "$versions" != 'version = "0.4.0"' ]; then
-    echo "Cargo.lock holds these versions of laravel-rust, and should hold 0.4.0 alone:" >&2
+if [ "$versions" != 'version = "0.5.0"' ]; then
+    echo "Cargo.lock holds these versions of laravel-rust, and should hold 0.5.0 alone:" >&2
     echo "$versions" >&2
-    echo "Put it right with: cargo update -p laravel-rust@<the other version> --precise 0.4.0" >&2
+    echo "Put it right with: cargo update -p laravel-rust@<the other version> --precise 0.5.0" >&2
     exit 1
 fi
 

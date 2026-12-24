@@ -14,7 +14,7 @@ that use it. Spatie's provider, which comes along, also serves the script and th
 component to anyone, at `/vendor/media-library/uploads.js` and `uploads.css`. This package doesn't use them, and the
 addresses that component would send files to are not mounted.
 
-It is early, and so is everything under it: Laravel Rust is in beta (0.4), and Spatie's crate is at 0.1.
+It is early, and so is everything under it: Laravel Rust is in beta (0.5), and Spatie's crate is at 0.1.
 
 ## Installing
 
@@ -23,20 +23,16 @@ bucket:
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.4", default-features = false, features = ["inertia", "minijinja", "s3"] }
+laravel-rust = { version = "0.5", default-features = false, features = ["inertia", "minijinja", "s3"] }
 otwdesign-laravel-admin = "0.2"
 otwdesign-laravel-media = "0.1"
 spatie-laravel-medialibrary = "=0.1.14"
 ```
 
-**The lock file has to hold one version of the framework.** Spatie's crates take any Laravel Rust from 0.3 up, and the
-admin takes 0.4. Laravel Rust 0.5 was published on 22 December 2026, so a lock file made anew holds 0.5 for Spatie's
-crates beside the 0.4 the admin asks for, and the build fails with dozens of errors about types that look alike. Put it
-right once, and commit the lock file:
-
-```sh
-cargo update -p laravel-rust@0.5.0 --precise 0.4.0
-```
+The admin and this package are built on Laravel Rust 0.5, and **the lock file has to hold that one version of the
+framework.** Spatie's crates take any from 0.3 up, so there can be a second one in it for them, and the build then fails
+with dozens of errors about types that look alike. A new application gets one while 0.5 is the newest; the admin's
+README says under "Installing" when there are two, and the step that puts it right.
 
 Register the provider after the admin's own, naming the same user type:
 
@@ -645,6 +641,9 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   there is no worker, and every size is made inside the upload's request, after the file is stored and recorded:
   fine for looking at the screens on a laptop, wrong for a site. When that work fails there, the upload is answered
   as what it is, a file that is in the library, and the failure is a warning in the log.
+  From Laravel Rust 0.5 on a job may wait in the database twice: the framework sends a statement once more when the
+  connection was lost before its answer came, and the queue's insert is one. A size that is made twice and a file that
+  is removed twice are as made and as removed as once, and leave no failed job (`tests/queue.rs`).
 - **On MySQL and MariaDB the database is `utf8mb4`.** The library's own table names that character set, so a title,
   a text or a file's name with an emoji is kept there in any database. A table that keeps three bytes a character
   (`utf8mb3`: the application's own, or the queue's) refuses such a character: the upload or the save is then
