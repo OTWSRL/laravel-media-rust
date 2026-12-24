@@ -1,10 +1,11 @@
 //! Notes: the example's own screen, with a formatted text to put the library's pictures into,
 //! and the page of the site that shows a note.
 
+use laravel::db;
 use laravel::model::{create, update};
 use laravel::prelude::*;
 use laravel::view::Html;
-use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, Resource, Row, Values};
+use otwdesign_admin::{Action, Column, Field, Invalid, ListQuery, Listing, Resource, Row, Values, stored_as_written};
 
 use crate::models::Note;
 
@@ -73,27 +74,59 @@ impl Resource for Notes {
         ])))
     }
 
-    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
-        let note = create!(Note {
-            title: values["title"].clone(),
-            body: values["body"].clone(),
-        })
-        .await?;
+    /// The body is read back where it is written, as the admin asks of every resource with a
+    /// formatted text: a database may store less of it than it was handed, or other characters.
+    fn checks_what_it_stored(&self) -> bool {
+        true
+    }
 
-        Ok(Ok(note.id.to_string()))
+    async fn create(&self, _: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
+        db::transaction(async |tx| {
+            let note = create!(Note {
+                title: values["title"].clone(),
+                body: values["body"].clone(),
+            })
+            .await?;
+            if !stored_as_written(tx, "notes", "body", "id", note.id, &values["body"]).await? {
+                return Err(Invalid::not_as_written("body", "Body").into());
+            }
+
+            Ok(Ok(note.id.to_string()))
+        })
+        .await
     }
 
     async fn update(&self, _: &Request, id: &str, values: &Values) -> laravel::Result<Option<Result<(), Invalid>>> {
-        let Some(mut note) = note(id).await? else {
+        let Ok(id) = id.parse::<i64>() else {
             return Ok(None);
         };
-        update!(note {
-            title: values["title"].clone(),
-            body: values["body"].clone(),
-        })
-        .await?;
 
-        Ok(Some(Ok(())))
+        db::transaction(async |tx| {
+            let Some(mut note) = Note::query().filter(Note::id.eq(id)).lock_for_update().first().await? else {
+                return Ok(None);
+            };
+            // A body the row holds already is left out: written again, it would have to be read
+            // back again.
+            if values["body"] == note.body {
+                update!(note {
+                    title: values["title"].clone(),
+                })
+                .await?;
+
+                return Ok(Some(Ok(())));
+            }
+            update!(note {
+                title: values["title"].clone(),
+                body: values["body"].clone(),
+            })
+            .await?;
+            if !stored_as_written(tx, "notes", "body", "id", id, &values["body"]).await? {
+                return Err(Invalid::not_as_written("body", "Body").into());
+            }
+
+            Ok(Some(Ok(())))
+        })
+        .await
     }
 }
 
