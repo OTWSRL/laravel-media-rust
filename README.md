@@ -615,10 +615,11 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   `https://storage.example.com`, which is every owner's bucket there. A host of the files' own
   (`https://cdn.example.com`) is named as that site.
   Where the address is one a policy can't name (its host is an IPv6 address or has an underscore in it, its path
-  has a character that would end a source), the application starts all the same, and the log says so once, as a
-  warning with the admin's reason: `Media: the admin's pages can't be told where the library's pictures come
+  has a character that would end a source), or one that no longer fits beside the sites the application named
+  itself (one answer names 1,024 bytes of them), the application starts all the same, and the log says so once,
+  as a warning with the admin's reason: `Media: the admin's pages can't be told where the library's pictures come
   from`. Until the disk's public address (`AWS_URL`) is one that can be named, the library's pictures don't show
-  in the admin's pages.
+  in the admin's pages (`tests/address.rs`).
 
 What several copies cost, as Spatie's library works:
 
@@ -853,21 +854,39 @@ behind it, the address a cloud hands a machine its credentials at. So:
 
 The admin's content security policy lets pictures load from the application and from the sites it was told. The
 disk the environment names is told to it once, when the application starts (see above). A bucket an administrator
-saved is named by the library's own pages, each for its own answer: when the admin is about to answer with a whole
-document of one of the library's pages (the grid, the table, the upload screen, a file's own screen), or of another
-screen's form that shows the library's files, it asks the library where its pictures come from, and the library
-answers with the address of every saved bucket as the table has them at that moment. Nothing of it is kept in the
-process and nothing is read when the application starts: every copy names what the table says when it is asked, a
-place saved through one copy is named by the next document from any other, and an address no place has any more is
-named by no answer. The dashboard, another screen's list and the sign-in page name nothing of it, and their headers
-are as long as they were with no place at all.
+saved is named by the library's own pages, each for its own answer: whenever someone comes to one of the library's
+pages (the grid, the table, the upload screen, a file's own screen), or to another screen's form that shows the
+library's files, the admin asks the library where its pictures come from, and the library answers with the address
+of every saved bucket as the table has them at that moment. Nothing of it is kept in the process and nothing is
+read when the application starts: every copy names what the table says when it is asked, a place saved through one
+copy is named by the next document from any other, and an address no place has any more is named by no answer. The
+dashboard, another screen's list and the sign-in page name nothing of it, and their headers are as long as they
+were with no place at all. Someone who may open such a form and may not see the library is told nothing of the
+buckets there: the library is not asked for them (`tests/storage.rs`).
 
-- **What it costs**: the places are read once for a request, so a page that read them to show a file reads nothing
-  more, and a document of a library page that did not reads them for this: one query. A visit inside the open page
-  runs what it ran.
-- **A document that was loaded elsewhere** and then visits the library keeps the policy it was loaded with, and a
-  browser refuses the pictures of a bucket it does not name. The admin's own script then loads the page afresh,
-  once, and never under someone's hands (the admin's README, "Pictures from another site", says when).
+- **What it costs**: one query, the reading of the places, for each coming to such a page from elsewhere, by a
+  link inside the admin or as a document, also where no bucket is saved: nobody can say "none" without looking.
+  With a bucket saved, a coming inside the open page is answered with a load of the page as a document: three
+  queries, the admin's two and that one, with nothing of the page run, and then the document. The places are read
+  once for a request, so a document of a page that read them to show a file reads nothing more. A page that asks
+  for itself (its search, its paging, its links, the redirect after a save) runs what it ran: nobody is asked
+  (`tests/queries.rs`, on every database). What the document takes in place of a visit, in three browsers, is
+  measured in the admin's README ("Pictures from another site").
+- **A document that was loaded elsewhere** keeps the policy it was loaded with, and a browser refuses the pictures
+  of a bucket that policy does not name. So no page of the library is drawn in such a document: whoever comes to
+  the library from the dashboard, or from any other page of the admin, is given a whole document of it before
+  anything is drawn, and no page is drawn and then loaded again. The answer is the framework's own for "load this
+  address": `409`, with the address in `X-Inertia-Location`, which the admin's script follows. What waited to be
+  said, such as the word of a deletion made on the file's own screen, is on the document. Where no bucket is saved
+  such a coming is drawn inside the open page.
+- **The library asking for itself is drawn where it stands.** The admin knows it by the browser's word of where a
+  request comes from (`Referer`): this site's address, as the application was asked at it, with exactly the page's
+  path. So a proxy in front has to hand on the address the browser uses, as `tests/stack/nginx.conf` does with
+  `Host` and with forwarded headers from an address the copies believe; the lines under "A proxy in front" don't
+  do it by themselves. Where the application isn't told that address, a search, a page of the list and the
+  redirect after a save are documents as well, and nothing else changes: the two-copy test sends the library's
+  own search both ways. A page of the library that was open before the first bucket was saved goes on being drawn
+  in its old document while it is searched or paged, and shows no picture of that bucket until it is loaded again.
 - **A place is saved only when its address fits.** One answer names 1,024 bytes of picture sources at the most,
   the admin's own bound, so that the header fits what stands in front of the application. Before a bucket is saved
   or changed, the library asks the admin whether the address its files are served from fits beside every other
@@ -989,16 +1008,19 @@ the copy said `403`, `415` or sent them to sign in: in two runs of the two-copy 
 in seven of their refused uploads (368 of 3,243 in the first, 922 of 6,820 in the second), and 14 and 12 of the
 300 forms held back at the sign-in; on a machine busy with other work, 23 and 34 of the 300.
 
-**What a person sees when no place is free, through a proxy.** An upload from someone who may add files that
-finds no place among the uploads on their way is answered the same way: `429` at once, the body unread, the
-connection closed. Nothing waits for a body that will not be taken, so nothing of it can be made to pile up. Behind
-nginx the person's browser is then told `429`, or, when nginx lost that answer, nginx's own `502`. The admin's page
-treats the two alike, and a connection that was lost while the file was being sent as well: it keeps the line
-with its bar and sends the file again by itself, five more times over half a minute, and only then says that the
-site had no place. The two-copy test holds that: one author's 24 uploads of 10 MB at once, twenty connections
-kept up with such an upload each and four senders that keep whole uploads coming for 25 seconds are each answered
-`201`, `429`, or a `502` for which nginx's own log has a line, never an error of a copy's; an editor's uploads
-meanwhile, sent as the page sends them, are each taken within the page's six tries; and both copies go on.
+**What a person sees when no place is free, through a proxy.** An upload from someone who may add files that finds no
+place among the uploads on their way is answered the same way: `429` at once, the body unread, the connection closed.
+Nothing waits for a body that will not be taken, so nothing of it can be made to pile up. Behind nginx the person's
+browser is then told `429`, or, when nginx lost that answer, nginx's own `502`. After a `429` the admin's page keeps
+the line with its bar and sends the file again by itself, five more times over half a minute, and only then says that
+the site had no place. It takes a `502` for the same only while the file is still being sent. A `502` that comes once
+the whole file has gone, and a connection that was lost, may stand for a file that was taken: the page sends nothing
+again, and the line says to look whether the file is there (the admin's README measured how often that is). The
+two-copy test holds what the site does with them: one author's 24 uploads of 10 MB at once, twenty connections kept up
+with such an upload each and four senders that keep whole uploads coming for 25 seconds are each answered `201`,
+`429`, or a `502` for which nginx's own log has a line, never an error of a copy's; an editor's uploads meanwhile,
+sent as the page sends them, are each taken within the page's six tries (all 44 of two runs at the first, since one
+person has two of a copy's four places); and both copies go on.
 
 `tests/stack/nginx.conf` and `tests/stack/compose.yml` are a whole example of this, with two copies and a worker,
 and `./test-all.sh` runs them and attacks what they say. One thing to know of them: in the moment after a copy has
@@ -1009,13 +1031,22 @@ Within seconds the load balancer stops naming the copy.
 
 The admin's own two queries come first on every page: the signed-in user, and everything they hold.
 
-| Page | Queries |
+A page of the library costs what it shows. One that is come to from elsewhere, by a link inside the admin or as a
+document, costs one query more than one that asks for itself (its search, its paging, its links, the redirect after
+a save): the reading of the places an administrator saved, to name where their pictures come from.
+
+| Page | Asking for itself | Come to from elsewhere |
+| --- | --- | --- |
+| The library as a grid, a page of it, with either filter | 5 | 6 |
+| The library as a table | 6 | 7 |
+| Either of them with a search | 1 more | 1 more |
+| The upload screen | 2 | 3 |
+| A file's own screen | 5 | 6 |
+| Any of these, by a link inside the admin, once a bucket is saved | the same | 3, and then the document |
+| The chooser in the editor | 5, and 6 with a search | the same |
+
+| Request | Queries |
 | --- | --- |
-| The library as a grid, a page of it, with either filter, and the chooser in the editor | 5 |
-| The same with a search | 6 |
-| The library as a table | 6 |
-| The upload screen | 2 |
-| A file's own screen | 5 |
 | An upload | 12, and what the queue writes for each size |
 | A refused upload | 4 |
 | A save | 9, and 4 more when the title changed |
@@ -1044,13 +1075,15 @@ deletion, two for an upload.
 
 **The places an administrator saved are one query, and only where files are used.** A page of the library that
 shows a file kept in one of them reads them once, and so does a worker's job on such a file; an upload reads them
-once in any case, and so does a deletion of a file kept in one, to ask whether its keys can be read. A whole
-document of one of the library's pages, or of a form that shows the library's files, reads them once to name where
-the buckets' pictures come from, unless the page read them already: one query more than the same page by a visit
-inside the open page, where it shows no file of a saved place. A visit of a page that shows only files of the
-environment's disk reads none, and no other page of the admin or of the site reads any, by a visit or as a document
-(`tests/storage.rs` holds each). A change of the places holds every place and reads them again behind the hold:
-that is one query more for each change than before the hold was one for all.
+once in any case, and so does a deletion of a file kept in one, to ask whether its keys can be read. A coming from
+elsewhere to one of the library's pages, or to a form that shows the library's files for someone who may see the
+library, reads them once to name where the buckets' pictures come from, and a page that shows a file of a saved
+place then reads them no second time. So the document of a page with such a file on it runs the number under
+"Come to from elsewhere", and the same page asking for itself runs that number too. A page of the library that asks
+for itself and shows only files of the environment's disk reads none, and the Media Settings screen aside no other
+page of the admin or of the site reads any, however it is come to (`tests/storage.rs` holds each). A change of the
+places holds every place and reads them again behind the hold: that is one query more for each change than before
+the hold was one for all.
 
 **What a saved place costs each request that uses it.** A disk the environment names is built once and keeps its
 connection; a place of the screen's is built anew by each request and each job that uses it, from the row it read,
