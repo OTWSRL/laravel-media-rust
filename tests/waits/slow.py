@@ -11,9 +11,9 @@ What is asked:
   person arrive: another author's upload, an editor's library page, an editor's save and a
   stranger's sign-in page are each answered at once, the fourteen too, and the site holds one
   connection of its database in a transaction: the upload's. So are an editor's save of a new
-  title and an editor's deletion, which each hold Spatie's row of their file: by its key, since
+  title and an administrator's deletion, which each hold Spatie's row of their file: by its key, since
   a server that is asked to hold the rows of an owner may look at, and so wait for, the row the
-  upload on its way has written (MariaDB did). And so is an editor's deletion of sixty files,
+  upload on its way has written (MariaDB did). And so is an administrator's deletion of sixty files,
   most of the library: asked for many rows in one statement, MySQL and MariaDB read the whole
   table, so there each row is named by a statement of its own. Not asked on SQLite: with its
   rows there the library keeps no file in a bucket, and this test's site keeps its files in a
@@ -235,10 +235,14 @@ def written_but_not_kept(newest_item, newest_media):
 def nobody_waits_for_a_file_on_its_way(store):
     """One person's file of nine megabytes is on its way to the store, and the same person sends
     fourteen small changes. Nobody waits for the file: not the fourteen, not another author's
-    upload, not an editor's page, save, save of a new title or deletion, not a stranger's sign-in
+    upload, not an editor's page, save or save of a new title, not an administrator's deletion, not a stranger's sign-in
     page; and the site holds one connection of its database in a transaction."""
     scenario = "a file on its way"
     author, other, editor = (w.sign_in(f"{who}@example.test") for who in ("author", "author2", "editor"))
+    # The two deletions beside the upload are an administrator's, and the two saves the editor's:
+    # a copy lets one person have two changes on their way, and four of one person's at once
+    # would be told so when the machine is slow enough for them to meet.
+    boss = w.sign_in("admin@example.test")
     mark = uuid.uuid4().hex[:6]
     theirs = w.uploaded(editor, f"Editors {mark}.pdf")
     title = w.item(theirs)
@@ -262,11 +266,11 @@ def nobody_waits_for_a_file_on_its_way(store):
         "an editor's save of a file's title": (
             lambda: w.call(editor, "PUT", f"/admin/media/{renamed}/edit",
                            [("values[title]", f"Renamed {uuid.uuid4().hex[:6]}")], timeout=90), (302, 303)),
-        "an editor's deletion of a file": (
-            lambda: w.call(editor, "POST", "/admin/media/bulk",
+        "an administrator's deletion of a file": (
+            lambda: w.call(boss, "POST", "/admin/media/bulk",
                            [("action", "delete"), ("ids[]", gone[-1] if gone else doomed)], timeout=90), (302, 303)),
-        "an editor's deletion of sixty files": (
-            lambda: w.call(editor, "POST", "/admin/media/bulk",
+        "an administrator's deletion of sixty files": (
+            lambda: w.call(boss, "POST", "/admin/media/bulk",
                            [("action", "delete")] + [("ids[]", key) for key in crowds.pop(0)], timeout=90), (302, 303)),
     }
     alone = {what: timed(request) for what, (request, _) in honest.items()}
@@ -332,7 +336,7 @@ def nobody_waits_for_a_file_on_its_way(store):
     w.holds(scenario, "that deletion does not wait for the file", small.get("refused", (None, 9))[1] < 3,
             str(small.get("refused")))
     w.check(scenario, "the editor's file afterwards", w.item(theirs), title)
-    w.check(scenario, "the files the editor deleted, alone and beside the upload", (w.item(doomed), w.item(gone[-1])), (None, None))
+    w.check(scenario, "the files that were deleted, alone and beside the upload", (w.item(doomed), w.item(gone[-1])), (None, None))
     w.check(scenario, "what is left of the sixty files deleted beside the upload",
             w.sql(f"select count(*) from media_items where id in ({', '.join(str(key) for key in crowd)})"), "0")
     w.holds(scenario, "connections of the database the site holds while the file is on its way: the upload's, and at "
