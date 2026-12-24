@@ -290,7 +290,7 @@ def raw(method, path, headers, body=b"", chunks=None, port=8961, timeout=30):
     server may answer and close before it was sent everything."""
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
-        connection.putrequest(method, path, skip_accept_encoding=True)
+        connection.putrequest(method, path, skip_host="Host" in headers, skip_accept_encoding=True)
         for key, value in headers.items():
             connection.putheader(key, value)
         if chunks is not None:
@@ -1233,6 +1233,11 @@ def the_copies_know_who_a_visitor_is():
         check(scenario, "how often a copy said at start whom it believes", len(said), 1)
         named = re.findall(r"(?:\d{1,3}\.){3}\d{1,3}(?:/\d+)?|\*|::", said[0].split("visitor is", 1)[-1]) if said else []
         check(scenario, "whom a copy believes", named, [BALANCER])
+    # A copy answers to the site's own name alone: the load balancer has to hand on the one the
+    # visitor's browser used, and not ask for the site by the name it knows the copies by.
+    port = int(COPIES[0].rsplit(":", 1)[1])
+    for name, wanted in (("127.0.0.1:8961", 200), ("web", 400)):
+        check(scenario, f"a page asked of a copy as {name}", raw("GET", "/admin/login", {"Host": name}, port=port)[0], wanted)
     form = "email=visitor%40example.test&password=wrong-on-purpose"
 
     # From this machine, through the load balancer, saying to be someone else on the way.

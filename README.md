@@ -882,12 +882,13 @@ buckets there: the library is not asked for them (`tests/storage.rs`).
   bytes, since it goes back in a header: that page shows no picture of the bucket until it is loaded again.
 - **The library asking for itself is drawn where it stands.** The admin knows it by the browser's word of where a
   request comes from (`Referer`): this site's address, as the application was asked at it, with exactly the page's
-  path. So a proxy in front has to hand on the address the browser uses, as `tests/stack/nginx.conf` does with
-  `Host` and with forwarded headers from an address the copies believe; the lines under "A proxy in front" don't
-  do it by themselves. Where the application isn't told that address, a search, a page of the list and the
-  redirect after a save are documents as well, and nothing else changes: the two-copy test sends the library's
-  own search both ways. A page of the library that was open before the first bucket was saved goes on being drawn
-  in its old document while it is searched or paged, and shows no picture of that bucket until it is loaded again.
+  path. So a proxy in front has to hand on the address the browser uses, its scheme too, as
+  `tests/stack/nginx.conf` does with `Host` and with forwarded headers from an address the copies believe. Where
+  the application isn't told that address (it stands behind a front that speaks `https` to the browser and doesn't
+  say so, for one), a search, a page of the list and the redirect after a save are documents as well, and nothing
+  else changes: the two-copy test sends the library's own search both ways. A page of the library that was open
+  before the first bucket was saved goes on being drawn in its old document while it is searched or paged, and
+  shows no picture of that bucket until it is loaded again.
 - **A place is saved only when its address fits.** One answer names 1,024 bytes of picture sources at the most,
   the admin's own bound, so that the header fits what stands in front of the application. Before a bucket is saved
   or changed, the library asks the admin whether the address its files are served from fits beside every other
@@ -989,7 +990,12 @@ location ~ ^/admin/[^/]+/upload$ {
 }
 ```
 
-It is the block the admin's README teaches, and `./test-all.sh` checks that the two and
+These are the lines about bodies. The proxy also hands on the address the browser uses, with
+`proxy_set_header Host $http_host;`, and who the visitor is, as `tests/stack/nginx.conf` does. Without the first,
+nginx asks for the site as `web`, and an application in production answers every such request `400`: the framework
+takes the host of `APP_URL` alone.
+
+The block is the one the admin's README teaches, and `./test-all.sh` checks that the two and
 `tests/stack/nginx.conf` say the same in these lines. The two-copy test then attacks it: three hundred strangers'
 forms with a file of 60 kB each, held back at the sign-in all at once, leave nothing in the proxy's temporary
 folder nor in a copy's (the folder's kilobytes are asked of its file system, which counts a file nginx has taken
