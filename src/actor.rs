@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::future::BoxFuture;
 use laravel::db::{self, Transaction};
 use laravel::prelude::Request;
 use otwdesign_admin::{Access, AdminUser};
+use tokio::sync::oneshot;
 
 use crate::capability::{DELETE_OTHERS_MEDIA, EDIT_OTHERS_MEDIA, UPLOAD_FILES};
 
@@ -179,7 +181,7 @@ impl OnTheirWay {
 
 /// One change of one person on its way: taken at the door ([`turn`]), and given back when it
 /// is dropped, however the change ends: done, refused, failed, or cut because its request was.
-/// A change that runs on as a task of its own ([`to_the_end`]) takes it along.
+/// A change that runs on as work of its own ([`to_the_end`]) takes it along.
 #[derive(Debug)]
 pub(crate) struct Turn {
     among: Arc<Mutex<BTreeMap<i64, usize>>>,
@@ -228,16 +230,23 @@ enum Ended {
     /// (`innodb_lock_wait_timeout`), PostgreSQL's 55P03 (`lock_timeout`), SQLite's busy and
     /// locked. Run again, the change would wait as long again, with a connection each time.
     AfterItsWait,
+    /// It ran a statement for as long as it lets one run, and ended it: PostgreSQL's 57014
+    /// (`statement_timeout`), MariaDB's 1969 (`max_statement_time`), and MySQL's 3024
+    /// (`max_execution_time`, which ends a reading that waits to hold a row). The statement may
+    /// have waited for a row someone else holds, or the database was slow: it doesn't say
+    /// which. Run again, it would take as long again.
+    OutOfTime,
 }
 
-/// What the database said when it ended a change, when it said one of the two things above.
+/// What the database said when it ended a change, when it said one of the things above.
 ///
 /// Read from the database's own error by its numbers: MySQL's and MariaDB's 1213 and
 /// PostgreSQL's 40P01 for a deadlock, 40001 and MariaDB's 1020 for a serialization failure;
-/// 1205, 55P03 and SQLite's two for a wait that ended. The framework knows them when they are
-/// the error itself. A statement that Spatie's library sent comes back inside Spatie's own
-/// error, so the causes are looked through here. A change that has committed is never run
-/// again, whatever went wrong after it: it would be made twice.
+/// 1205, 55P03 and SQLite's two for a wait that ended; 57014, 1969 and 3024 for a statement that
+/// took too long. The framework knows some of them when they are the error itself. A statement
+/// that Spatie's library sent comes back inside Spatie's own error, so the causes are looked
+/// through here. A change that has committed is never run again, whatever went wrong after it:
+/// it would be made twice.
 fn ended(error: &laravel::Error) -> Option<Ended> {
     if error.downcast_ref::<db::AfterCommitError>().is_some() {
         return None;
@@ -246,34 +255,67 @@ fn ended(error: &laravel::Error) -> Option<Ended> {
         let Some(db::DatabaseError::Database(said)) = cause.downcast_ref::<db::DatabaseError>() else {
             return None;
         };
-        if matches!(said.kind, db::ErrorKind::Deadlock | db::ErrorKind::SerializationFailure)
-            || said.mysql_errno == Some(1020)
-        {
-            return Some(Ended::ToBeRunAgain);
-        }
-        let waited = said.mysql_errno == Some(1205)
-            || said.code.as_deref() == Some("55P03")
-            || matches!(said.kind, db::ErrorKind::Busy | db::ErrorKind::Locked);
 
-        waited.then_some(Ended::AfterItsWait)
+        match (said.kind, said.mysql_errno, said.code.as_deref()) {
+            (db::ErrorKind::Deadlock | db::ErrorKind::SerializationFailure, _, _) | (_, Some(1020), _) => {
+                Some(Ended::ToBeRunAgain)
+            }
+            (db::ErrorKind::Busy | db::ErrorKind::Locked, _, _) | (_, Some(1205), _) | (_, _, Some("55P03")) => {
+                Some(Ended::AfterItsWait)
+            }
+            (_, Some(1969 | 3024), _) | (_, _, Some("57014")) => Some(Ended::OutOfTime),
+            _ => None,
+        }
     })
 }
 
+/// Why a change ended with nothing changed, at no fault of what was sent: the same change, sent
+/// again a moment later, may go through. The person is told so in the form their address
+/// answers a refusal, and is never shown the error page for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotNow {
+    /// The database waited for a row someone else holds for as long as it waits, or ended the
+    /// change to break a deadlock at every one of its tries.
+    BeingChanged,
+    /// The database did not finish it in the time it gives a statement.
+    OutOfTime,
+    /// The copy is stopping, and the change could not be begun: see [`to_the_end`].
+    Stopping,
+}
+
+impl NotNow {
+    /// What a person is told: `nothing`, such as "Nothing was saved", then why, then to try
+    /// again. `being_changed` is said of what someone else holds, such as "this file is".
+    pub(crate) fn said(self, nothing: &str, being_changed: &str) -> String {
+        match self {
+            Self::BeingChanged => {
+                format!("{nothing}: {being_changed} being changed by someone else just now. Try again in a moment.")
+            }
+            Self::OutOfTime => format!("{nothing}: the database did not finish it in time. Try again in a moment."),
+            Self::Stopping => {
+                format!("{nothing}: the site was being stopped or restarted just then. Try again in a moment.")
+            }
+        }
+    }
+}
+
 /// Whether a change ended with nothing changed because the database would not go on with it at
-/// this moment: it waited for a row someone else holds for as long as it waits, or it ended
-/// the change to break a deadlock at every one of its tries. The person is told to try again,
-/// in the form their address answers a refusal, and is never shown the error page for it.
-pub(crate) fn not_now(error: &laravel::Error) -> bool {
-    ended(error).is_some()
+/// this moment, and why.
+pub(crate) fn not_now(error: &laravel::Error) -> Option<NotNow> {
+    ended(error).map(|ended| match ended {
+        Ended::ToBeRunAgain | Ended::AfterItsWait => NotNow::BeingChanged,
+        Ended::OutOfTime => NotNow::OutOfTime,
+    })
 }
 
 /// Runs a change in a transaction of its own, and runs it again from the start when the
 /// database ends it to break a deadlock or for a serialization failure. Tried again, it reads
 /// everything that decides it again: the items, and who is asking.
 ///
-/// A wait for a row that the database itself ended is not run again. The database waited as
-/// long as whoever runs it lets it wait, and a second try would wait as long again with one of
-/// the copy's connections: the change ends with that answer at once ([`not_now`]).
+/// A wait for a row that the database itself ended is not run again, nor is a statement that
+/// ran out of the time the database gives one. The database waited as long as whoever runs it
+/// lets it wait, and a second try would take as long again with one of the copy's connections:
+/// the change ends with that answer at once ([`not_now`]).
 ///
 /// A change holds the rows of the files it changes and Spatie's rows for them, in that order,
 /// and nothing else. Two changes of the same files therefore wait for each other and don't
@@ -304,23 +346,87 @@ where
     db::transaction(async |transaction| Box::pin(change(transaction)).await).await
 }
 
-/// Runs a change to its end, whatever becomes of the request that asked for it.
+/// A change that is to be run once, by whoever takes it out.
+type Waiting<T> = Arc<Mutex<Option<BoxFuture<'static, laravel::Result<T>>>>>;
+
+fn taken<T>(waiting: &Waiting<T>) -> Option<BoxFuture<'static, laravel::Result<T>>> {
+    waiting.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// What the framework is given to run, which takes the change out and runs it, and where the
+/// change's answer arrives. Given up before it ran, it leaves the change where it was.
+fn handed_over<T: Send + 'static>(
+    waiting: &Waiting<T>,
+) -> (
+    BoxFuture<'static, laravel::Result<()>>,
+    oneshot::Receiver<laravel::Result<T>>,
+) {
+    let (answers, answer) = oneshot::channel();
+    let waiting = Arc::clone(waiting);
+    let run = async move {
+        if let Some(change) = taken(&waiting) {
+            // Nobody listens when the sender has gone: the change is made all the same.
+            let _ = answers.send(change.await);
+        }
+
+        Ok(())
+    };
+
+    (Box::pin(run), answer)
+}
+
+/// Runs a change to its end, whatever becomes of the request that asked for it, and of the copy
+/// it runs in when that is told to stop.
 ///
-/// The framework stops a handler at its next wait once its client has gone. A change runs as a
-/// task of its own, with the line it leaves in the log, and the handler waits for the task: a
+/// The framework stops a handler at its next wait once its client has gone. A change runs as
+/// work of its own, with the line it leaves in the log, and the handler waits for its answer: a
 /// client that hangs up takes the wait away and nothing else. So an upload that was read whole
 /// is stored and recorded, or neither.
-pub(crate) async fn to_the_end<T, F>(change: F) -> laravel::Result<T>
+///
+/// The framework's graceful stop waits for the requests on their way and for its background
+/// work, and for no task of anyone's own: so a change is background work. From the moment a stop
+/// begins the framework takes no more of that, while a request that is on its way runs on: an
+/// upload whose last bytes arrive then is still to be stored. What the framework takes until its
+/// deadline is work that follows a commit. So the change is then the work of a transaction that
+/// does nothing else: a begin and a commit, and only while the copy is stopping.
+///
+/// `not_begun` is what the request is answered when that transaction can't be had, as when the
+/// database is away: nothing of the change was begun, and nothing of it will be. At the stop's
+/// deadline (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds unless set) a change is cut where it is,
+/// as a kill cuts it.
+pub(crate) async fn to_the_end<T, F>(
+    change: F,
+    not_begun: impl FnOnce(NotNow) -> laravel::Result<T>,
+) -> laravel::Result<T>
 where
     F: Future<Output = laravel::Result<T>> + Send + 'static,
     T: Send + 'static,
 {
-    match laravel::task::spawn(change).await {
-        Ok(done) => done,
-        Err(stopped) => Err(laravel::Error::msg(format!(
-            "a change to the library stopped before its end: {stopped}"
-        ))),
+    let waiting: Waiting<T> = Arc::new(Mutex::new(Some(Box::pin(change))));
+    let (run, answer) = handed_over(&waiting);
+    let (answer, why) = match laravel::task::background(run) {
+        Ok(()) => (answer.await.ok(), None),
+        Err(_) => {
+            let (run, mut answer) = handed_over(&waiting);
+            let followed = db::transaction(async move |_| db::after_commit(move || run).await).await;
+
+            (answer.try_recv().ok(), followed.err())
+        }
+    };
+    if let Some(answer) = answer {
+        return answer;
     }
+    let why = why.map_or_else(|| "it was cut".to_owned(), |why| why.to_string());
+    // Still where it was put: nobody ran any of it, and taken out now nobody will.
+    if taken(&waiting).is_some() {
+        tracing::warn!(reason = %why, "Media: a change was not begun, since the copy is stopping, and nothing was changed");
+
+        return not_begun(NotNow::Stopping);
+    }
+
+    Err(laravel::Error::msg(format!(
+        "a change to the library stopped before its end: {why}"
+    )))
 }
 
 #[cfg(test)]
@@ -358,7 +464,7 @@ mod tests {
             laravel::Error::msg("anything"),
         ] {
             assert_eq!(ended(&answer), None, "{answer}");
-            assert!(!not_now(&answer), "{answer}");
+            assert_eq!(not_now(&answer), None, "{answer}");
         }
     }
 }

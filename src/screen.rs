@@ -16,7 +16,7 @@ use otwdesign_admin::{
 };
 use spatie_medialibrary::{Media, MediaLibrary, MediaRecord, ModelRef};
 
-use crate::actor::{self, Actor, Rights};
+use crate::actor::{self, Actor, NotNow, Rights};
 use crate::capability::{MANAGE_MEDIA_SETTINGS, UPLOAD_FILES};
 use crate::config::MediaConfig;
 use crate::intake::{self, Limits, Taken};
@@ -397,13 +397,15 @@ fn refused_by_the_store(error: &laravel::Error) -> bool {
     )
 }
 
-/// What a person is told whose save, or whose deletion, met a row that someone else held for
-/// longer than the database waits: nothing was changed, and the same change sent again goes
-/// through once the other has ended.
-const SAVE_NOT_NOW: &str =
-    "Nothing was saved: this file is being changed by someone else just now. Try again in a moment.";
-const DELETION_NOT_NOW: &str = "Nothing was deleted: one of these files is being changed by someone else just now. Try \
-                                again in a moment.";
+/// What a person is told whose save ended with nothing changed, at no fault of what they sent.
+fn save_not_now(why: NotNow) -> Invalid {
+    Invalid::form(why.said("Nothing was saved", "this file is"))
+}
+
+/// The same of a deletion.
+fn deletion_not_now(why: NotNow) -> Notice {
+    Notice::error(why.said("Nothing was deleted", "one of these files is"))
+}
 
 /// What a person is told when the site's database can't keep a character they sent.
 const NOT_KEPT_BY_THE_DATABASE: &str = "The site's database can't keep a character in this text, such as an emoji: \
@@ -787,7 +789,7 @@ impl<U: AdminUser> Resource for Library<U> {
         // takes the place with it, so the file it still holds is still counted.
         let place = UploadPlace::of(request);
 
-        actor::to_the_end(async move {
+        let upload = async move {
             let _place = place;
             let _turn = turn;
             let library = laravel::resolve::<MediaLibrary>().await?;
@@ -855,8 +857,9 @@ impl<U: AdminUser> Resource for Library<U> {
                 .cell(TITLE, &item.title)
                 .cell("name", &item.file_name)
                 .attachment(file)))
-        })
-        .await
+        };
+
+        actor::to_the_end(upload, |_| Err(NotStored.into())).await
     }
 
     async fn fields(&self, _: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {
@@ -976,35 +979,39 @@ impl<U: AdminUser> Resource for Library<U> {
         // holds that row, and a row is held by its key.
         let media = opened.media;
 
-        actor::to_the_end(async move {
+        let save = async move {
             let _turn = turn;
             let saved = match actor::change(async |_| save::<U>(id, media, &arrived, &values).await).await {
                 Ok(saved) => saved,
                 Err(error) if a_character_the_database_cant_keep(&error) => {
                     return Ok(Some(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE))));
                 }
-                // The database waited for the file's row as long as it waits, or ended the
-                // save to break a deadlock each time it was tried: nothing was saved, and the
-                // form comes back with what was typed and with words to try again.
-                Err(error) if actor::not_now(&error) => {
-                    tracing::warn!(
-                        actor = %arrived.id,
-                        item = %id,
-                        reason = %error,
-                        "Media: a save was ended by the database, which would not wait longer for a row, and nothing was saved"
-                    );
+                // The database waited for the file's row as long as it waits, ran out of the
+                // time it gives a statement, or ended the save to break a deadlock each time it
+                // was tried: nothing was saved, and the form comes back with what was typed and
+                // with words to try again.
+                Err(error) => match actor::not_now(&error) {
+                    Some(why) => {
+                        tracing::warn!(
+                            actor = %arrived.id,
+                            item = %id,
+                            reason = %error,
+                            "Media: a save was ended by the database, which would not wait longer, and nothing was saved"
+                        );
 
-                    return Ok(Some(Err(Invalid::form(SAVE_NOT_NOW))));
-                }
-                Err(error) => return Err(error),
+                        return Ok(Some(Err(save_not_now(why))));
+                    }
+                    None => return Err(error),
+                },
             };
             if let Some(actor) = saved {
                 tracing::info!(actor = %actor, item = %id, "Media: a file's details were saved");
             }
 
             Ok(saved.map(|_| Ok(())))
-        })
-        .await
+        };
+
+        actor::to_the_end(save, |why| Ok(Some(Err(save_not_now(why))))).await
     }
 
     async fn bulk(&self, request: &Request, action: &str, ids: &[String]) -> laravel::Result<Notice> {
@@ -1023,7 +1030,7 @@ impl<U: AdminUser> Resource for Library<U> {
             return Ok(Notice::error(actor::ANOTHER_CHANGE));
         };
 
-        actor::to_the_end(async move {
+        let deletion = async move {
             let _turn = turn;
             // What the transaction took away, kept beside its answer: see below.
             let taken = Arc::new(Mutex::new(Deleted::default()));
@@ -1060,23 +1067,24 @@ impl<U: AdminUser> Resource for Library<U> {
                             ));
                         }
                     }
-                    // The database waited for a file's row as long as it waits, or ended the
-                    // deletion to break a deadlock each time it was tried: nothing was
-                    // deleted, and the person is told to try again.
-                    Err(error) if actor::not_now(&error) => {
-                        tracing::warn!(
-                            actor = %arrived.id,
-                            items = ?ids,
-                            reason = %error,
-                            "Media: a deletion was ended by the database, which would not wait longer for a row, and nothing was deleted"
-                        );
+                    Err(error) => {
+                        // The database waited for a file's row as long as it waits, ran out of
+                        // the time it gives a statement, or ended the deletion to break a
+                        // deadlock each time it was tried: nothing was deleted, and the person
+                        // is told to try again.
+                        if let Some(why) = actor::not_now(&error) {
+                            tracing::warn!(
+                                actor = %arrived.id,
+                                items = ?ids,
+                                reason = %error,
+                                "Media: a deletion was ended by the database, which would not wait longer, and nothing was deleted"
+                            );
 
-                        return Ok(Notice::error(DELETION_NOT_NOW));
-                    }
-                    // A file's place can't be used at this moment: nothing was deleted, on
-                    // any queue, and the person is told who can look.
-                    Err(error) => match error.downcast_ref::<StorageCantBeUsed>() {
-                        Some(StorageCantBeUsed(storage, why)) => {
+                            return Ok(deletion_not_now(why));
+                        }
+                        // A file's place can't be used at this moment: nothing was deleted, on
+                        // any queue, and the person is told who can look.
+                        if let Some(StorageCantBeUsed(storage, why)) = error.downcast_ref() {
                             return Ok(Notice::error(
                                 not_now(&arrived, Some(*storage), *why, "Nothing was deleted.").await?,
                             ));
@@ -1159,8 +1167,9 @@ impl<U: AdminUser> Resource for Library<U> {
                 1 => Notice::success(format!("Media file permanently deleted.{left_there}")),
                 count => Notice::success(format!("{count} media files permanently deleted.{left_there}")),
             })
-        })
-        .await
+        };
+
+        actor::to_the_end(deletion, |why| Ok(deletion_not_now(why))).await
     }
 }
 

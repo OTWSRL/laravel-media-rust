@@ -21,6 +21,7 @@ use futures_util::StreamExt;
 use laravel::http::client;
 use laravel::time::ToSpan;
 
+use crate::actor::{self, NotNow};
 use crate::place::{self, Bucket, Keys};
 use crate::reach::{self, Refused, Rules};
 
@@ -62,6 +63,8 @@ pub(crate) enum Failed {
     Delete,
     /// It took too long.
     TooLong,
+    /// It was not begun: see [`actor::to_the_end`](crate::actor::to_the_end).
+    NotBegun(NotNow),
 }
 
 impl Failed {
@@ -105,6 +108,7 @@ impl Failed {
             Self::TooLong => "The connection test took too long and was stopped. Check the address, and that the \
                               service answers."
                 .to_owned(),
+            Self::NotBegun(why) => why.said("The connection test did not start", "the storages are"),
         }
     }
 }
@@ -299,16 +303,16 @@ async fn steps(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Result<Proven, Fa
 }
 
 /// Tests `bucket` with `keys`: see the module's own words. It runs to its end whatever becomes
-/// of the request that asked, so that the file it wrote is removed.
+/// of the request that asked, and of the copy when that is told to stop, so that the file it
+/// wrote is removed.
 pub(crate) async fn test(bucket: Bucket, keys: Keys) -> laravel::Result<Result<Proven, Failed>> {
-    let tested = laravel::task::spawn(async move {
+    let test = async move {
         let rules = Rules::of_application();
 
-        steps(&bucket, &keys, &rules).await
-    })
-    .await;
+        Ok(steps(&bucket, &keys, &rules).await)
+    };
 
-    tested.map_err(|stopped| laravel::Error::msg(format!("a storage's connection test stopped: {stopped}")))
+    actor::to_the_end(test, |why| Ok(Err(Failed::NotBegun(why)))).await
 }
 
 #[cfg(test)]
@@ -338,6 +342,7 @@ mod tests {
             Failed::PublicRead,
             Failed::Delete,
             Failed::TooLong,
+            Failed::NotBegun(NotNow::Stopping),
         ];
         let said: std::collections::BTreeSet<String> = all.iter().map(|failed| failed.said()).collect();
 

@@ -22,3 +22,6 @@
 
 # The test of how deep a deletion goes runs the application in a folder of its own.
 /tests/waits/.run-depth
+
+# The test of copies that are told to stop runs the application in a folder of its own.
+/tests/waits/.run-stops

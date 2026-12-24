@@ -36,6 +36,9 @@ What is asked:
 - The database goes away while a file is on its way: every connection of the site's is ended and
   none is let in. Neither Spatie's library nor this one can then ask whether a record was kept,
   and the file is removed all the same, by the one path that was noted for the upload.
+- The store takes a file, its answers are lost, and it lets nothing be removed at that moment. The
+  upload is answered 503, and the file's removal is queued: once the store answers again and a
+  worker runs, the file is gone. With the queue's table away as well, the log says which file is left.
 
 The proxy hands on 64 megabytes in all and then nothing: the test's store keeps its files in
 memory. The store's key and secret come in MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET and
@@ -73,10 +76,13 @@ CHANGES = ["a role without the right", "the right unticked from their role", "de
 
 class SlowStore:
     """A proxy in front of the store, on a thread of its own: what a sender sends goes on at
-    `RATE` for each connection, answers come back as fast as they come."""
+    `RATE` for each connection, answers come back as fast as they come. While `loses_answers`,
+    what the store answers a file that was written is lost, and while `keeps_all` no removal
+    reaches the store: either ends the connection, as a network that fails does."""
 
     def __init__(self):
         self.passed = 0
+        self.loses_answers, self.keeps_all = False, False
         self.loop = asyncio.new_event_loop()
         self.ready = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -90,13 +96,20 @@ class SlowStore:
         self.ready.set()
         self.loop.run_forever()
 
-    async def pump(self, reader, writer, slow):
+    async def pump(self, reader, writer, slow, asked):
         try:
             while True:
                 data = await reader.read(16384)
                 if not data:
                     break
+                if not slow and self.loses_answers and asked.get("last") == b"PUT" and b" 100 " not in data[:16]:
+                    break
                 if slow:
+                    kind = data.split(b" ", 1)[0]
+                    if kind in (b"PUT", b"GET", b"HEAD", b"POST", b"DELETE"):
+                        asked["last"] = kind
+                    if kind == b"DELETE" and self.keeps_all:
+                        break
                     if self.passed + len(data) > MOST:
                         break
                     self.passed += len(data)
@@ -118,7 +131,8 @@ class SlowStore:
         except OSError:
             back.close()
             return
-        await asyncio.gather(self.pump(sender, to_store, True), self.pump(store, back, False))
+        asked = {}
+        await asyncio.gather(self.pump(sender, to_store, True, asked), self.pump(store, back, False, asked))
 
     def until_passed(self, since, least, seconds=90):
         """Waits until the proxy has handed on `least` bytes more than `since`."""
@@ -172,6 +186,27 @@ def objects(named=""):
     if done.returncode != 0:
         raise RuntimeError("the store didn't list this run's folder")
     return sum(1 for line in done.stdout.splitlines() if line.strip() and named in line)
+
+
+def unfinished():
+    """The uploads that were begun in this run's folder of the bucket and never finished, by the
+    path each was to have. This store lists them for a whole bucket, and for a folder says none."""
+    done = subprocess.run(
+        ["docker", "exec", "media-tests-minio-1", "sh", "-c",
+         'export MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000"; '
+         'mc ls --recursive --incomplete store/media-tests/'], capture_output=True, text=True, timeout=60)
+    if done.returncode != 0:
+        raise RuntimeError("the store didn't list its unfinished uploads")
+    paths = [line.split()[-1] for line in done.stdout.splitlines() if line.strip()]
+    return [path for path in paths if path.startswith(FOLDER_OF_THE_BUCKET + "/")]
+
+
+def without_unfinished(paths):
+    """Removes unfinished uploads from the store, each by its own path."""
+    for path in paths:
+        subprocess.run(["docker", "exec", "media-tests-minio-1", "sh", "-c",
+                        'export MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000"; '
+                        'mc rm --quiet --incomplete --recursive --force "store/media-tests/$1"', "sh", path], capture_output=True, timeout=60)
 
 
 def pdf(megabytes):
@@ -590,6 +625,49 @@ def the_database_goes_away_while_a_file_is_on_its_way_and_the_file_is_not_left(s
           f"the upload was answered {status}; files left in the bucket: {left}.")
 
 
+def a_file_the_store_does_not_let_go_of_is_removed_when_it_answers_again(store):
+    """The store takes a file and its answers are lost: Spatie's library fails, with no record.
+    The library removes the file by the path it noted, and the store lets nothing be removed at
+    that moment. The removal is then queued, on the queue Spatie's own removals wait on: once the
+    store answers again and a worker runs, the file is gone. And with the queue's table away at
+    that moment too, nothing can take the removal, and the log names the file that is left."""
+    author = w.sign_in("author@example.test")
+    log = os.path.join(w.FOLDER, "site.log")
+    for queue in (True, False):
+        scenario = "a file the store does not let go of" + ("" if queue else ", and a queue that takes nothing")
+        w.sql("delete from jobs")
+        before, records, said = objects(), int(w.sql("select count(*) from media")), os.path.getsize(log)
+        store.loses_answers = store.keeps_all = True
+        if not queue:
+            w.sql("alter table jobs rename to jobs_away")
+        try:
+            answer = w.upload(author, f"Kept back {uuid.uuid4().hex[:6]}.pdf", w.PDF, timeout=300)
+        finally:
+            store.loses_answers = store.keeps_all = False
+            if not queue:
+                w.sql("alter table jobs_away rename to jobs")
+        w.check(scenario, "the upload's answer", answer.status, 503)
+        w.check(scenario, "records and files it left at first",
+                (int(w.sql("select count(*) from media")) - records, objects() - before), (0, 1))
+        waiting = w.sql("select queue from jobs")
+        w.check(scenario, "the queue its removal waits on", waiting, "media" if queue else "")
+        rest = subprocess.Popen([w.SITE, "queue:work", "--sleep=0", "--queue=media,default,media-sizes", "--stop-when-empty"],
+                                cwd=w.FOLDER, env=environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        rest.wait(timeout=600)
+        left = objects() - before
+        w.check(scenario, "files left once the store answers and a worker has run", left, 0 if queue else 1)
+        w.check(scenario, "jobs left, and jobs that failed",
+                (w.sql("select count(*) from jobs"), w.sql("select count(*) from failed_jobs")), ("0", "0"))
+        with open(log) as lines:
+            lines.seek(said)
+            lines = [line for line in lines if "a file could not be stored, and what was written of it" in line]
+        w.holds(scenario, "the log says it once, with the file's path, and an error only when nothing will remove it",
+                len(lines) == 1 and "path=" in lines[0] and ("ERROR" in lines[0]) != queue
+                and ("its removal is queued" in lines[0]) == queue, str(lines)[:300])
+        print(f"{scenario[0].upper()}{scenario[1:]} on {w.SERVER}: the upload was answered {answer.status}; files left once the "
+              f"store answered again and a worker had run: {left}.")
+
+
 def an_upload_whose_sender_hangs_up_is_stored_and_recorded_or_neither(store):
     """An upload is sent whole, and its sender hangs up: at once, and a third of a second, one
     second and two and a half seconds into the three its file is on its way. Whatever the
@@ -701,6 +779,7 @@ def main():
             nobody_waits_for_a_file_on_its_way(store)
             an_upload_asks_who_is_sending_when_its_file_is_written(store, admin)
             an_upload_whose_sender_hangs_up_is_stored_and_recorded_or_neither(store)
+            a_file_the_store_does_not_let_go_of_is_removed_when_it_answers_again(store)
         # MySQL has no limit of its own on a transaction that is idle.
         if w.SERVER in ("postgres", "mariadb"):
             a_session_the_database_ends_while_a_file_is_on_its_way_leaves_nothing(store)
@@ -724,4 +803,5 @@ def main():
           f"left nothing where it was refused or ended.")
 
 
-main()
+if __name__ == "__main__":
+    main()

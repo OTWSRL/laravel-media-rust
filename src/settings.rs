@@ -27,7 +27,7 @@ use otwdesign_admin::{
 };
 use spatie_medialibrary::MediaLibrary;
 
-use crate::actor::{self, Actor, Turn};
+use crate::actor::{self, Actor, NotNow, Turn};
 use crate::capability::MANAGE_MEDIA_SETTINGS;
 use crate::place::{self, AMAZON, BUCKET, Bucket, DISK, Keys, NewFiles, OTHER, Place, Places, places};
 use crate::proof;
@@ -86,20 +86,23 @@ const AT_THE_SAME_MOMENT: &str = "Nothing was saved: another change to the stora
 
 const NO_LONGER_THERE: &str = "That storage is no longer there.";
 
-/// What a change of the storages is told when the database would not go on with it at this
-/// moment: it waited for the rows another change holds for as long as it waits, or ended the
-/// change to break a deadlock each time it was tried.
-const NOT_NOW: &str = "Nothing was changed: the storages are being changed by someone else just now. Try again in a \
-                       moment.";
+/// What a change of the storages is told that ended with nothing changed, at no fault of what
+/// was sent.
+fn not_now(why: NotNow) -> String {
+    why.said("Nothing was changed", "the storages are")
+}
 
-/// Says in the log that a change of the storages was ended by the database, and by whom it was sent.
-fn ended_by_the_database(actor: i64, error: &laravel::Error) {
+/// The same, when that is why the database ended a change of `actor`'s, which the log then says.
+fn ended_by_the_database(actor: i64, error: &laravel::Error) -> Option<String> {
+    let why = actor::not_now(error)?;
     tracing::warn!(
         actor = %actor,
         reason = %error,
-        "Media: a change of the storages was ended by the database, which would not wait longer for a row, and \
-         nothing was changed"
+        "Media: a change of the storages was ended by the database, which would not wait longer, and nothing was \
+         changed"
     );
+
+    Some(not_now(why))
 }
 
 /// The key of the row that says, where the site's database is SQLite, why no bucket is added
@@ -464,16 +467,21 @@ async fn store_new_files_in(held: &Places, chosen: Option<i64>) -> laravel::Resu
 }
 
 /// Whether a small file can be written to this server's disk and removed again at this moment.
-async fn this_servers_disk_takes_a_file() -> bool {
+/// It runs to its end whatever becomes of the request that asked, so that the file is removed.
+async fn this_servers_disk_takes_a_file() -> laravel::Result<bool> {
     let Ok(disk) = laravel::storage::disk(place::THIS_SERVER) else {
-        return false;
+        return Ok(false);
     };
     let file = format!("storage-test-{}.txt", laravel::str::random(32).to_lowercase());
-    let written = disk.put(&file, "a test of this server's disk").await.is_ok();
-    // Tried whatever became of the write: a write that failed halfway may have left the file.
-    let removed = disk.delete(&file).await.is_ok();
+    let trial = async move {
+        let written = disk.put(&file, "a test of this server's disk").await.is_ok();
+        // Tried whatever became of the write: a write that failed halfway may have left the file.
+        let removed = disk.delete(&file).await.is_ok();
 
-    written && removed
+        Ok(written && removed)
+    };
+
+    actor::to_the_end(trial, |_| Ok(false)).await
 }
 
 impl<U: AdminUser> Resource for Storage<U> {
@@ -812,7 +820,7 @@ impl<U: AdminUser> Resource for Storage<U> {
         let use_now = value(values, USE_NOW) == "1";
         let sealed = keys.sealed()?;
 
-        actor::to_the_end(async move {
+        let add = async move {
             let _turn = turn;
             let saved = actor::change(async |_| {
                 let held = place::held().await?;
@@ -854,12 +862,10 @@ impl<U: AdminUser> Resource for Storage<U> {
                 // The table refused it: where nothing could be held (an empty table), two
                 // changes at once are told apart by the table's own unique columns.
                 Err(error) if actor::said_twice(&error) => return Ok(Err(Invalid::form(AT_THE_SAME_MOMENT))),
-                Err(error) if actor::not_now(&error) => {
-                    ended_by_the_database(arrived.id, &error);
-
-                    return Ok(Err(Invalid::form(NOT_NOW)));
-                }
-                Err(error) => return Err(error),
+                Err(error) => match ended_by_the_database(arrived.id, &error) {
+                    Some(said) => return Ok(Err(Invalid::form(said))),
+                    None => return Err(error),
+                },
             };
             tracing::warn!(
                 actor = %arrived.id,
@@ -870,8 +876,9 @@ impl<U: AdminUser> Resource for Storage<U> {
             );
 
             Ok(Ok(id.to_string()))
-        })
-        .await
+        };
+
+        actor::to_the_end(add, |why| Ok(Err(Invalid::form(not_now(why))))).await
     }
 
     async fn update(
@@ -960,7 +967,7 @@ impl<U: AdminUser> Resource for Storage<U> {
         };
         let sealed = keys.sealed()?;
 
-        actor::to_the_end(async move {
+        let save = async move {
             let _turn = turn;
             let saved = actor::change(async |_| {
                 let held = place::held().await?;
@@ -993,12 +1000,10 @@ impl<U: AdminUser> Resource for Storage<U> {
             .await;
             let saved = match saved {
                 Ok(saved) => saved,
-                Err(error) if actor::not_now(&error) => {
-                    ended_by_the_database(arrived.id, &error);
-
-                    return Ok(Some(Err(Invalid::form(NOT_NOW))));
-                }
-                Err(error) => return Err(error),
+                Err(error) => match ended_by_the_database(arrived.id, &error) {
+                    Some(said) => return Ok(Some(Err(Invalid::form(said)))),
+                    None => return Err(error),
+                },
             };
             if matches!(saved, Some(Ok(()))) {
                 tracing::warn!(
@@ -1011,8 +1016,9 @@ impl<U: AdminUser> Resource for Storage<U> {
             }
 
             Ok(saved)
-        })
-        .await
+        };
+
+        actor::to_the_end(save, |why| Ok(Some(Err(Invalid::form(not_now(why)))))).await
     }
 
     async fn bulk(&self, request: &Request, action: &str, ids: &[String]) -> laravel::Result<Notice> {
@@ -1089,12 +1095,20 @@ async fn tested(id: i64) -> laravel::Result<Result<Place, String>> {
     })
 }
 
-/// "Test connection", for one row.
+/// "Test connection", for one row. The rows that are no bucket are told apart: the list has the
+/// action under each of them.
 async fn test(id: &str) -> laravel::Result<Notice> {
     let Some(id) = key(id) else {
-        return Ok(Notice::success(
-            "Nothing to test: this storage is the server's own, and is not reached over the network from here.",
-        ));
+        return Ok(match id {
+            ENVIRONMENT | THIS_SERVER => Notice::success(
+                "Nothing to test: this storage is the server's own, and is not reached over the network from here.",
+            ),
+            ON_SQLITE => Notice::error(
+                "Nothing was tested: this row is no storage. It says why, with the site's database in SQLite, no \
+                 bucket is added here.",
+            ),
+            _ => Notice::error(NO_LONGER_THERE),
+        });
     };
 
     Ok(match tested(id).await? {
@@ -1140,7 +1154,7 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
             }
         }
         Chosen::ThisServer => {
-            if !this_servers_disk_takes_a_file().await {
+            if !this_servers_disk_takes_a_file().await? {
                 return Ok(Err(
                     "Nothing was changed: a small test file could not be written to this server's disk and \
                      removed again at this moment. A disk that can't be written keeps no file."
@@ -1151,7 +1165,7 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
         Chosen::Environment => {}
     }
 
-    actor::to_the_end(async move {
+    let choice = async move {
         let _turn = turn;
         let changed = actor::change(async |_| {
             let held = place::held().await?;
@@ -1201,12 +1215,10 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
             Ok(Ok(done)) => done,
             Ok(Err(why)) => return Ok(Err(why)),
             Err(error) if actor::said_twice(&error) => return Ok(Err(AT_THE_SAME_MOMENT.to_owned())),
-            Err(error) if actor::not_now(&error) => {
-                ended_by_the_database(arrived.id, &error);
-
-                return Ok(Err(NOT_NOW.to_owned()));
-            }
-            Err(error) => return Err(error),
+            Err(error) => match ended_by_the_database(arrived.id, &error) {
+                Some(said) => return Ok(Err(said)),
+                None => return Err(error),
+            },
         };
         // Said when it was changed, and not when what was chosen took new files already.
         if changed {
@@ -1223,8 +1235,9 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
         }
 
         Ok(Ok(()))
-    })
-    .await
+    };
+
+    actor::to_the_end(choice, |why| Ok(Err(not_now(why)))).await
 }
 
 /// "Remove", for buckets that were added and never used.
@@ -1234,7 +1247,7 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
 /// in the queue with nothing else that knows the bucket's keys. Whether it ever took new files
 /// is what its row says (`used`), written in the change that made it take them.
 async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> laravel::Result<Notice> {
-    actor::to_the_end(async move {
+    let removal = async move {
         let _turn = turn;
         let removed = actor::change(async |_| {
             let held = place::held().await?;
@@ -1276,12 +1289,10 @@ async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> lara
         .await;
         let removed = match removed {
             Ok(removed) => removed,
-            Err(error) if actor::not_now(&error) => {
-                ended_by_the_database(arrived.id, &error);
-
-                return Ok(Notice::error(NOT_NOW));
-            }
-            Err(error) => return Err(error),
+            Err(error) => match ended_by_the_database(arrived.id, &error) {
+                Some(said) => return Ok(Notice::error(said)),
+                None => return Err(error),
+            },
         };
 
         Ok(match removed {
@@ -1291,8 +1302,9 @@ async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> lara
             }
             Err(why) => Notice::error(why),
         })
-    })
-    .await
+    };
+
+    actor::to_the_end(removal, |why| Ok(Notice::error(not_now(why)))).await
 }
 
 #[cfg(test)]
