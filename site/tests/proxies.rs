@@ -1,7 +1,7 @@
 //! The example site, started as a program: what it does with `TRUSTED_PROXIES`, the setting that
 //! names whose word about a visitor is believed. A value that names a wider network than any
-//! proxy's, or that is no address and no network, stops it when it starts, and what it read is
-//! said back in its log, once.
+//! proxy's, or networks that hold more addresses together than one, or what is no address and no
+//! network, stops it when it starts, and what it read is said back in its log, once.
 
 use std::process::{Command, Output};
 
@@ -43,23 +43,69 @@ fn said(output: &Output) -> String {
     )
 }
 
+/// Every `/8` of IPv4 in one value, and the sixty-four of them from `64.0.0.0/8` up.
+static EVERY_EIGHTH: &str = include_str!("every-eighth.txt");
+static A_QUARTER: &str = include_str!("a-quarter.txt");
+
 /// The spellings a reviewer started the site with, one by one, and a few more: what stops it,
 /// with which reason, and what it starts with.
 #[test]
 fn a_setting_wider_than_a_proxy_or_unreadable_stops_the_site_when_it_starts() {
     for (setting, why) in [
-        ("0.0.0.0/0", "is a wider network than any proxy's"),
-        ("::/0", "is a wider network than any proxy's"),
-        ("10.1.2.3/0", "is a wider network than any proxy's"),
-        ("0.0.0.0/00", "is a wider network than any proxy's"),
+        (
+            "0.0.0.0/0",
+            "hold more addresses together than any proxy's network does",
+        ),
+        ("::/0", "hold more addresses together than any proxy's network does"),
+        (
+            "10.1.2.3/0",
+            "hold more addresses together than any proxy's network does",
+        ),
+        (
+            "0.0.0.0/00",
+            "hold more addresses together than any proxy's network does",
+        ),
         // Everyone, in two halves; and each half alone.
-        ("0.0.0.0/1,128.0.0.0/1", "is a wider network than any proxy's"),
-        ("0.0.0.0/1, 128.0.0.0/1", "is a wider network than any proxy's"),
-        ("0.0.0.0/1", "is a wider network than any proxy's"),
-        ("::/1,8000::/1", "is a wider network than any proxy's"),
-        ("::ffff:0.0.0.0/96", "is a wider network than any proxy's"),
-        ("10.0.0.0/7", "is a wider network than any proxy's"),
-        ("172.31.96.10,0.0.0.0/0", "is a wider network than any proxy's"),
+        (
+            "0.0.0.0/1,128.0.0.0/1",
+            "hold more addresses together than any proxy's network does",
+        ),
+        (
+            "0.0.0.0/1, 128.0.0.0/1",
+            "hold more addresses together than any proxy's network does",
+        ),
+        (
+            "0.0.0.0/1",
+            "hold more addresses together than any proxy's network does",
+        ),
+        (
+            "::/1,8000::/1",
+            "hold more addresses together than any proxy's network does",
+        ),
+        (
+            "::ffff:0.0.0.0/96",
+            "hold more addresses together than any proxy's network does",
+        ),
+        (
+            "10.0.0.0/7",
+            "hold more addresses together than any proxy's network does",
+        ),
+        (
+            "172.31.96.10,0.0.0.0/0",
+            "hold more addresses together than any proxy's network does",
+        ),
+        // Networks that are each a proxy's width, and everyone together: every /8 there is, and
+        // the sixty-four from 64.0.0.0/8 up.
+        (
+            EVERY_EIGHTH,
+            "hold more addresses together than any proxy's network does",
+        ),
+        (A_QUARTER, "hold more addresses together than any proxy's network does"),
+        ("::/16", "hold more addresses together than any proxy's network does"),
+        (
+            "::ffff:0.0.0.0/95",
+            "hold more addresses together than any proxy's network does",
+        ),
         ("*", "neither an address nor a network"),
         ("172.31.96.10, *", "neither an address nor a network"),
         ("\"*\"", "neither an address nor a network"),

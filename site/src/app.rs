@@ -17,51 +17,83 @@ laravel::db::migrations!(fn migrations = "database/migrations");
 /// in front of the application, separated by commas.
 const TRUSTED_PROXIES: &str = "TRUSTED_PROXIES";
 
-/// The widest network of IPv4 addresses that is taken, and of IPv6 addresses: by the length of
-/// its prefix. The largest network set aside for a site's own machines is a `/8` (`10.0.0.0/8`),
-/// and no proxy's network is wider. One address of IPv6 in sixty-five thousand is a `/16`.
-const WIDEST_OF_IPV4: u8 = 8;
-const WIDEST_OF_IPV6: u8 = 16;
+/// How many addresses the networks named may hold together: of IPv4 as many as one `/8` holds,
+/// and of IPv6 as many as one `/16`. The largest network set aside for a site's own machines is
+/// a `/8` (`10.0.0.0/8`), and no proxy's network is wider.
+const MOST_OF_IPV4: u128 = 1 << 24;
+const MOST_OF_IPV6: u128 = 1 << 112;
+
+/// How many IPv4 addresses and how many IPv6 addresses one entry holds.
+///
+/// A network of IPv4 addresses written as IPv6 ones (`::ffff:10.0.0.0/104`) holds the IPv4
+/// addresses it stands for. An IPv6 network wide enough to hold all of those (`::/16`,
+/// `::ffff:0.0.0.0/95`) holds every IPv4 address there is, besides its own.
+fn holds(network: IpNet) -> (u128, u128) {
+    match network {
+        IpNet::V4(network) => (1 << (32 - u32::from(network.prefix_len())), 0),
+        IpNet::V6(network) => {
+            let prefix = u32::from(network.prefix_len());
+            let every_ipv4_written_as_ipv6 = std::net::Ipv6Addr::from(0xffff_0000_0000_u128);
+            if prefix >= 96 && network.addr().to_ipv4_mapped().is_some() {
+                (1 << (128 - prefix), 0)
+            } else {
+                let of_ipv4 = if network.contains(&every_ipv4_written_as_ipv6) {
+                    1 << 32
+                } else {
+                    0
+                };
+
+                (of_ipv4, 1_u128.checked_shl(128 - prefix).unwrap_or(u128::MAX))
+            }
+        }
+    }
+}
 
 /// The addresses and networks `named` lists, or why they are not taken.
 ///
 /// Whoever is believed can say they are any visitor: the count of wrong passwords, the address
 /// in a log line and whether a cookie is `Secure` then follow what a stranger wrote. What is
-/// taken is what a proxy can be: an address, or a network no wider than [`WIDEST_OF_IPV4`] and
-/// [`WIDEST_OF_IPV6`]. Nothing here knows the ways of writing "everyone": every network wider
-/// than that is refused, the two halves of the internet as the whole of it, and so is every
-/// entry that is neither an address nor a network, `*` among them. Each entry is read as the
-/// framework reads it, by the same reader.
+/// taken is what a proxy can be: addresses and networks that hold, all of them together, no
+/// more addresses than [`MOST_OF_IPV4`] and [`MOST_OF_IPV6`]. The rule is on the sum and not on
+/// each entry: 256 networks that are each a `/8` are everyone, as the two halves of the
+/// internet are, and as one `/0` is. An address two entries both hold is counted twice, which
+/// errs on the side of refusing. Nothing here knows the ways of writing "everyone", and every
+/// entry that is neither an address nor a network is refused, `*` among them. Each entry is
+/// read as the framework reads it, by the same reader.
 fn believed(named: &str) -> Result<Vec<String>, String> {
+    // The setting as a message says it back: whole when it is short, and its beginning when not.
+    let said: String = if named.chars().count() > 200 {
+        format!("{}…", named.chars().take(200).collect::<String>())
+    } else {
+        named.to_owned()
+    };
     let mut listed = Vec::new();
+    let (mut of_ipv4, mut of_ipv6) = (0_u128, 0_u128);
     for entry in named.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
-        // How wide the entry is, and the widest that is taken of its kind. An address is as
-        // narrow as a network gets.
-        let (prefix, widest) = match IpNet::from_str(entry) {
-            Ok(IpNet::V4(network)) => (network.prefix_len(), WIDEST_OF_IPV4),
-            // A network of IPv4 addresses written as IPv6 ones (`::ffff:0.0.0.0/96` is every
-            // one of them) is as wide as the IPv4 network it stands for.
-            Ok(IpNet::V6(network)) if network.addr().to_ipv4_mapped().is_some() && network.prefix_len() >= 96 => {
-                (network.prefix_len() - 96, WIDEST_OF_IPV4)
-            }
-            Ok(IpNet::V6(network)) => (network.prefix_len(), WIDEST_OF_IPV6),
-            Err(_) if IpAddr::from_str(entry).is_ok() => (u8::MAX, 0),
-            Err(_) => {
+        let network = match (IpNet::from_str(entry), IpAddr::from_str(entry)) {
+            (Ok(network), _) => network,
+            // An address is the narrowest network there is.
+            (Err(_), Ok(address)) => IpNet::from(address),
+            (Err(_), Err(_)) => {
                 return Err(format!(
-                    "{TRUSTED_PROXIES} is `{named}`, and `{entry}` is neither an address nor a network. Name the \
+                    "{TRUSTED_PROXIES} is `{said}`, and `{entry}` is neither an address nor a network. Name the \
                      address of what stands in front of the application, such as `10.0.0.5`, or leave it unset."
                 ));
             }
         };
-        if prefix < widest {
-            return Err(format!(
-                "{TRUSTED_PROXIES} is `{named}`, and `{entry}` is a wider network than any proxy's: of IPv4 addresses \
-                 a network is taken up to `/{WIDEST_OF_IPV4}`, of IPv6 addresses up to `/{WIDEST_OF_IPV6}`. Whoever \
-                 is believed about who a visitor is can say they are any visitor. Name the one address of what \
-                 stands in front of the application, such as `10.0.0.5`, or leave it unset where nothing does."
-            ));
-        }
+        let (ipv4, ipv6) = holds(network);
+        of_ipv4 = of_ipv4.saturating_add(ipv4);
+        of_ipv6 = of_ipv6.saturating_add(ipv6);
         listed.push(entry.to_owned());
+    }
+    if of_ipv4 > MOST_OF_IPV4 || of_ipv6 > MOST_OF_IPV6 {
+        return Err(format!(
+            "{TRUSTED_PROXIES} is `{said}`, and the networks it names hold more addresses together than any proxy's \
+             network does: of IPv4 addresses as many as one `/8` holds are taken in all, of IPv6 addresses as many as \
+             one `/16` holds, and an address that two entries hold is counted twice. Whoever is believed about who a \
+             visitor is can say they are any visitor. Name the one address of what stands in front of the \
+             application, such as `10.0.0.5`, or leave it unset where nothing does."
+        ));
     }
 
     Ok(listed)
@@ -72,7 +104,7 @@ fn named_in_the_environment() -> String {
 }
 
 /// Says at start whose word about a visitor is believed, as the setting was read, and stops the
-/// application when the setting names a wider network than a proxy's or can't be read.
+/// application when the setting names more addresses than a proxy's network holds or can't be read.
 struct SaysWhoIsBelieved;
 
 impl ServiceProvider for SaysWhoIsBelieved {
@@ -137,8 +169,18 @@ pub fn configure() -> ApplicationBuilder {
 mod tests {
     use super::believed;
 
+    /// Every /8 there is, in one value: 256 networks, each as narrow as the widest that was
+    /// taken, and all of IPv4 together.
+    fn every_eighth(from: u32, to: u32) -> String {
+        (from..to)
+            .map(|first| format!("{first}.0.0.0/8"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
     #[test]
-    fn a_network_wider_than_a_proxys_is_refused_however_it_is_written() {
+    fn networks_that_hold_more_together_than_a_proxys_are_refused_however_they_are_written() {
+        let (all, a_quarter) = (every_eighth(0, 256), every_eighth(64, 128));
         for wide in [
             "0.0.0.0/0",
             "::/0",
@@ -158,19 +200,40 @@ mod tests {
             "2000::/3",
             "fc00::/7",
             "2001::/15",
-            // Every IPv4 address, written as IPv6 ones.
+            // Every IPv4 address, written as IPv6 ones, and IPv6 networks that hold all of those.
             "::ffff:0.0.0.0/96",
             "::ffff:0.0.0.0/97",
             "::ffff:10.0.0.0/103",
+            "::ffff:0.0.0.0/95",
+            "::/16",
+            "::/80",
             "172.31.96.10, 0.0.0.0/0",
             "0.0.0.0/0,172.31.96.10",
             "172.31.96.10 , ::/0 ,",
+            // Networks that are each no wider than a proxy's, and too many together: every /8
+            // there is, the sixty-four from 64.0.0.0/8 up, two of them, and one with an address.
+            all.as_str(),
+            a_quarter.as_str(),
+            "10.0.0.0/8,11.0.0.0/8",
+            "10.0.0.0/8,172.31.96.10",
+            "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16",
+            "10.0.0.0/9,10.128.0.0/9,192.168.0.0/16",
+            "::ffff:10.0.0.0/104,10.0.0.0/8",
+            // The same of IPv6: two /16, and 65,536 times a /32 would be one more.
+            "2001::/16,2002::/16",
+            "2001:db8::/16,2001:db8::1",
+            // An address two entries hold is counted twice.
+            "10.0.0.0/8,10.0.0.0/8",
         ] {
             let refused = believed(wide).expect_err(wide);
             assert!(
-                refused.contains("is a wider network than any proxy's"),
+                refused.contains("hold more addresses together than any proxy's network does")
+                    && refused.contains("as many as one `/8` holds")
+                    && refused.contains("as many as one `/16` holds"),
                 "{wide}: {refused}"
             );
+            // A long setting is said back by its beginning.
+            assert!(refused.len() < 900, "{wide}: {} characters", refused.len());
         }
     }
 
@@ -202,15 +265,17 @@ mod tests {
     }
 
     #[test]
-    fn addresses_and_networks_no_wider_than_a_proxys_are_taken_as_they_are_listed() {
+    fn addresses_and_networks_that_hold_no_more_than_a_proxys_are_taken_as_they_are_listed() {
         assert_eq!(believed(""), Ok(vec![]));
         assert_eq!(believed(" , "), Ok(vec![]));
         assert_eq!(believed("172.31.96.10"), Ok(vec!["172.31.96.10".to_owned()]));
+        // A list as a site with a few proxies writes it.
         assert_eq!(
-            believed(" 172.31.96.10 ,10.0.0.0/8, 2001:db8::/32,::1"),
+            believed(" 172.31.96.10 ,172.31.96.11, 10.20.0.0/16, 2001:db8::/32,::1"),
             Ok(vec![
                 "172.31.96.10".to_owned(),
-                "10.0.0.0/8".to_owned(),
+                "172.31.96.11".to_owned(),
+                "10.20.0.0/16".to_owned(),
                 "2001:db8::/32".to_owned(),
                 "::1".to_owned()
             ])
@@ -218,15 +283,22 @@ mod tests {
         for taken in [
             "127.0.0.1",
             "127.0.0.0/8",
+            "10.0.0.0/8",
             "172.16.0.0/12",
             "192.168.0.0/16",
+            "172.16.0.0/12,192.168.0.0/16",
+            // Exactly as many as one /8 holds, in two halves of it.
+            "10.0.0.0/9,10.128.0.0/9",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.0/104",
             "2001:db8::/16",
+            "2001:db8::/17,2001:8db8::/17",
             "fd00:1234::/32",
             "10.1.2.3/32",
+            "10.0.0.0/8,2001:db8::/16",
         ] {
-            assert_eq!(believed(taken), Ok(vec![taken.to_owned()]), "{taken}");
+            let listed: Vec<String> = taken.split(',').map(str::to_owned).collect();
+            assert_eq!(believed(taken), Ok(listed), "{taken}");
         }
     }
 }
