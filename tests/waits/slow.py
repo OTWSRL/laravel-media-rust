@@ -33,6 +33,9 @@ What is asked:
   bucket. A file small enough to arrive within the limit is taken.
 - An upload whose sender hangs up, at each of several moments of its way, is stored and
   recorded, or neither.
+- The database goes away while a file is on its way: every connection of the site's is ended and
+  none is let in. Neither Spatie's library nor this one can then ask whether a record was kept,
+  and the file is removed all the same, by the one path that was noted for the upload.
 
 The proxy hands on 64 megabytes in all and then nothing: the test's store keeps its files in
 memory. The store's key and secret come in MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET and
@@ -513,6 +516,76 @@ def a_session_the_database_ends_while_a_file_is_on_its_way_leaves_nothing(store)
             timed(lambda: w.call(editor, "GET", "/admin/media", inertia=True, timeout=30))
 
 
+def away(gone):
+    """Takes the site's database away from it, or gives it back: no connection of the site's is
+    left, and none is let in, as while a database fails over. The test's own connection, which
+    is the server's own client inside its container, is another account or another database."""
+    if w.SERVER == "postgres":
+        statements = [f"alter database {w.DATABASE} with allow_connections {'false' if gone else 'true'}"]
+        if gone:
+            statements.append(f"select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = '{w.DATABASE}'")
+        client = ["psql", "-U", "postgres", "-At", "-q", "-v", "ON_ERROR_STOP=1", "-d", "postgres"]
+    else:
+        # The site comes over the network, as root from anywhere; the test's client from inside.
+        statements = [f"alter user 'root'@'%' account {'lock' if gone else 'unlock'}"]
+        if gone:
+            statements.append("select group_concat(concat('kill ', id) separator '; ') from information_schema.processlist "
+                              "where host not like 'localhost%' and id <> connection_id()")
+        client = [w.CLIENT[0], "-uroot", "-N", "-B", "mysql"]
+    for statement in statements:
+        done = subprocess.run(["docker", "exec", "-i", w.CONTAINER] + client, input=statement + ";\n", capture_output=True,
+                              text=True, timeout=60)
+        if done.returncode != 0:
+            raise RuntimeError(f"the database refused the test's own statement: {done.stderr.strip()[:300]}")
+        kills = done.stdout.strip()
+        if kills.startswith("kill "):
+            subprocess.run(["docker", "exec", "-i", w.CONTAINER] + client, input=kills + ";\n", capture_output=True,
+                           text=True, timeout=60)
+
+
+def the_database_goes_away_while_a_file_is_on_its_way_and_the_file_is_not_left(store):
+    """While a file is on its way, the database ends every connection of the site's and lets none
+    in, as one that fails over does. Spatie's library then has written the file and can keep no
+    record of it, and can't ask afterwards whether it kept one: its own cleaning up does not
+    run. Nor can the library ask. What removes the file is the one path the library noted for
+    this upload: the bucket holds nothing more afterwards, and when the database is back there
+    is no record and no item, and the site takes files again."""
+    scenario = "the database goes away while a file is on its way"
+    author = w.sign_in("author@example.test")
+    mark = uuid.uuid4().hex[:6]
+    before, records = objects(), int(w.sql("select count(*) from media"))
+    since = store.passed
+    answers = {}
+    sending = threading.Thread(target=lambda: answers.update(
+        upload=timed(lambda: w.upload(author, f"Went away {mark}.pdf", pdf(3), timeout=300))), daemon=True)
+    sending.start()
+    on_its_way = store.until_passed(since, 500_000)
+    try:
+        away(True)
+        sending.join(timeout=300)
+        # The file was handed on whole: the store had it.
+        handed_on = store.passed - since
+        time.sleep(2)
+        left = objects() - before
+    finally:
+        away(False)
+    for _ in range(6):
+        timed(lambda: w.call(w.client(), "GET", "/admin/login", timeout=30))
+    status = answers.get("upload", (None, 0))[0]
+    w.holds(scenario, "the file was on its way when the database went, and was handed on whole",
+            on_its_way and handed_on >= 3 * 1024 * 1024, f"{handed_on} bytes handed on")
+    w.holds(scenario, "the upload was not answered as taken", isinstance(status, int) and status >= 500, str(status))
+    w.check(scenario, "files it left in the bucket, while the database was away", left, 0)
+    w.check(scenario, "items and records of Spatie's it left, once the database is back",
+            (w.sql(f"select count(*) from media_items where title = 'Went away {mark}'"),
+             int(w.sql("select count(*) from media")) - records), ("0", 0))
+    w.check(scenario, "files it left in the bucket", objects() - before, 0)
+    again = w.sign_in("author@example.test")
+    w.check(scenario, "a small upload once the database is back", timed(lambda: w.upload(again, f"Back {mark}.pdf", w.PDF, timeout=60))[0], 201)
+    print(f"The database went away on {w.SERVER} while a file of 3 MB was on its way ({round(handed_on / 1e6, 1)} MB handed on): "
+          f"the upload was answered {status}; files left in the bucket: {left}.")
+
+
 def an_upload_whose_sender_hangs_up_is_stored_and_recorded_or_neither(store):
     """An upload is sent whole, and its sender hangs up: at once, and a third of a second, one
     second and two and a half seconds into the three its file is on its way. Whatever the
@@ -627,6 +700,8 @@ def main():
         # MySQL has no limit of its own on a transaction that is idle.
         if w.SERVER in ("postgres", "mariadb"):
             a_session_the_database_ends_while_a_file_is_on_its_way_leaves_nothing(store)
+        if w.SERVER != "sqlite":
+            the_database_goes_away_while_a_file_is_on_its_way_and_the_file_is_not_left(store)
     finally:
         server.terminate()
         try:
