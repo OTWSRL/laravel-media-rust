@@ -5,7 +5,11 @@
 # in the test servers' store, MinIO, and reaches it through a proxy of this test's own that hands
 # a file on at one megabyte a second. tests/waits/slow.py then asks what everyone else gets while
 # one person's file is on its way, and what becomes of an upload whose sender is changed
-# meanwhile.
+# meanwhile, whose sender hangs up, and whose session the database ends.
+#
+# On SQLite the library keeps no file in a bucket, so there the site keeps its files in a folder
+# of its own, and what is asked is what becomes of an upload whose sender is changed while the
+# upload waits for the database's one writer.
 #
 # It empties the database it runs on, so where it runs is not something it can be told: a file of
 # its own for SQLite, or the database named media_waits on one of the three servers of
@@ -82,6 +86,11 @@ CACHE_STORE=database
 QUEUE_CONNECTION=database
 MAIL_MAILER=log
 BCRYPT_ROUNDS=4
+ENV
+# On the three servers the files go to the store, through the proxy. On SQLite the library keeps
+# its files on this server's disk and in no bucket: there the site would not start with these.
+if [ "$connection" != sqlite ]; then
+    cat >> "$run/.env" <<ENV
 MEDIA_DISK=s3
 AWS_BUCKET=media-tests
 AWS_ENDPOINT=http://127.0.0.1:$SLOW
@@ -90,6 +99,9 @@ AWS_USE_PATH_STYLE_ENDPOINT=true
 AWS_DEFAULT_REGION=us-east-1
 AWS_PREFIX=$folder/
 ENV
+else
+    mkdir -p "$run/storage/app/public"
+fi
 
 # Removes this run's folder of the bucket, by its own name and nothing shorter.
 emptied() {

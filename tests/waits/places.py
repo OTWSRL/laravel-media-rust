@@ -366,6 +366,43 @@ def one_administrator_has_two_changes_of_the_places_on_their_way(admin, second):
     w.sql("delete from media_storage")
 
 
+def a_change_whose_wait_the_server_ends_is_told_to_try_again(admin, second):
+    """The server waits only so long for a row (two seconds here, set for the test's database and
+    taken off again). A place's row is held from a second connection for longer. Each change of
+    the places there is waits for it once, for the limit and no longer, and is told that the
+    storages are being changed by someone else and to try again; the table is as it was."""
+    w.lock_limit(w.LOCK_LIMIT)
+    try:
+        for number in range(6):
+            w.sql("delete from media_storage")
+            base = added(admin, f"{FOLDER}/base-{uuid.uuid4().hex[:6]}", use_now=True)
+            name, prepare, send, _ = changes(admin, second)[number]
+            scenario = f"{name}, while a place is held for longer than the server waits"
+            prepare()
+            # The password was typed lately, so that the change itself is what is timed.
+            w.call(second, "POST", "/admin/confirm", {"password": w.PASSWORD})
+            before_it = table()
+            held = w.hold_row("media_storage", base)
+            started = time.time()
+            try:
+                answer = send()
+            finally:
+                held.release(keep=False)
+            took = round(time.time() - started, 2)
+            w.holds(scenario, "it is answered as a refusal of its own form or action, not with the error page",
+                    answer.status in (302, 303), str(answer.status))
+            # One wait of the limit, and the connection test that a bucket's change runs first.
+            w.holds(scenario, "it waited once for the limit, and was not run again",
+                    w.LOCK_LIMIT - 0.5 <= took < 2 * w.LOCK_LIMIT - 0.3, f"{took} s with a limit of {w.LOCK_LIMIT} s")
+            told = said(second)
+            w.holds(scenario, "it is told that the storages are being changed by someone else, and to try again",
+                    "storages are being changed by someone else just now" in told and "ry again" in told, told[:300])
+            w.check(scenario, "the table afterwards", table(), before_it)
+    finally:
+        w.lock_limit(None)
+        w.sql("delete from media_storage")
+
+
 def main():
     admin, second = administrators()
     try:
@@ -375,6 +412,7 @@ def main():
         no_more_than_twelve_places_where_it_is_written(admin)
         a_place_that_no_longer_fits_when_it_is_written_is_refused(admin)
         one_administrator_has_two_changes_of_the_places_on_their_way(admin, second)
+        a_change_whose_wait_the_server_ends_is_told_to_try_again(admin, second)
     finally:
         w.role_of(SECOND, w.sign_in(ADMIN), "editor")
 

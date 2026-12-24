@@ -15,15 +15,24 @@ What is asked:
   a server that is asked to hold the rows of an owner may look at, and so wait for, the row the
   upload on its way has written (MariaDB did). And so is an editor's deletion of sixty files,
   most of the library: asked for many rows in one statement, MySQL and MariaDB read the whole
-  table, so there each row is named by a statement of its own. Not asked on SQLite, where it is not so: SQLite
-  has one writer, and whatever writes waits for a file on its way.
+  table, so there each row is named by a statement of its own. Not asked on SQLite: with its
+  rows there the library keeps no file in a bucket, and this test's site keeps its files in a
+  folder of its own.
 - A deletion that names someone else's file beside files that are being written is refused at
   once, and holds nothing.
-- An upload asks who is sending when its file is written. While the file is on its way the sender
-  is given a role without the right, loses the right from their role, is deleted, gets a new
-  password, or signs out. Where the database lets the look see it (`SEEN` below, from runs on
-  each), the upload is refused and nothing of it is left: no item, no file in the bucket. Where
-  it does not, the upload is kept, and the person's next request is refused.
+- An upload asks who is sending when its file is written, in a transaction that begins after
+  the write. While the file is on its way the sender is given a role without the right, loses the
+  right from their role, is deleted, gets a new password, or signs out. On every server the
+  upload is refused and nothing of it is left: no item, no record of Spatie's, no file in the
+  bucket, and the work it left queued ends with nothing made and nothing failed.
+- While a file is on its way, the one transaction the site has open is Spatie's own, which has
+  written to Spatie's table and to no other.
+- A session the database ends while a file is on its way (a limit on a transaction that is idle,
+  set to three seconds on PostgreSQL and on MariaDB) ends Spatie's transaction. The upload is
+  answered 503 in its own JSON, with words to send the file again, and nothing is left in the
+  bucket. A file small enough to arrive within the limit is taken.
+- An upload whose sender hangs up, at each of several moments of its way, is stored and
+  recorded, or neither.
 
 The proxy hands on 64 megabytes in all and then nothing: the test's store keeps its files in
 memory. The store's key and secret come in MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET and
@@ -53,18 +62,10 @@ KEY, SECRET = os.environ.get("MEDIA_TEST_STORE_KEY", ""), os.environ.get("MEDIA_
 if not FOLDER_OF_THE_BUCKET.startswith("slow") or not KEY or not SECRET:
     sys.exit("Run this through ./tests/waits/slow.sh, which names the bucket's folder and asks for the store's key.")
 
-# What the look that an upload takes when its file is written sees of each thing that can become
-# of its sender meanwhile, on each database: found by running this on each, and held here. `True`:
-# the upload is refused and leaves nothing. `False`: the upload is kept, and the person's next
-# request is refused. `None`: on that database the change itself waits until the upload is done,
-# so there is nothing for the look to see, and the upload is kept.
+# What can become of a person while their file is on its way. The look an upload takes stands in a
+# transaction that begins after the file is written, so on every database it sees each of these:
+# the upload is refused and leaves nothing.
 CHANGES = ["a role without the right", "the right unticked from their role", "deleted", "a new password", "signed out"]
-SEEN = {
-    "postgres": {change: True for change in CHANGES},
-    "sqlite": {change: None for change in CHANGES},
-    "mysql": {change: False for change in CHANGES},
-    "mariadb": {change: False for change in CHANGES},
-}[w.SERVER]
 
 
 class SlowStore:
@@ -157,16 +158,17 @@ def served():
     raise RuntimeError("the site didn't answer on port 8963")
 
 
-def objects():
-    """How many files this run's folder of the bucket holds, asked of the store itself."""
+def objects(named=""):
+    """How many files this run's folder of the bucket holds, asked of the store itself: all of
+    them, or those whose path has `named` in it."""
     done = subprocess.run(
         ["docker", "exec", "media-tests-minio-1", "sh", "-c",
          'export MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000"; '
-         'mc ls --recursive "store/media-tests/$1/" | wc -l', "sh", FOLDER_OF_THE_BUCKET],
+         'mc ls --recursive "store/media-tests/$1/"', "sh", FOLDER_OF_THE_BUCKET],
         capture_output=True, text=True, timeout=60)
     if done.returncode != 0:
         raise RuntimeError("the store didn't list this run's folder")
-    return int(done.stdout.strip() or 0)
+    return sum(1 for line in done.stdout.splitlines() if line.strip() and named in line)
 
 
 def pdf(megabytes):
@@ -202,6 +204,29 @@ OUT = {
     "mariadb": f"select count(*) from information_schema.processlist where db = '{w.DATABASE}' and id <> connection_id() "
                "and (command <> 'Sleep' or id in (select trx_mysql_thread_id from information_schema.innodb_trx))",
 }.get(w.SERVER)
+
+
+# How each server is asked what the site's open transactions have written to while a file is on its
+# way: PostgreSQL names the tables, MySQL and MariaDB count them for each transaction.
+WRITTEN = {
+    "postgres": "select coalesce(string_agg(distinct c.relname, ',' order by c.relname), '') from pg_locks l "
+                "join pg_class c on c.oid = l.relation join pg_stat_activity a on a.pid = l.pid "
+                f"where a.datname = '{w.DATABASE}' and a.pid <> pg_backend_pid() and a.state = 'idle in transaction' "
+                "and l.mode = 'RowExclusiveLock' and c.relkind = 'r'",
+    "mysql": "select concat(count(*), ' transaction, ', coalesce(sum(trx_tables_locked), 0), ' table') "
+             "from information_schema.innodb_trx",
+    "mariadb": "select concat(count(*), ' transaction, ', coalesce(sum(trx_tables_locked), 0), ' table') "
+               "from information_schema.innodb_trx",
+}.get(w.SERVER)
+WRITTEN_BY_SPATIE_ALONE = {"postgres": "media", "mysql": "1 transaction, 1 table", "mariadb": "1 transaction, 1 table"}.get(w.SERVER)
+
+
+def written_but_not_kept(newest_item, newest_media):
+    """How many items and how many of Spatie's records lie written and not yet kept, read as only
+    MySQL and MariaDB let another connection read: past what is committed."""
+    return w.sql("set session transaction isolation level read uncommitted; "
+                 f"select concat((select count(*) from media_items where id > {int(newest_item)}), ' item, ', "
+                 f"(select count(*) from media where id > {int(newest_media)}), ' record')")
 
 
 def nobody_waits_for_a_file_on_its_way(store):
@@ -245,6 +270,7 @@ def nobody_waits_for_a_file_on_its_way(store):
     # The control deleted the third file: the deletion beside the upload has another.
     gone.append(w.uploaded(editor, f"Editors fourth {mark}.pdf"))
     newest = int(w.sql("select coalesce(max(id), 0) from media_items"))
+    newest_media = int(w.sql("select coalesce(max(id), 0) from media"))
     answers = {}
     since = store.passed
     sending = threading.Thread(target=lambda: answers.update(
@@ -254,6 +280,10 @@ def nobody_waits_for_a_file_on_its_way(store):
         w.wrong.append(f"{scenario}: the file was never on its way to the store, so nothing was tested")
         sending.join(timeout=300)
         return
+    # Asked now, with nothing else on its way: the one transaction the site has open is Spatie's
+    # own, around its own write. The library has written nothing yet, and holds no connection.
+    written = w.sql(WRITTEN)
+    not_kept = written_but_not_kept(newest, newest_media) if w.SERVER != "postgres" else "0 item, 1 record"
     # The same person's fourteen changes: deletions of files that are not there, each of which
     # asks who is asking. And one that ticks the editor's file beside files that are being written.
     small = {}
@@ -304,6 +334,9 @@ def nobody_waits_for_a_file_on_its_way(store):
             w.sql(f"select count(*) from media_items where id in ({', '.join(str(key) for key in crowd)})"), "0")
     w.holds(scenario, "connections of the database the site holds while the file is on its way: the upload's, and at "
                       "most one beside it", out <= 2, str(out))
+    w.check(scenario, "what the site's open transactions have written to while the file is on its way: Spatie's "
+                      "table, and no table of the library's", written, WRITTEN_BY_SPATIE_ALONE)
+    w.check(scenario, "what lies written and not kept while the file is on its way", not_kept, "0 item, 1 record")
     w.check(scenario, "the upload itself", answers.get("upload", (None, 0))[0], 201)
     print(f"A file on its way on {w.SERVER}: the upload took {answers.get('upload', (None, 0))[1]} s; meanwhile "
           + "; ".join(f"{what} {beside[what][1]} s ({alone[what][1]} s alone)" for what in honest)
@@ -357,7 +390,7 @@ def an_upload_asks_who_is_sending_when_its_file_is_written(store, admin):
             "a new password": (lambda: w.password_of(email, admin, w.PASSWORD + "-new"), lambda: None),
             "signed out": (lambda: w.signed_out(session), lambda: None),
         }[what]
-        before, queued = objects(), int(w.sql("select count(*) from jobs"))
+        before, records = objects(), int(w.sql("select count(*) from media"))
         since = store.passed
         answers = {}
         sent = picture_of_three_megabytes()
@@ -381,31 +414,197 @@ def an_upload_asks_who_is_sending_when_its_file_is_written(store, admin):
         on_its_way = isinstance(changed, float) and changed < answers.get("upload", (None, 0))[1]
         kept = w.sql(f"select count(*) from media_items where title = 'Meanwhile {mark}'")
         left = objects() - before
-        sizes = int(w.sql("select count(*) from jobs")) - queued
+        recorded = int(w.sql("select count(*) from media")) - records
         after = timed(lambda: w.upload(session, f"Afterwards {mark}.pdf", w.PDF, timeout=60))[0]
-        seen[what] = (status, kept, left, sizes, changed, after)
-        if SEEN[what] is True:
-            w.holds(scenario, "that became of them while the file was on its way", on_its_way, str(changed))
-            w.check(scenario, "the upload's answer", status, 403)
-            w.check(scenario, "items, files and queued sizes it left", (kept, left, sizes), ("0", 0, 0))
-        elif SEEN[what] is False:
-            w.holds(scenario, "that became of them while the file was on its way", on_its_way, str(changed))
-            w.check(scenario, "the upload's answer, on a database whose transactions read what they first read", status, 201)
-            w.check(scenario, "items, files and queued sizes it left", (kept, left, sizes), ("1", 1, 3))
-            w.holds(scenario, "the person's next upload is refused", after != 201, str(after))
-        else:
-            w.check(scenario, "the upload, on a database with one writer, where the change waits for it",
-                    (status, kept, left, sizes), (201, "1", 1, 3))
-            w.holds(scenario, "the change was made once the upload was done", isinstance(changed, float), str(changed))
-            w.holds(scenario, "the person's next upload is refused", after != 201, str(after))
+        seen[what] = (status, kept, recorded, left, changed, after)
+        w.holds(scenario, "that became of them while the file was on its way", on_its_way, str(changed))
+        w.check(scenario, "the upload's answer", status, 403)
+        w.check(scenario, "items, records of Spatie's and files it left", (kept, recorded, left), ("0", 0, 0))
+        w.holds(scenario, "the person's next upload is refused", after != 201, str(after))
         if what != "deleted":
             undo()
             if w.sql(f"select id from accounts where email = '{email}'"):
                 deleted(admin, email)
-    print(f"What the look of an upload saw on {w.SERVER} (the upload's answer, items kept, files left in the bucket, "
-          f"sizes left queued, seconds the change took, the sender's next upload):")
+    # What the refused uploads left queued is worked off: a size of a picture that is gone is not
+    # made, the removal of its file finds it removed, and nothing fails.
+    rest = subprocess.Popen([w.SITE, "queue:work", "--sleep=0", "--queue=media,default,media-sizes", "--stop-when-empty"],
+                            cwd=w.FOLDER, env=environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rest.wait(timeout=600)
+    scenario = "the work refused uploads left queued"
+    w.check(scenario, "jobs left, and jobs that failed", (w.sql("select count(*) from jobs"), w.sql("select count(*) from failed_jobs")), ("0", "0"))
+    # Each refused upload was a picture stored under a name with `meanwhile` in it.
+    w.check(scenario, "files of the refused pictures in the bucket once the worker has run, their sizes among them",
+            objects("meanwhile"), 0)
+    print(f"What the look of an upload saw on {w.SERVER} (the upload's answer, items kept, records of Spatie's kept, "
+          f"files left in the bucket, seconds the change took, the sender's next upload):")
     for what in CHANGES:
         print(f"  {what}: {seen[what]}")
+
+
+# The limit on a transaction that is idle, set for the test's database and taken off again: how
+# each server that has one is told, in seconds.
+def idle_limit(seconds):
+    if w.SERVER == "postgres":
+        w.sql(f"alter database {w.DATABASE} set idle_in_transaction_session_timeout = '{int(seconds)}s'" if seconds
+              else f"alter database {w.DATABASE} reset idle_in_transaction_session_timeout")
+        # The site's connections were opened before: they are ended, so that new ones carry it.
+        w.sql(f"select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = '{w.DATABASE}' "
+              "and pid <> pg_backend_pid()")
+    else:
+        w.sql(f"set global idle_transaction_timeout = {int(seconds)}")
+        for connection in w.sql(f"select id from information_schema.processlist where db = '{w.DATABASE}' "
+                                "and id <> connection_id()").split():
+            try:
+                w.sql(f"kill {int(connection)}")
+            except RuntimeError:
+                pass  # it ended by itself meanwhile
+    time.sleep(1)
+
+
+def a_session_the_database_ends_while_a_file_is_on_its_way_leaves_nothing(store):
+    """PostgreSQL and MariaDB can end a session whose transaction is idle for longer than a limit,
+    and hosted databases and poolers set such a limit. Spatie's library writes a file inside a
+    transaction of its own, which is idle for as long as the file is on its way. With the limit
+    at three seconds a file of six megabytes is six seconds on its way, and the database ends the
+    session under it. The upload is told so in its own JSON, with 503, and its file is not left
+    in the bucket; a file that is there within the limit is taken."""
+    scenario = "a session the database ends while a file is on its way"
+    author, editor = w.sign_in("author@example.test"), w.sign_in("editor@example.test")
+    mark = uuid.uuid4().hex[:6]
+    idle_limit(3)
+    try:
+        # The site's pool opens again: its first requests may meet a connection that was ended.
+        for _ in range(4):
+            timed(lambda: w.call(editor, "GET", "/admin/media", inertia=True, timeout=30))
+        limit = w.sql("show idle_in_transaction_session_timeout" if w.SERVER == "postgres"
+                      else "select @@global.idle_transaction_timeout")
+        w.holds(scenario, "the limit is set", limit in ("3s", "3"), limit)
+        small = timed(lambda: w.upload(author, f"Within the limit {mark}.pdf", w.PDF, timeout=60))[0]
+        w.check(scenario, "a small upload, which is there within the limit", small, 201)
+        before, records = objects(), int(w.sql("select count(*) from media"))
+        since = store.passed
+        answer = {}
+        took = timed(lambda: answer.update(upload=w.upload(author, f"Ended {mark}.pdf", pdf(6), timeout=300)) or answer["upload"])
+        handed_on = store.passed - since
+        upload = answer.get("upload")
+        w.holds(scenario, "the file was on its way for longer than the limit", took[1] > 3 and handed_on > 3_000_000,
+                f"{took[1]} s, {handed_on} bytes handed on")
+        w.check(scenario, "the upload's answer", upload.status if upload else took[0], 503)
+        said = ""
+        if upload is not None:
+            try:
+                said = upload.json().get("error") or ""
+            except ValueError:
+                said = ""
+        w.holds(scenario, "the answer is the upload's own, and says to send the file again",
+                "was not stored" in said and "Send it again" in said, said[:200] or (upload.body[:120].decode("utf-8", "replace") if upload else ""))
+        w.check(scenario, "items it left", w.sql(f"select count(*) from media_items where title = 'Ended {mark}'"), "0")
+        w.check(scenario, "records of Spatie's it left", int(w.sql("select count(*) from media")) - records, 0)
+        w.check(scenario, "files it left in the bucket", objects() - before, 0)
+        after = timed(lambda: w.upload(author, f"After the end {mark}.pdf", w.PDF, timeout=60))[0]
+        w.check(scenario, "a small upload afterwards", after, 201)
+        w.check(scenario, "the library's page afterwards", timed(lambda: w.call(editor, "GET", "/admin/media", inertia=True, timeout=60))[0], 200)
+        print(f"A session the database ended on {w.SERVER}: a file of 6 MB, {round(handed_on / 1e6, 1)} MB of it handed "
+              f"on, was answered {upload.status if upload else took[0]} after {took[1]} s; files left in the bucket: "
+              f"{objects() - before - 1}.")
+    finally:
+        idle_limit(0)
+        for _ in range(4):
+            timed(lambda: w.call(editor, "GET", "/admin/media", inertia=True, timeout=30))
+
+
+def an_upload_whose_sender_hangs_up_is_stored_and_recorded_or_neither(store):
+    """An upload is sent whole, and its sender hangs up: at once, and a third of a second, one
+    second and two and a half seconds into the three its file is on its way. Whatever the
+    moment, the file is in the bucket with its record and its item, or none of the three is."""
+    scenario = "an upload whose sender hangs up"
+    author = w.sign_in("author@example.test")
+    outcomes = []
+    for cut_after in (0.0, 0.3, 1.0, 2.5):
+        mark = uuid.uuid4().hex[:6]
+        before, records = objects(), int(w.sql("select count(*) from media"))
+        since = store.passed
+        connection = w.sent_and_hung_up(author, f"Hung up {mark}.pdf", pdf(3))
+        store.until_passed(since, 1, seconds=20)
+        time.sleep(cut_after)
+        connection.close()
+        # The upload runs to its end without its sender: until the file has been handed on and
+        # a moment more, and no longer than half a minute.
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            passed = store.passed
+            time.sleep(1.5)
+            if store.passed == passed and store.passed - since >= 3 * 1024 * 1024:
+                break
+        time.sleep(1)
+        left = (w.sql(f"select count(*) from media_items where title = 'Hung up {mark}'"),
+                int(w.sql("select count(*) from media")) - records, objects() - before)
+        outcomes.append((cut_after, left))
+        w.holds(scenario, f"hung up {cut_after} s into its way: the item, Spatie's record and the file are all there, or "
+                          "none is", left in (("1", 1, 1), ("0", 0, 0)), str(left))
+    # An upload that was read whole runs to its end whatever becomes of its sender.
+    w.holds(scenario, "each was read whole, and is stored", all(left == ("1", 1, 1) for _, left in outcomes), str(outcomes))
+    print(f"Uploads whose sender hung up on {w.SERVER} (seconds into the file's way; items, records, files): {outcomes}")
+
+
+def an_upload_asks_who_is_sending_when_its_file_is_written_where_the_database_has_one_writer(admin):
+    """SQLite, with the files in a folder of this server: a file is not long on its way there.
+    What makes an upload wait is the database's one writer: this test takes it, with a second
+    connection, and the upload waits where Spatie's library writes its record. While it waits,
+    that connection does what becomes of the sender, in the rows themselves: the account is
+    deleted, is given another password, or loses its sessions. Let go, the upload writes its
+    file and asks who is sending: it is refused, and nothing of it is left.
+
+    A role taken away while a file is written is asked of every database in tests/kept.rs."""
+    import sqlite3
+
+    database = os.path.join(w.FOLDER, "storage", "app", "waits.sqlite")
+    seen = {}
+    for what in ("deleted", "a new password", "signed out"):
+        scenario = f"an upload, while its sender was {what}" if what != "a new password" else \
+            "an upload, while its sender got a new password"
+        mark = uuid.uuid4().hex[:8]
+        email = f"passing-{mark}@example.test"
+        made(admin, email, "author")
+        session = w.sign_in(email)
+        person = w.user(email)
+        change = {
+            "deleted": f"delete from accounts where id = {person}",
+            # Another account's password, as it is kept: another one than the session was begun with.
+            "a new password": "update accounts set password = (select password from accounts where email = "
+                              f"'admin@example.test') where id = {person}",
+            "signed out": f"delete from sessions where user_id = '{person}'",
+        }[what]
+        files, records = w.files_in_the_store(), int(w.sql("select count(*) from media"))
+        writer = sqlite3.connect(database, timeout=60, isolation_level=None)
+        writer.execute("begin immediate")
+        answers = {}
+        sending = threading.Thread(target=lambda: answers.update(
+            upload=timed(lambda: w.upload(session, f"Meanwhile {mark}.png", w.png(600, 400), timeout=120))), daemon=True)
+        try:
+            sending.start()
+            time.sleep(1.5)
+            waited = "upload" not in answers
+            writer.execute(change)
+        finally:
+            writer.execute("commit")
+            writer.close()
+            sending.join(timeout=120)
+        status = answers.get("upload", (None, 0))[0]
+        left = (w.sql(f"select count(*) from media_items where title = 'Meanwhile {mark}'"),
+                int(w.sql("select count(*) from media")) - records, w.files_in_the_store() - files)
+        seen[what] = (status, left)
+        w.holds(scenario, "the upload waited for the database's one writer while that became of them", waited)
+        w.holds(scenario, "the upload is refused", status in (401, 403), str(status))
+        w.check(scenario, "items, records of Spatie's and files it left", left, ("0", 0, 0))
+        if w.sql(f"select id from accounts where email = '{email}'"):
+            deleted(admin, email)
+    rest = subprocess.Popen([w.SITE, "queue:work", "--sleep=0", "--queue=media,default,media-sizes", "--stop-when-empty"],
+                            cwd=w.FOLDER, env=environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    rest.wait(timeout=600)
+    scenario = "the work refused uploads left queued"
+    w.check(scenario, "jobs left, and jobs that failed", (w.sql("select count(*) from jobs"), w.sql("select count(*) from failed_jobs")), ("0", "0"))
+    print(f"What the look of an upload saw on {w.SERVER} (the upload's answer; items, records and files left): {seen}")
 
 
 def main():
@@ -417,11 +616,17 @@ def main():
     try:
         admin = w.sign_in("admin@example.test")
         # SQLite has one writer, and Spatie's library writes a file inside the transaction that
-        # records it: there every request that writes waits for a file on its way, which the
-        # README says, and which is why a site with a store that is slow runs on a server.
-        if w.SERVER != "sqlite":
+        # records it. So with its rows in SQLite the library keeps no file in a bucket, and the
+        # site of this run keeps its files in a folder of its own.
+        if w.SERVER == "sqlite":
+            an_upload_asks_who_is_sending_when_its_file_is_written_where_the_database_has_one_writer(admin)
+        else:
             nobody_waits_for_a_file_on_its_way(store)
-        an_upload_asks_who_is_sending_when_its_file_is_written(store, admin)
+            an_upload_asks_who_is_sending_when_its_file_is_written(store, admin)
+            an_upload_whose_sender_hangs_up_is_stored_and_recorded_or_neither(store)
+        # MySQL has no limit of its own on a transaction that is idle.
+        if w.SERVER in ("postgres", "mariadb"):
+            a_session_the_database_ends_while_a_file_is_on_its_way_leaves_nothing(store)
     finally:
         server.terminate()
         try:
@@ -436,8 +641,8 @@ def main():
         with open(os.path.join(w.FOLDER, "site.log")) as log:
             print("".join(log.readlines()[-20:])[:3000])
         sys.exit(1)
-    print(f"All {w.checked} checks passed on {w.SERVER}: nobody waited for a file, and an upload asked who was sending "
-          f"when its file was written.")
+    print(f"All {w.checked} checks passed on {w.SERVER}: an upload asked who was sending when its file was written, and "
+          f"left nothing where it was refused or ended.")
 
 
 main()

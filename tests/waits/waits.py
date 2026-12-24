@@ -25,6 +25,9 @@ What is asked:
 - A save of a picture's title that meets a worker writing a size down waits for it, and is saved.
 - A change the server ends to break a deadlock is run again: the deadlock is made here, with a
   second connection, so that it is met in every run.
+- A wait for a row that the server ends by its own limit (two seconds here, set for the test's
+  database and taken off again) is not run again: a save and a deletion are answered after one
+  wait, with words to try again, and nothing is changed.
 - An upload that is refused when its file is written leaves no file in the store.
 - Spatie's own command for clearing media, run as a program, takes the library's items with
   their media.
@@ -382,6 +385,12 @@ def changes_of(email, role, admin):
     ]
 
 
+def owner_of(key):
+    """The key an item's media is owned under in Spatie's table: a number made for its upload,
+    which the item keeps."""
+    return int(sql(f"select owner from media_items where id = {int(key)}"))
+
+
 def item(key):
     """An item's title, or None when it is gone."""
     said = sql(f"select title from media_items where id = {int(key)}")
@@ -699,7 +708,7 @@ def changes_at_once_are_each_answered(admin):
             thread.join(timeout=120)
         holds(scenario, f"turn {turn}: both uploads were taken", len(taken) == 2, str(statuses["upload"]))
         for key, sent in pictures.items():
-            media = sql(f"select id from media where owner_kind = 'media_item' and owner_id = '{key}'")
+            media = sql(f"select id from media where owner_kind = 'media_item' and owner_id = '{owner_of(key)}'")
             stored = files_of(media) if media else []
             check(scenario, f"turn {turn}: the files of a picture that was taken", len(stored), 1)
             if len(stored) == 1:
@@ -719,7 +728,7 @@ def changes_at_once_are_each_answered(admin):
           f"saves {statuses['save']}, deletions {statuses['delete']}")
     check(scenario, "the manager's saves of the person", statuses["manager"], {302: 12})
     # An item and its file's record are written and deleted together, whatever was run again.
-    as_text = "cast(id as text)" if SERVER == "postgres" else "cast(id as char(20))"
+    as_text = "cast(owner as text)" if SERVER == "postgres" else "cast(owner as char(20))"
     check(scenario, "items without a record of their file, and records without an item",
           (sql(f"select count(*) from media_items where {as_text} not in (select owner_id from media "
                "where owner_kind = 'media_item')"),
@@ -953,7 +962,7 @@ def a_size_written_while_its_file_is_deleted_is_not_left_in_the_store():
     scenario = "a size and a deletion"
     arts = sign_in("author@example.test")
     key = uploaded(arts, f"Raced {uuid.uuid4().hex[:6]}.png", png(640, 480))
-    media = int(sql(f"select id from media where owner_kind = 'media_item' and owner_id = '{key}'"))
+    media = int(sql(f"select id from media where owner_kind = 'media_item' and owner_id = '{owner_of(key)}'"))
     check(scenario, "the picture's files before", len(files_of(media)), 1)
     check(scenario, "sizes that wait", sql("select count(*) from jobs where queue = 'media-sizes'"), "2")
     held = hold_row("media", media)
@@ -999,7 +1008,7 @@ def status_of(answer):
 
 def media_of(key):
     """The key of the record Spatie's library keeps for the item `key`."""
-    return int(sql(f"select id from media where owner_kind = 'media_item' and owner_id = '{int(key)}'"))
+    return int(sql(f"select id from media where owner_kind = 'media_item' and owner_id = '{owner_of(key)}'"))
 
 
 def a_change_that_is_refused_holds_nothing():
@@ -1204,11 +1213,10 @@ def a_change_the_server_ends_to_break_a_deadlock_is_run_again():
     saved; when the server ends the second connection instead, nothing was tested, and it is
     tried again.
 
-    On MySQL and MariaDB an upload is ended the same way, inside a statement that Spatie's
-    library sent: the second connection holds the place where the next record of Spatie's
-    table goes, the upload writes its item and waits for that place, and the second connection
-    asks for the item. The upload must be run again, its picture made again from the upload,
-    and stored once."""
+    On MySQL and MariaDB an upload was ended the same way while the library wrote its item
+    before the file. It writes its item last now, in a transaction of its own, so the same two
+    holds end nothing: the upload waits for the place of Spatie's next record and holds no row
+    of the library's meanwhile, and is stored once when the place is let go."""
     scenario = "a deadlock"
     arts = sign_in("author@example.test")
     ended_before = int(sql(DEADLOCKS) or 0)
@@ -1240,47 +1248,152 @@ def a_change_the_server_ends_to_break_a_deadlock_is_run_again():
                   (item(key), sql(NAME_OF.format(media_of(key)))), (f"Run again {mark}", f"Run again {mark}"))
             break
     holds(scenario, "the server ended the save in one of six tries, so that its being run again was tested", tested)
-    if SERVER != "postgres":
-        tested = False
-        for attempt in range(6):
-            mark = uuid.uuid4().hex[:6]
-            newest_item = int(sql("select coalesce(max(id), 0) from media_items"))
-            newest_media = int(sql("select coalesce(max(id), 0) from media"))
-            held = Held(f"select id from media where id > {newest_media} for update")
-            heavier(held)
-            before = waiting()
-            answered = {}
-            sent = png(80 + attempt, 60)
-            uploading = threading.Thread(target=lambda: answered.update(answer=upload(arts, f"Deadlocked {mark}.png", sent)),
-                                         daemon=True)
-            uploading.start()
-            survived = None
-            try:
-                if until_waiting(before + 1, "an upload that waits to write Spatie's record"):
-                    held.asks(f"select id from media_items where id > {newest_item} for update", "second")
-                    survived = held.answered("second")
-            finally:
-                held.release(keep=False)
-                uploading.join(timeout=120)
-            if survived:
-                tested = True
-                answer = answered.get("answer")
-                check(scenario, "the upload the server ended, run again", answer.status if answer else None, 201)
-                check(scenario, "items the upload left", sql(f"select count(*) from media_items where title = 'Deadlocked {mark}'"), "1")
-                if answer is not None and answer.status == 201:
-                    media = media_of(int(answer.json()["row"]["id"]))
-                    stored = files_of(media)
-                    check(scenario, "the files of the picture", len(stored), 1)
-                    if len(stored) == 1:
-                        with open(os.path.join(FOLDER, "storage", "app", "public", str(media), stored[0]), "rb") as file:
-                            holds(scenario, "the picture is stored as it was sent, made again from the upload", file.read() == sent)
-                break
-        holds(scenario, "the server ended the upload in one of six tries, so that its being run again was tested", tested)
     ended = int(sql(DEADLOCKS) or 0) - ended_before
-    holds(scenario, "the server counted the deadlocks it ended", ended >= (1 if SERVER == "postgres" else 2), str(ended))
+    holds(scenario, "the server counted the deadlock it ended", ended >= 1, str(ended))
+    if SERVER != "postgres":
+        # An upload met a deadlock the same way while the library wrote its item before the
+        # file: it held the item's row and waited for the place of Spatie's next record. It now
+        # writes nothing of the library's until its file is stored, so the same two holds of a
+        # second connection end nothing: the upload waits for the place and holds nothing the
+        # second connection could wait for.
+        mark = uuid.uuid4().hex[:6]
+        ended_before = int(sql(DEADLOCKS) or 0)
+        newest_item = int(sql("select coalesce(max(id), 0) from media_items"))
+        newest_media = int(sql("select coalesce(max(id), 0) from media"))
+        held = Held(f"select id from media where id > {newest_media} for update")
+        before = waiting()
+        answered = {}
+        sent = png(86, 60)
+        uploading = threading.Thread(target=lambda: answered.update(answer=upload(arts, f"Held back {mark}.png", sent)),
+                                     daemon=True)
+        uploading.start()
+        asked = None
+        try:
+            if until_waiting(before + 1, "an upload that waits to write Spatie's record"):
+                held.asks(f"select id from media_items where id > {newest_item} for update", "second")
+                asked = held.answered("second", seconds=10)
+                # Read past what is kept, as these two servers let another connection read.
+                check(scenario, "an upload that waits for the place of Spatie's next record: what the library has "
+                                "written of it", sql("set session transaction isolation level read uncommitted; "
+                                                     f"select count(*) from media_items where id > {newest_item}"), "0")
+        finally:
+            held.release(keep=False)
+            uploading.join(timeout=120)
+        holds(scenario, "a second connection that asks for the items' rows meanwhile is answered: the upload holds none",
+              asked is True, str(asked))
+        answer = answered.get("answer")
+        check(scenario, "the upload, once the place is let go", answer.status if answer else None, 201)
+        check(scenario, "items the upload left", sql(f"select count(*) from media_items where title = 'Held back {mark}'"), "1")
+        if answer is not None and answer.status == 201:
+            media = media_of(int(answer.json()["row"]["id"]))
+            stored = files_of(media)
+            check(scenario, "the files of the picture", len(stored), 1)
+            if len(stored) == 1:
+                with open(os.path.join(FOLDER, "storage", "app", "public", str(media), stored[0]), "rb") as file:
+                    holds(scenario, "the picture is stored as it was sent", file.read() == sent)
+        check(scenario, "deadlocks the server ended for that upload", int(sql(DEADLOCKS) or 0) - ended_before, 0)
     rest = worker("--queue=media,default,media-sizes", "--stop-when-empty")
     rest.wait(timeout=180)
     print(f"A deadlock made on purpose on {SERVER}: the server ended {ended}, and the change it ended was run again.")
+
+
+def said_to(session):
+    """What the change this session sent last was told: the form it was sent back to, or the
+    notice of an action, as the next page of the admin shows them."""
+    props = call(session, "GET", "/admin", inertia=True).json()["props"]
+    return json.dumps(props.get("errors")) + json.dumps(props.get("admin", {}).get("notice"))
+
+
+# What a person is told whose change met a row that someone else held for longer than the
+# database waits.
+BEING_CHANGED = "being changed by someone else just now"
+# How long the server waits for a row in this test, in seconds.
+LOCK_LIMIT = 2
+
+
+def lock_limit(seconds):
+    """Sets how long the server waits for a row, for the site's connections, or with `None`
+    takes the limit off again. The site's connections are ended, so that new ones carry it."""
+    if SERVER == "postgres":
+        sql(f"alter database {DATABASE} set lock_timeout = '{int(seconds)}s'" if seconds
+            else f"alter database {DATABASE} reset lock_timeout")
+        sql(f"select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = '{DATABASE}' "
+            "and pid <> pg_backend_pid()")
+    else:
+        # Fifty seconds is what both servers wait as they come.
+        sql(f"set global innodb_lock_wait_timeout = {int(seconds) if seconds else 50}")
+        for connection in sql(f"select id from information_schema.processlist where db = '{DATABASE}' "
+                              "and id <> connection_id()").split():
+            try:
+                sql(f"kill {int(connection)}")
+            except RuntimeError:
+                pass  # it ended by itself meanwhile
+    time.sleep(1)
+    # The site's pool opens again: its first requests may meet a connection that was ended.
+    for _ in range(4):
+        try:
+            call(client(), "GET", "/admin/login", timeout=30)
+        except OSError:
+            pass
+
+
+def a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again():
+    """The server waits only so long for a row: `innodb_lock_wait_timeout` on MySQL and MariaDB,
+    `lock_timeout` on PostgreSQL. A second connection holds a file's row for longer than that. An
+    editor's save of the file and an editor's deletion of it and of another file each wait once,
+    for the limit and no longer, and are told that the file is being changed by someone else and
+    to try again; nothing is changed, and nothing is run a second time."""
+    scenario = "a wait the server ends"
+    # Two sessions of the editor: each change is sent back to a page of its own session.
+    saver, deleter = sign_in("editor@example.test"), sign_in("editor@example.test")
+    mark = uuid.uuid4().hex[:6]
+    held_file, other = uploaded(saver, f"Held {mark}.pdf"), uploaded(saver, f"Beside {mark}.pdf")
+    title = item(held_file)
+    lock_limit(LOCK_LIMIT)
+    try:
+        limit = sql("show lock_timeout" if SERVER == "postgres" else "select @@global.innodb_lock_wait_timeout")
+        holds(scenario, "the limit is set", limit in (f"{LOCK_LIMIT}s", str(LOCK_LIMIT)), limit)
+        saver, deleter = sign_in("editor@example.test"), sign_in("editor@example.test")
+        control = call(saver, "PUT", f"/admin/media/{other}/edit", [("values[title]", f"Beside {mark}"), ("values[caption]", "x")])
+        holds(scenario, "a save that meets no held row is saved", control.status in (302, 303) and BEING_CHANGED not in said_to(saver),
+              str(control.status))
+        held = hold_row("media_items", held_file)
+        answers = {}
+
+        def sent(what, request):
+            started = time.time()
+            try:
+                status = request().status
+            except OSError as error:
+                status = type(error).__name__
+            answers[what] = (status, round(time.time() - started, 2))
+
+        # One after the other, so that each waits for the held row alone: PostgreSQL counts its
+        # limit anew for a change that first waited behind another change in the same queue.
+        try:
+            sent("save", lambda: call(
+                saver, "PUT", f"/admin/media/{held_file}/edit", [("values[title]", f"Waited {mark}")], timeout=90))
+            sent("deletion", lambda: call(
+                deleter, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", other), ("ids[]", held_file)], timeout=90))
+        finally:
+            held.release(keep=False)
+        for what, session in (("save", saver), ("deletion", deleter)):
+            status, took = answers.get(what, (None, 0))
+            holds(scenario, f"the {what} is answered as a refusal of its own form, not with the error page",
+                  status in (302, 303), str(status))
+            # One wait of the limit: under two of them, with room for a busy machine.
+            holds(scenario, f"the {what} waited once for the limit, and was not run again",
+                  LOCK_LIMIT - 0.5 <= took < 2 * LOCK_LIMIT - 0.3, f"{took} s with a limit of {LOCK_LIMIT} s")
+            told = said_to(session)
+            holds(scenario, f"the {what} is told that the file is being changed by someone else, and to try again",
+                  BEING_CHANGED in told and "ry again" in told, told[:300])
+        check(scenario, "the held file's title afterwards", item(held_file), title)
+        check(scenario, "the other file of the deletion afterwards", item(other), f"Beside {mark}")
+        check(scenario, "what waits at the server afterwards", waiting(), 0)
+        print(f"A wait the server ended on {SERVER} with a limit of {LOCK_LIMIT} s: the save was answered "
+              f"{answers.get('save')}, the deletion {answers.get('deletion')}.")
+    finally:
+        lock_limit(None)
 
 
 def files_in_the_store():
@@ -1330,6 +1443,7 @@ def main():
     a_title_saved_while_a_size_is_written_down_is_saved()
     titles_saved_while_sizes_are_made_are_each_saved()
     a_change_the_server_ends_to_break_a_deadlock_is_run_again()
+    a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again()
     spaties_own_command_takes_the_items_with_their_media()
 
     if wrong:
