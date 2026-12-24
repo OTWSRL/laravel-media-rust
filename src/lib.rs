@@ -25,6 +25,7 @@ mod item;
 mod jobs;
 mod kinds;
 mod name;
+mod own;
 mod picture;
 mod place;
 mod proof;
@@ -105,6 +106,12 @@ impl<U> MediaServiceProvider<U> {
     /// registers its own here, and doesn't put a `MediaLibrary` of its own into the container,
     /// which would take this one's place.
     ///
+    /// Three things of Spatie's library are this package's to set: the path generator, the
+    /// provider of disks, and the job that makes a size (`library.conversion_job(..)`). An
+    /// application that sets one of them here does not start, and is told which, and what to do
+    /// instead; nor does one that keeps a copy of the library made here, which has none of what
+    /// this package adds.
+    ///
     /// ```ignore
     /// providers.add(otwdesign_media::service_provider::<User>().library(|library| {
     ///     library.register_conversion("Article", Conversion::new("card").fit(Fit::Crop, 600, 400));
@@ -123,7 +130,8 @@ impl<U> MediaServiceProvider<U> {
     /// file is stored in, and found again in, the place an administrator chose on the Media
     /// Settings screen. The provider given here is asked about every disk that is not one of
     /// those places, as it would be without this package. One set with
-    /// `library.disk_provider(..)` inside [`library`](Self::library) would be replaced.
+    /// `library.disk_provider(..)` inside [`library`](Self::library) would be replaced, so the
+    /// application does not start with it and is told to hand it over here.
     #[must_use]
     pub fn disk_provider(mut self, provider: impl DiskProvider + 'static) -> Self {
         self.disks = place::Theirs(Some(Arc::new(provider)));
@@ -137,7 +145,8 @@ impl<U> MediaServiceProvider<U> {
     /// one given here, or Spatie's own, decides every path as it would without this package,
     /// and the package notes the path an upload's file is written to, so that the file can be
     /// removed when the upload fails after it was written. One set with
-    /// `library.path_generator(..)` inside [`library`](Self::library) would be replaced.
+    /// `library.path_generator(..)` inside [`library`](Self::library) would be replaced, so the
+    /// application does not start with it and is told to hand it over here.
     #[must_use]
     pub fn path_generator(mut self, generator: impl PathGenerator + 'static) -> Self {
         self.paths = Some(Arc::new(generator));
@@ -158,22 +167,22 @@ impl ServiceProvider for BuildsTheLibrary {
             let (configure, theirs, paths) = (configure.clone(), for_the_library.clone(), paths.clone());
             async move {
                 let mut library = MediaLibrary::from_config(app.config());
-                if let Some(configure) = configure {
-                    configure(&mut library);
-                }
-                sizes::register(&mut library);
-                // Where in a disk a file lies: the application's own answer, or Spatie's. The
-                // path an upload's file is written to is noted on the way: see `written`.
-                let paths = paths.unwrap_or_else(|| Arc::new(DefaultPathGenerator::default()));
-                library.path_generator(written::NotesThePath(paths));
-                // Where a file is stored and found again: the place an administrator chose, a
-                // disk the environment names, or one the application's own provider answers for.
-                let disks = place::Disks {
-                    disk: library.config.disk.clone(),
-                    sizes_disk: library.config.conversions_disk.clone(),
-                    theirs,
-                };
-                library.disk_provider(disks);
+                let configure = configure.unwrap_or_else(|| Arc::new(|_: &mut MediaLibrary| {}));
+                own::set_up(&mut library, configure.as_ref(), |library| {
+                    sizes::register(library);
+                    // Where in a disk a file lies: the application's own answer, or Spatie's. The
+                    // path an upload's file is written to is noted on the way: see `written`.
+                    let paths = paths.unwrap_or_else(|| Arc::new(DefaultPathGenerator::default()));
+                    library.path_generator(written::NotesThePath(paths));
+                    // Where a file is stored and found again: the place an administrator chose, a
+                    // disk the environment names, or one the application's own provider answers for.
+                    let disks = place::Disks {
+                        disk: library.config.disk.clone(),
+                        sizes_disk: library.config.conversions_disk.clone(),
+                        theirs,
+                    };
+                    library.disk_provider(disks);
+                })?;
 
                 Ok(library)
             }

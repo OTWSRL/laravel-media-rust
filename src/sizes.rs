@@ -161,6 +161,11 @@ pub(crate) fn register(library: &mut MediaLibrary) {
     }
 }
 
+/// Whether `name` is the name of one of the collections this package registers for its items.
+pub(crate) fn is_a_collection_of_the_librarys(name: &str) -> bool {
+    name == PLAIN || SIZES.iter().any(|size| size.name == name)
+}
+
 /// Whether Spatie's media library was built with this package's collections: see the provider.
 pub(crate) fn registered(library: &MediaLibrary) -> bool {
     let owner = spatie_medialibrary::ModelRef::new(OWNER, 0i64);
