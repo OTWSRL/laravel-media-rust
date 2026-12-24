@@ -1,7 +1,7 @@
 """How deep a deletion goes, against the site as cargo builds it for development.
 
 `./tests/waits/depth.sh <server>` runs this. It starts the site itself: with the stack a thread
-usually has, and with half of it. A thread the site's runtime starts takes its stack from
+usually has, and with three quarters of it. A thread the site's runtime starts takes its stack from
 RUST_MIN_STACK (two megabytes where that is not set), and the thread a console command runs on is
 the program's first, whose stack is the limit the program was started under.
 
@@ -13,11 +13,13 @@ Each time:
 - the library holds three hundred files, and Spatie's command for clearing media is run as a
   program of the site, under the same stack: it ends well, and no item and no record is left.
 
-The files are always uploaded to a site that runs with the usual stack. Built without
-optimisation, the admin's own handling of an upload takes more than half a thread's stack before
-the library is called at all, so a site held to half ends at the first upload whatever the
-library does: that is the admin's, and the library's own work is what is asked here. Signing in,
-the library's page and the deletion itself run with half.
+The files are always uploaded to a site that runs with the usual stack: the library's own work on
+a deletion is what is asked here. What the admin's own layers take in front of it is not little
+in a build without optimisation. Measured on SQLite, the least stack a thread needs, on the
+admin's 0.2.0 with its 0.1.1 merged in: 1.2 MB to sign in, for the library's page, a save and a
+deletion alike, and 1.36 MB for an upload; built with optimisation, 0.38 and 0.41 MB. (Before the
+merge a sign-in took 0.95 MB, and the deletion was run with half a thread's stack.) The command,
+which no layer of the admin's stands in front of, runs with half the program's.
 
 With a second argument, a number of bytes, the deletion and the command run with that stack and
 no other: how `./tests/waits/depth.sh postgres 786432` looks for the least they need.
@@ -176,7 +178,7 @@ def main():
         a_deletion_of_the_most_files_and_spaties_command(once, once / USUAL, f"a stack of {once} bytes")
     else:
         a_deletion_of_the_most_files_and_spaties_command(None, None, "the stack a thread usually has")
-        a_deletion_of_the_most_files_and_spaties_command(USUAL // 2, 0.5, "half the stack a thread usually has")
+        a_deletion_of_the_most_files_and_spaties_command(USUAL * 3 // 4, 0.5, "three quarters of the stack a thread usually has")
     if w.wrong:
         print(f"\n{len(w.wrong)} of {w.checked} checks failed on {w.SERVER}:")
         for line in w.wrong:
@@ -184,7 +186,7 @@ def main():
         with open(os.path.join(w.FOLDER, "site.log")) as log:
             print("".join(log.readlines()[-12:])[:2000])
         sys.exit(1)
-    print(f"All {w.checked} checks passed on {w.SERVER}: the largest deletions there are fit a thread's stack, and half of it.")
+    print(f"All {w.checked} checks passed on {w.SERVER}: the largest deletions there are fit a thread's stack, and three quarters of it.")
 
 
 main()

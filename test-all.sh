@@ -17,7 +17,7 @@
 # writer (the same site and port, and a proxy in front of the store on 127.0.0.1:9963, started
 # and stopped by tests/waits/slow.sh), the test of copies that are told to stop while a change is
 # on its way, on each of the four databases (the same site and ports, tests/waits/stops.sh), the largest
-# deletions against the site with half a thread's stack (tests/waits/depth.sh), the browser
+# deletions against the site with three quarters of a thread's stack (tests/waits/depth.sh), the browser
 # tests of the library's screens (the example site on 127.0.0.1:8961, started and stopped by
 # the test runner), and the two-copy test: the example site built into an image, two web copies
 # behind a load balancer and a queue worker, their rows in PostgreSQL and their files in MinIO.
@@ -357,7 +357,7 @@ for server in sqlite postgres mysql mariadb; do
 done
 
 # The largest deletions there are, against the site as cargo builds it for development, where a
-# long chain of calls takes the most stack: with the stack a thread usually has, and with half.
+# long chain of calls takes the most stack: with the stack a thread usually has, and with three quarters.
 for server in sqlite postgres mysql mariadb; do
     step "How deep a deletion goes, on $server"
     ./tests/waits/depth.sh "$server"

@@ -738,7 +738,7 @@ What several copies cost, as Spatie's library works:
   A deletion is a long chain of calls, and a program built without optimisation keeps the most of each on a
   thread's stack: `tests/waits/depth.sh` deletes the most files one request may name, two hundred, and runs the
   command over three hundred, against the site as cargo builds it for development, on each database, with the
-  stack a thread usually has and again with half of it.
+  stack a thread usually has and again with three quarters of it.
 - A copy that dies while Spatie's library writes a file leaves a file nothing points to. Spatie's
   `media-library:clean` finds such files; it asks for every writer to be stopped while it runs. A copy that dies
   between Spatie's record of a file and the library's own item leaves the file with Spatie's record and no item, and
@@ -1242,7 +1242,7 @@ places two administrators change at once (`tests/waits/places.sh`, the same way)
 that is slow (`tests/waits/slow.sh`: the same site on each of the three servers, with its files in the bucket
 behind a proxy that hands a megabyte a second on, and on SQLite with its files in a folder and the database's one
 writer held back), the test of copies that are told to stop while a change is on its way
-(`tests/waits/stops.sh`, on each of the four databases), the largest deletions with half a thread's stack
+(`tests/waits/stops.sh`, on each of the four databases), the largest deletions with three quarters of a thread's stack
 (`tests/waits/depth.sh`), the browser tests of the
 library's screens (`e2e/media.spec.ts`, Playwright, against the example site in `site/` on SQLite), and the
 two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,

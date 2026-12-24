@@ -7,7 +7,7 @@
 # site there with a stack overflow, at the first deletion. So the largest deletions there are
 # are run here against the site as cargo builds it for development: the most files one request
 # may name, and the command over a library of three hundred, each with the stack a thread
-# usually has and again with half of it. tests/waits/depth.py asks that each is answered as
+# usually has and again with three quarters of it. tests/waits/depth.py asks that each is answered as
 # done and that the site is still there, and says why the files are uploaded with the usual
 # stack both times.
 #
