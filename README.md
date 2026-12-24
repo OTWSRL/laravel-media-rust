@@ -1053,7 +1053,8 @@ MinIO on the same machine over plain `http`; the median of ten, in each of three
 on the environment's disk and 6.5 to 7.4 ms in a saved place; a page of forty files 3.5 to 3.8 ms where every file
 is on the environment's disk and 3.9 to 4.3 ms where every file is in a saved place. Against a real service each
 such request also opens a connection of its own, with a TLS handshake: that was not measured, since the tests use
-no real bucket.
+no real bucket. (It was measured on 24 December 2026, before SQLite stopped taking a bucket: the difference is the
+place's, whatever the database, and was not measured again on a server.)
 
 **What it adds to a build.** Measured on an application with the admin alone, built for release from nothing on an
 M2 Max with three jobs and other work running beside it: the package and what it brings (Spatie's library, the
