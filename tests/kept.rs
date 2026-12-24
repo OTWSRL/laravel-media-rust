@@ -229,3 +229,44 @@ async fn the_path_noted_for_an_upload_is_the_path_its_file_is_written_to(app: Ap
 
     Ok(())
 }
+
+/// A copy that is killed between Spatie's record of a file and the library's own item leaves
+/// the file and the record, and no item. No screen lists it, and Spatie's own command removes
+/// it by the record's key: the record at once, the file when the worker has run.
+#[laravel::test(app = listening)]
+async fn a_file_left_with_a_record_and_no_item_is_removed_by_spaties_own_command(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let kept = uploaded(&app, &arts, "kept.pdf", &files::pdf()).await;
+    // What such a copy leaves: a file added through Spatie's library under the library's owner
+    // kind and a key that no item has.
+    let library = laravel::resolve::<spatie_medialibrary::MediaLibrary>().await?;
+    let left = library
+        .add_media_from_bytes(
+            &spatie_medialibrary::ModelRef::new(otwdesign_media::OWNER, 4_611_686_018_000_000_002_i64),
+            "left.pdf",
+            files::pdf(),
+        )
+        .to_media_collection("file", None)
+        .await?;
+    assert_eq!(stored_files().await.len(), 2);
+    // The library lists what has an item, and answers as ever.
+    let list = page(&app, &arts, "/admin/media?mode=list").await;
+    assert_eq!(titles(&list), ["kept"]);
+
+    app.command(&format!("media-library:clear media_item --ids {} --force", left.id))
+        .await
+        .assert_successful();
+    work(&app).await;
+
+    assert!(library.find(left.id).await.is_err(), "the record is still there");
+    let kept_media = media_of(kept).await.expect("the other file's media");
+    assert_eq!(stored_files().await, [kept_media.original_path]);
+    assert!(item(kept).await.is_some());
+    assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
+
+    Ok(())
+}

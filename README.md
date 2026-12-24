@@ -203,7 +203,8 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   recorded, or neither (`tests/waits/slow.py` hangs up at four moments of a file's way, on the three servers).
 - *The copy is killed* between Spatie's commit and the item's: the file and Spatie's record of it are there and no
   item is. No screen lists it. Spatie's table names it, under the owner kind `media_item` and a key no item has,
-  and `media-library:clear` with its key removes the record and the file.
+  and Spatie's own command removes the record and, by the worker, the file: `media-library:clear media_item
+  --ids <the record's key> --force` (`tests/kept.rs` leaves such a record and runs it).
 
 **It is a look, and it holds nothing.** The person's own row is read and not locked, so no request of theirs, and
 nobody else's, waits for a change of theirs: while one person's file of nine megabytes was nine seconds on its way
@@ -283,9 +284,8 @@ whoever runs it lets it: `innodb_lock_wait_timeout` on MySQL and MariaDB (fifty 
 `lock_timeout` on PostgreSQL, the busy timeout of SQLite. When it gives up (1205, 55P03, SQLite's busy), the change
 ends there, with nothing changed, and the person is told in the form their address answers a refusal: a save's
 form comes back with what was typed and "Nothing was saved: this file is being changed by someone else just now.
-Try again in a moment."; a deletion and a change of the storages say the same as their notice. After the last try
-of a deadlock the answer is those words too, and not the error page. The status is the one a refused form has, not
-`503`: the admin draws a status of its own as its error page and takes the form away. `tests/waits/waits.py` sets
+Try again in a moment."; a deletion and a change of the storages say the same as their notice. The status is the
+one a refused form has, not `503`: the admin draws a status of its own as its error page and takes the form away. `tests/waits/waits.py` sets
 the limit to two seconds on each of the three servers and holds a file's row from a second connection: a save and
 a deletion are each answered after one wait, with those words, and nothing is changed. (Run again as a deadlock
 is, they were answered with the error page after five waits: ten seconds there, and four minutes at the servers'
@@ -721,8 +721,7 @@ answers with.
   "Test connection" and a saved bucket's own form (its keys, its public address) stay: old files are served from
   it, and deleted from it.
 - A deletion of a file that lies in a bucket, on SQLite, removes the items' rows in its transaction and the files
-  afterwards, by the worker or, with the `sync` queue, once the transaction is kept: no request to the bucket is
-  made while SQLite's writer is held.
+  afterwards: by the worker, or, with the `sync` queue, once the transaction is kept.
 
 `tests/sqlite.rs` asks all of it on SQLite, in the quick check, and the part about files that lie in a bucket in
 the whole script, against the test store.
