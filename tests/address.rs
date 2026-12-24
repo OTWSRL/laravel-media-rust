@@ -9,6 +9,7 @@ use std::sync::{Mutex, Once};
 
 use common::*;
 use laravel::testing::prelude::*;
+use otwdesign_admin::RegistersAdmin;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -72,6 +73,11 @@ fn served_from(address: &str, folder: &str) -> Application {
 
 /// The same, with further settings.
 fn served_from_with(address: &str, folder: &str, further: &[(&str, &str)]) -> Application {
+    served_from_beside(address, folder, further, &[])
+}
+
+/// The same, in an application that named the sites `named` for pictures itself.
+fn served_from_beside(address: &str, folder: &str, further: &[(&str, &str)], named: &[String]) -> Application {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| tracing::subscriber::set_global_default(Kept).expect("no other log is installed"));
     // With its rows in SQLite the application does not start with its files in a bucket: the
@@ -80,7 +86,13 @@ fn served_from_with(address: &str, folder: &str, further: &[(&str, &str)]) -> Ap
         return create();
     }
 
+    let named = named.to_vec();
     bare()
+        .with_services(move |app| {
+            for site in &named {
+                app.admin().pictures_from(site).expect("a site that is named and fits");
+            }
+        })
         .with_env("MEDIA_DISK", "s3")
         .with_env("AWS_BUCKET", "my-bucket")
         .with_env("AWS_DEFAULT_REGION", "us-east-1")
@@ -171,6 +183,23 @@ fn at_an_ipv6_address_for_the_sizes_too() -> Application {
     served_from_with("http://[::1]:9842/media", "", &[("MEDIA_CONVERSIONS_DISK", "s3")])
 }
 
+/// Ten sites of the application's own, a hundred bytes each with the space in front of it: they
+/// leave 24 of the 1,024 bytes one answer names.
+fn sites_of_the_applications_own() -> Vec<String> {
+    (0..10)
+        .map(|number| format!("https://pictures{number}.example.org/{}/", "a".repeat(68)))
+        .collect()
+}
+
+fn beside_sites_that_leave_no_room() -> Application {
+    served_from_beside(
+        "https://crowded.example.com/media",
+        "",
+        &[],
+        &sites_of_the_applications_own(),
+    )
+}
+
 fn with_a_user_in_it() -> Application {
     served_from("https://someone:a-made-up-word@storage.example.com/media", "")
 }
@@ -215,6 +244,29 @@ async fn an_address_two_disks_share_is_warned_of_once(app: Application) -> larav
         return Ok(());
     }
     starts_without_the_address(&app, "[::1]:9842").await;
+
+    Ok(())
+}
+
+/// One answer names so many bytes of picture sources, and the application's own were first.
+#[laravel::test(app = beside_sites_that_leave_no_room)]
+async fn an_address_that_does_not_fit_beside_the_applications_own_sites_does_not_stop_the_application(
+    app: Application,
+) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
+    app.command("migrate:status").await.assert_successful();
+    let policy = policy(&app).await;
+    let named = sites_of_the_applications_own();
+    assert!(named.iter().all(|site| policy.contains(site)), "{policy}");
+    assert_eq!(policy.matches("http").count(), named.len(), "{policy}");
+    let warned = warned_of("crowded.example.com");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].contains("will not show") && warned[0].contains("does not fit beside the sites already named"),
+        "{warned:?}"
+    );
 
     Ok(())
 }
