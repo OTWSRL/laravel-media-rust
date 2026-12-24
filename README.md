@@ -556,7 +556,8 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and for a store that isn't Amazon's `AWS_ENDPOINT` and
   `AWS_USE_PATH_STYLE_ENDPOINT=true`. `AWS_URL` is the address a browser reaches the files at, such as a content
   delivery network's. The framework sends no ACL with a file: the bucket's own policy decides who reads it. Let
-  anyone read a file by its address, and nobody list the bucket.
+  anyone read a file by its address, and nobody list the bucket. A bucket goes with a database server: with the
+  rows in SQLite the application does not start with `MEDIA_DISK` on one ("SQLite: files on this server's disk").
 - **The local disk** (`public`, the default) is for one server and for development. The framework serves it under
   `/storage`, and the library then names each file by its path alone, whatever host a request claimed.
 - **The queue is in the database** (`QUEUE_CONNECTION=database`) or in Redis, where the worker finds it. With `sync`
@@ -660,7 +661,9 @@ What several copies cost, as Spatie's library works:
 ## Where the files are kept
 
 A new installation keeps its files where the environment says (`MEDIA_DISK` and the framework's `AWS_…`), and goes
-on doing so until an administrator chooses a place on the **Media Settings** screen. From then on the screen
+on doing so until an administrator chooses a place on the **Media Settings** screen. (With the site's database in
+SQLite that place is this server's disk, by the environment and on the screen: "SQLite: files on this server's
+disk", below.) From then on the screen
 decides, in every copy of the application and in every worker at once: what was chosen is in the database, each
 request and each job reads it there, and nothing of it is kept in a file or in a process.
 
