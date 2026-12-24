@@ -260,11 +260,18 @@ async fn a_site_moved_to_sqlite_with_a_bucket_chosen_starts_refuses_uploads_and_
         assert_eq!(new_files_go_to().await, Some(bucket), "the choice was changed");
     }
     // A saved bucket's connection can still be tested there: its old files are served from it.
+    // The action is not refused for the database's sake: with the store's key it says that the
+    // connection works, and without one that the keys can't be read.
     let tested = act(&app, &adas, "test", &bucket.to_string()).await;
     tested.assert_redirect();
-    let said = told(&app, &tested, "/admin/media-settings").await;
+    let said = notice(&app, &tested, "/admin/media-settings").await.to_string();
+    assert!(!said.contains("SQLite"), "{said}");
     assert!(
-        !said.contains("SQLite is one server's file") || said.contains("The connection"),
+        said.contains(if keys.is_some() {
+            "The connection works"
+        } else {
+            "keys can't be read"
+        }),
         "{said}"
     );
 
