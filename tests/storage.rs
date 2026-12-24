@@ -429,8 +429,20 @@ async fn only_who_holds_the_capability_sees_the_screen_or_reaches_one_of_its_add
         ("Lib", false),
     ] {
         let session = enter(&app, name).await;
-        let menu = page(&app, &session, "/admin/profile").await["admin"]["menu"].to_string();
-        assert_eq!(menu.contains("Media Settings"), allowed, "{name}: {menu}");
+        // Under Media in the menu. For someone without the library, Media itself leads there.
+        let menu = page(&app, &session, "/admin/profile").await["admin"]["menu"].clone();
+        let item = menu
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"] == "media-settings")
+            .map(|item| (item["label"].as_str().unwrap(), item["under"].as_str()));
+        let expected = match name {
+            "Ada" => Some(("Media Settings", Some("media"))),
+            "Kay" => Some(("Media", None)),
+            _ => None,
+        };
+        assert_eq!(item, expected, "{name}: {menu}");
         let expected = if allowed { 200 } else { 403 };
         for path in ["/admin/media-settings", "/admin/media-settings/new"] {
             let answer = visit(&app, &session, path).await;

@@ -118,8 +118,8 @@ application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and
   dialog to choose a file or upload one, and puts the picture into the text with its alternative text, in the size
   and on the side chosen. Any other file goes in as a link.
 
-**Media Settings** in the menu, at `{admin}/media-settings`, for administrators: where the library keeps its files.
-See "Where the files are kept" below.
+**Media Settings** under Media in the menu, at `{admin}/media-settings`, for administrators: where the library keeps
+its files. See "Where the files are kept" below.
 
 ## Roles and capabilities
 

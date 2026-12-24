@@ -253,6 +253,8 @@ test('whoever may not upload has no library, and an author\'s file is their own'
 test('an administrator chooses where new files are kept, and a bucket is not added where it would not be saved', async ({ page, browser }) => {
     const problems = problemsOf(page);
     await signIn(page, 'admin@example.test');
+    // It stands under Media, and shows beside the menu while the pointer is there.
+    await page.locator('#adminmenu').getByRole('link', { name: 'Media', exact: true }).hover();
     await page.getByRole('link', { name: 'Media Settings' }).click();
     await expect(page.getByRole('heading', { name: 'Media Settings', level: 1 })).toBeVisible();
 

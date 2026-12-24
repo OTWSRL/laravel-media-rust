@@ -219,7 +219,7 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         capability::register(admin);
         admin.resource(Library::<U>::new(largest)).icon("media").order(10);
         admin.library(screen::SLUG);
-        admin.resource(settings::Storage::<U>::new()).icon("settings").order(11);
+        admin.resource(settings::Storage::<U>::new()).under(screen::SLUG);
         // How many changes each person has on their way in this copy: see `actor::OnTheirWay`.
         app.singleton(|_| async { Ok(actor::OnTheirWay::default()) });
         app.migrations().add(migrations());
