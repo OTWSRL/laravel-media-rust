@@ -453,7 +453,7 @@ fn a_character_the_database_cant_keep(error: &laravel::Error) -> bool {
 ///
 /// `each_by_itself`: one statement for each key, where the database holds what it looks at
 /// ([`holds_what_it_looks_at`]). A statement that names one key looks at one row.
-async fn hold_media(owners: &[i64], keys: &[i64], each_by_itself: bool) -> laravel::Result<Vec<Media>> {
+pub(crate) async fn hold_media(owners: &[i64], keys: &[i64], each_by_itself: bool) -> laravel::Result<Vec<Media>> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
@@ -824,7 +824,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 Err(error) => {
                     // No item: the file Spatie's library stored is taken back, here, by the task
                     // that runs to its end, outside any transaction.
-                    written::take_back(&library, &media, arrived.id).await;
+                    written::take_back(&library, &media, owner, arrived.id).await;
                     // Refused: the person may no longer upload, or is no longer who the request
                     // was let in as. Answered as that.
                     if error.status().is_client_error() {
@@ -1089,8 +1089,8 @@ impl<U: AdminUser> Resource for Library<U> {
                                 not_now(&arrived, Some(*storage), *why, "Nothing was deleted.").await?,
                             ));
                         }
-                        None => break Err(error),
-                    },
+                        break Err(error);
+                    }
                 }
             };
             let deleted = match done {

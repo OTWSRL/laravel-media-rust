@@ -9,7 +9,8 @@
 //!
 //! The library's own deletion removes its items itself, all of them in one statement, and
 //! says so for as long as it has Spatie's library delete their media: the listener then does
-//! nothing, and a deletion runs the queries it ran before.
+//! nothing, and a deletion runs the queries it ran before. An upload that is taken back says
+//! nothing of the kind: its item is not there as far as anyone knows, and the listener looks.
 
 use laravel::event::Event;
 use spatie_medialibrary::{MediaEvent, ModelKey};
@@ -59,7 +60,7 @@ pub(crate) async fn the_item_goes_too(event: Event<MediaEvent>) -> laravel::Resu
     // own deletion. A media whose upload has not written its item yet removes nothing here.
     let removed = Box::pin(Item::query().filter(Item::owner.eq(owner)).delete()).await?;
     if removed > 0 {
-        tracing::info!(media = %event.media.id, "Media: an item was removed with its media, which was deleted outside the library's screen");
+        tracing::info!(media = %event.media.id, "Media: an item was removed with its media, which was not deleted on the library's screen");
     }
 
     Ok(())

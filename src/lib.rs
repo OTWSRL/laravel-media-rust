@@ -18,6 +18,8 @@ mod actor;
 pub mod capability;
 mod config;
 mod gone;
+#[cfg(test)]
+mod hosted;
 mod intake;
 mod item;
 mod jobs;
@@ -34,6 +36,10 @@ mod sizes;
 mod start;
 mod when;
 mod written;
+
+// The tests' helpers know this crate by its name, also where they are part of it.
+#[cfg(test)]
+extern crate self as otwdesign_media;
 
 use std::collections::BTreeSet;
 use std::fmt;

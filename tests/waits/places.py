@@ -25,6 +25,8 @@ What is asked:
   it is written, since another place's address grew meanwhile, is refused.
 - One administrator has two changes of the places on their way, and a third is refused at once,
   whichever change of the places it is.
+- A change that waits for longer than the server waits for a row, or than it lets a statement take,
+  is answered after that one wait, with words to try again, and the table is as it was.
 
 The store's key and secret come in MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET and the test
 accounts' password in WAITS_PASSWORD; none is printed.
@@ -372,18 +374,22 @@ def one_administrator_has_two_changes_of_the_places_on_their_way(admin, second):
     w.sql("delete from media_storage")
 
 
-def a_change_whose_wait_the_server_ends_is_told_to_try_again(admin, second):
-    """The server waits only so long for a row (two seconds here, set for the test's database and
-    taken off again). A place's row is held from a second connection for longer. Each change of
-    the places there is waits for it once, for the limit and no longer, and is told that the
-    storages are being changed by someone else and to try again; the table is as it was."""
-    w.lock_limit(w.LOCK_LIMIT)
+def a_change_whose_wait_the_server_ends_is_told_to_try_again(admin, second, kind):
+    """The server waits only so long for a row (`wait`), or lets a statement take only so long, a
+    wait included (`statement`): two seconds here, set for the test's database and taken off
+    again. A place's row is held from a second connection for longer. Each change of the places
+    there is waits for it once, for the limit and no longer, and is told to try again: that the
+    storages are being changed by someone else, or that the database did not finish it in time,
+    as the server says it. The table is as it was."""
+    words = "storages are being changed by someone else just now" if kind == "wait" else w.OUT_OF_TIME
+    limited = "waits" if kind == "wait" else "lets a statement take"
+    w.server_limit(kind, w.LOCK_LIMIT)
     try:
         for number in range(6):
             w.sql("delete from media_storage")
             base = added(admin, f"{FOLDER}/base-{uuid.uuid4().hex[:6]}", use_now=True)
             name, prepare, send, _ = changes(admin, second)[number]
-            scenario = f"{name}, while a place is held for longer than the server waits"
+            scenario = f"{name}, while a place is held for longer than the server {limited}"
             prepare()
             # The password was typed lately, so that the change itself is what is timed.
             w.call(second, "POST", "/admin/confirm", {"password": w.PASSWORD})
@@ -401,11 +407,10 @@ def a_change_whose_wait_the_server_ends_is_told_to_try_again(admin, second):
             w.holds(scenario, "it waited once for the limit, and was not run again",
                     w.LOCK_LIMIT - 0.5 <= took < 2 * w.LOCK_LIMIT - 0.3, f"{took} s with a limit of {w.LOCK_LIMIT} s")
             told = said(second)
-            w.holds(scenario, "it is told that the storages are being changed by someone else, and to try again",
-                    "storages are being changed by someone else just now" in told and "ry again" in told, told[:300])
+            w.holds(scenario, f"it is told that \"{words}\", and to try again", words in told and "ry again" in told, told[:300])
             w.check(scenario, "the table afterwards", table(), before_it)
     finally:
-        w.lock_limit(None)
+        w.server_limit(kind, None)
         w.sql("delete from media_storage")
 
 
@@ -418,7 +423,8 @@ def main():
         no_more_than_twelve_places_where_it_is_written(admin)
         a_place_that_no_longer_fits_when_it_is_written_is_refused(admin)
         one_administrator_has_two_changes_of_the_places_on_their_way(admin, second)
-        a_change_whose_wait_the_server_ends_is_told_to_try_again(admin, second)
+        a_change_whose_wait_the_server_ends_is_told_to_try_again(admin, second, "wait")
+        a_change_whose_wait_the_server_ends_is_told_to_try_again(admin, second, "statement")
     finally:
         w.role_of(SECOND, w.sign_in(ADMIN), "editor")
 

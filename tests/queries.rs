@@ -8,8 +8,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use common::files;
 use common::*;
 use laravel::db;
+use laravel::event::Event as Sent;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use spatie_medialibrary::MediaEvent;
+
+/// What a statement of a test's own has in it, by which it is not counted.
+const THE_TESTS_OWN: &str = "/* the test's own */";
 
 /// Every query run since the last `take`.
 #[derive(Clone, Default)]
@@ -37,9 +42,10 @@ impl Queries {
             .into_iter()
             .filter(|sql| {
                 let sql = sql.trim_start().to_lowercase();
-                ["select", "insert", "update", "delete"]
-                    .iter()
-                    .any(|verb| sql.starts_with(verb))
+                !sql.contains(THE_TESTS_OWN)
+                    && ["select", "insert", "update", "delete"]
+                        .iter()
+                        .any(|verb| sql.starts_with(verb))
             })
             .collect()
     }
@@ -350,6 +356,63 @@ const REFUSED_SAVE: usize = 4;
 /// whose the file is. No row is held for it and the person is not read again: with the
 /// refusal left to the look behind the held row, it would be seven and more.
 const REFUSED_SAVE_AT_THE_LIBRARYS_OWN_DOOR: usize = 4;
+
+/// The host, listening for a file that was added: whoever sends `Demoted meanwhile` has no role
+/// any more by the time the file is written.
+fn demoting() -> Application {
+    bare()
+        .with_services(|app| {
+            app.events().listen_at_dispatch(async |event: Sent<MediaEvent>| {
+                if event.name == "media.added" && event.media.name == "Demoted meanwhile" {
+                    db::connection(&driver())?
+                        .query("DELETE FROM model_has_roles /* the test's own */")
+                        .delete()
+                        .await?;
+                }
+
+                Ok(())
+            });
+        })
+        .create()
+}
+
+/// An upload whose sender lost the right while the file was written runs what an upload runs but
+/// for its item's row, and then takes the file back: Spatie's record held by its key, read and
+/// removed, and the item looked for, which a commit whose answer was lost may have kept. It was
+/// two fewer while the record was removed without being held and the item was not looked for.
+#[laravel::test(app = demoting)]
+async fn an_upload_that_is_taken_back_runs_a_fixed_number_of_queries(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    people().await?;
+    let arts = enter(&app, "Art").await;
+    let _queue = laravel::queue::fake();
+    let queries = Queries::listen();
+
+    let refused = upload(&app, &arts, "Demoted meanwhile.pdf", &files::pdf()).await;
+
+    let ran = queries.take();
+    assert_eq!(refused.status().as_u16(), 403, "{}", refused.text());
+    // On MySQL Spatie's record is read once more after it is written.
+    let runs = UPLOAD - 1 + TAKEN_BACK + usize::from(driver() == "mysql");
+    assert_eq!(
+        ran.len(),
+        runs,
+        "an upload that is taken back ran:\n  {}",
+        ran.join("\n  ")
+    );
+    // The record is held by its key. The item is looked for by the number made for this upload,
+    // which is unique in its table, and removed where it is.
+    let of_the_item = |sql: &&String| sql.to_lowercase().starts_with("delete") && sql.contains("media_items");
+    assert_eq!(ran.iter().filter(of_the_item).count(), 1);
+    let ran: Vec<String> = ran.into_iter().filter(|sql| !of_the_item(&sql)).collect();
+    assert_holds_rows_by_their_keys_alone(&ran, 1);
+    assert_eq!((rows("media").await, rows("media_items").await), (0, 0));
+
+    Ok(())
+}
+
+/// What taking an upload back runs: see the test above.
+const TAKEN_BACK: usize = 4;
 
 /// Every statement among `ran` that holds rows for the rest of its transaction, a reading that
 /// holds or a deletion of items, names them by their key and by nothing else, and there are

@@ -1,4 +1,5 @@
-//! The worker's job for one size of one picture, on a lane of its own.
+//! The worker's jobs of this package's own: one size of one picture, on a lane of its own, and
+//! the removal of a file that nothing names.
 //!
 //! Spatie's media library puts everything it queues on one queue: the sizes of new pictures,
 //! and the removal of deleted files. Whoever uploads many pictures would then keep a deleted
@@ -12,9 +13,15 @@
 //! differs in one thing: a picture that can't be decoded ends it. Trying such a picture again
 //! gives the same answer, so nothing is retried and no failed job is kept; the picture stays in
 //! the library, shown as it is.
+//!
+//! A removal of a deleted file is Spatie's own job, and it carries the file's record. An upload
+//! that failed while its file was written has no record, and when the store does not let the
+//! request remove what was written, [`RemoveFile`] goes on trying.
 
 use laravel::container::Inject;
-use spatie_medialibrary::{Conversion, Error, MediaLibrary};
+use spatie_medialibrary::{Conversion, Error, Media, MediaLibrary};
+
+use crate::place;
 
 /// The queue the sizes of pictures wait on. A worker takes it after Spatie's own queue, on
 /// which the files of deleted items are removed, and after the application's own.
@@ -67,6 +74,84 @@ impl MakeSize {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+/// The removal of a file that an upload wrote and that no record names, on the queue Spatie's
+/// own removals wait on.
+///
+/// It is queued when a store took an upload's file, the upload failed all the same, and the
+/// store did not let the request remove the file at that moment. It carries what names the
+/// file, and what its record would be known by if there were one.
+///
+/// Its tries reach over six hours and a half, so that a store which is away for a while has the
+/// file taken from it when it is back. After the last it lies in `failed_jobs`, which names the
+/// file, and `queue:retry` runs it again.
+#[derive(Debug, laravel::queue::Queueable)]
+pub(crate) struct RemoveFile {
+    /// The key Spatie's table gave the record that was not kept.
+    pub media_id: i64,
+    /// The record's own uuid, which its file's path has in it.
+    pub uuid: String,
+    /// The disk the file lies on, as its record would name it.
+    pub disk: String,
+    /// Where it lies there.
+    pub path: String,
+}
+
+impl RemoveFile {
+    /// The removal of the file that `noted` was written for.
+    pub(crate) fn of(noted: &Media) -> Self {
+        Self {
+            media_id: noted.id,
+            uuid: noted.uuid.to_string(),
+            disk: noted.disk.clone(),
+            path: noted.original_path.clone(),
+        }
+    }
+}
+
+#[laravel::queue::job(
+    name = "media.remove",
+    tries = 8,
+    backoff = [10.seconds(), 1.minutes(), 5.minutes(), 30.minutes(), 2.hours()]
+)]
+impl RemoveFile {
+    /// Removes the file, unless a record names it. The request that queued this found none, or
+    /// could not ask: it is asked again here, each time, before anything is removed. A database
+    /// may have given the key to another upload's record meanwhile, as SQLite does, so a record
+    /// is this file's by its uuid.
+    async fn handle(self, library: Inject<MediaLibrary>) -> laravel::Result<()> {
+        match library.find(self.media_id).await {
+            Ok(kept) if kept.uuid.to_string() == self.uuid => {
+                tracing::warn!(
+                    media = %self.media_id,
+                    "Media: a file that was to be removed has a record, and is left where it is"
+                );
+
+                return Ok(());
+            }
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(unasked) => return Err(unasked.into()),
+        }
+        place::remove_file(&self.disk, &self.path).await?;
+        tracing::info!(
+            disk = %self.disk,
+            path = %self.path,
+            "Media: a file that an upload left in the store was removed"
+        );
+
+        Ok(())
+    }
+}
+
+/// Puts `removal` on the queue Spatie's library puts its own removals on.
+pub(crate) async fn remove_later(library: &MediaLibrary, removal: RemoveFile) -> laravel::Result<()> {
+    let mut queued = laravel::queue::dispatch(removal).on_queue(&library.config.queue_name);
+    if let Some(connection) = &library.config.queue_connection {
+        queued = queued.on_connection(connection);
+    }
+
+    queued.await.map(drop)
 }
 
 /// Hands Spatie's library this package's job for every size it queues.

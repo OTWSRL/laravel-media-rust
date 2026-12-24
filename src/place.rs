@@ -773,7 +773,6 @@ impl DiskProvider for Disks {
 /// Removes exactly the files `media` names, each from the disk it is recorded on, as Spatie's
 /// own remover of exact files does for disks of the configuration.
 pub(crate) async fn remove_files(media: &Media) -> laravel::Result<()> {
-    let theirs = laravel::resolve::<Theirs>().await?;
     let mut files = vec![(&media.disk, &media.original_path)];
     files.extend(
         media
@@ -791,22 +790,30 @@ pub(crate) async fn remove_files(media: &Media) -> laravel::Result<()> {
     files.sort();
     files.dedup();
     for (disk, path) in files {
-        if let Some(key) = pinned_key(disk)
-            && let Err(why) = usable(key).await?
-        {
-            return Err(laravel::Error::msg(format!(
-                "the files of a deleted item are left in the storage `{disk}`, which is not connected to: {why:?}"
-            )));
-        }
-        let resolved = resolved(disk, &theirs).await?;
-        let path = match &resolved.prefix {
-            Some(prefix) => format!("{}/{path}", prefix.trim_matches('/')),
-            None => path.clone(),
-        };
-        resolved.disk.delete(&path).await?;
+        remove_file(disk, path).await?;
     }
 
     Ok(())
+}
+
+/// Removes the one file at `path` of the disk recorded as `disk`. A file that is not there is
+/// no error.
+pub(crate) async fn remove_file(disk: &str, path: &str) -> laravel::Result<()> {
+    if let Some(key) = pinned_key(disk)
+        && let Err(why) = usable(key).await?
+    {
+        return Err(laravel::Error::msg(format!(
+            "a file is left in the storage `{disk}`, which is not connected to: {why:?}"
+        )));
+    }
+    let theirs = laravel::resolve::<Theirs>().await?;
+    let resolved = resolved(disk, &theirs).await?;
+    let path = match &resolved.prefix {
+        Some(prefix) => format!("{}/{path}", prefix.trim_matches('/')),
+        None => path.to_owned(),
+    };
+
+    resolved.disk.delete(&path).await
 }
 
 #[cfg(test)]

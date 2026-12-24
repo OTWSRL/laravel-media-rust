@@ -1,0 +1,256 @@
+//! Tests that need an application around them and something this crate keeps to itself. The
+//! application is the one of `tests/common`, on the database `MEDIA_TEST_DATABASE_URL` names or on
+//! SQLite in memory: they run on each of the four, and in the quick check.
+
+// The helpers are written for the tests outside, which know this crate by its name.
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use std::sync::Mutex;
+
+use common::{Account, account_as, bare, driver, enter, files, form, rows, stored_files};
+use laravel::container::Inject;
+use laravel::db;
+use laravel::model::create;
+use laravel::prelude::Request;
+use laravel::testing::prelude::*;
+use otwdesign_admin::{RegistersAdmin, Resource};
+use spatie_medialibrary::{Media, MediaLibrary, ModelRef};
+
+use crate::actor::{self, NotNow};
+use crate::item::Item;
+use crate::jobs::{self, RemoveFile};
+use crate::settings::Storage;
+use crate::{OWNER, place, written};
+
+/// The host, with a worker's queue in the database: what is queued waits there.
+fn queued() -> Application {
+    bare().with_env("QUEUE_CONNECTION", "database").create()
+}
+
+/// The worker as the README says to start one, until nothing waits.
+async fn work(app: &Application) {
+    app.command(&format!("{} --stop-when-empty --sleep=0", common::WORKER))
+        .await
+        .assert_successful();
+}
+
+async fn library() -> laravel::Result<Inject<MediaLibrary>> {
+    laravel::resolve::<MediaLibrary>().await
+}
+
+/// A file as Spatie's library stores and records it for an upload, with no item for it yet.
+async fn stored_with_no_item(owner: i64, name: &str) -> laravel::Result<Media> {
+    Ok(library()
+        .await?
+        .add_media_from_bytes(&ModelRef::new(OWNER, owner), name, files::pdf())
+        .to_media_collection("file", None)
+        .await?)
+}
+
+/// An upload's item, kept.
+async fn kept(owner: i64, title: &str) -> laravel::Result<Item> {
+    create!(Item {
+        owner: owner,
+        title: title,
+        alt: "",
+        caption: "",
+        description: "",
+        file_name: "a-file.pdf",
+        mime_type: "application/pdf",
+        kind: "document",
+        size: 15,
+        uploader_id: 1,
+        month: 202_612,
+    })
+    .await
+}
+
+/// The database keeps an item's commit, and its answer is lost: to the upload that is a failure
+/// like any other, and it is taken back. The item goes with its record: none is left in the
+/// library with no file behind it. And the request removes the file and the sizes a worker has
+/// written down since the upload read the record, before any worker runs the removal it queued.
+#[laravel::test(app = queued)]
+async fn an_upload_that_is_taken_back_takes_along_its_sizes_and_an_item_that_was_kept_after_all(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    let library = library().await?;
+    let (ours, theirs) = (written::owner_key(), written::owner_key());
+    let media = library
+        .add_media_from_bytes(&ModelRef::new(OWNER, ours), "taken-back.png", files::png(400, 300))
+        .to_media_collection("medium", None)
+        .await?;
+    let beside = stored_with_no_item(theirs, "someone-elses.pdf").await?;
+    work(&app).await;
+    assert_eq!(
+        stored_files().await.len(),
+        4,
+        "the picture, its two sizes, and the other file"
+    );
+    kept(ours, "Kept, and its answer lost").await?;
+    kept(theirs, "Someone else's").await?;
+
+    written::take_back(&library, &media, ours, 1).await;
+
+    let left: Vec<String> = Item::query().get().await?.into_iter().map(|item| item.title).collect();
+    assert_eq!(left, ["Someone else's"]);
+    assert_eq!(rows("media").await, 1, "the record is still there");
+    assert_eq!(stored_files().await, [beside.original_path.clone()]);
+    assert_eq!(rows("jobs").await, 1, "its removal was not queued as well");
+    // Taken back twice, it finds nothing to do and nothing wrong.
+    written::take_back(&library, &media, ours, 1).await;
+    work(&app).await;
+    assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
+    assert_eq!(stored_files().await, [beside.original_path]);
+
+    Ok(())
+}
+
+/// The removal of a file that an upload left in the store: a worker removes the one file it
+/// names, and leaves it when a record names it.
+#[laravel::test(app = queued)]
+async fn a_removal_that_was_queued_removes_its_one_file_and_none_that_a_record_names(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    let library = library().await?;
+    let recorded = stored_with_no_item(written::owner_key(), "recorded.pdf").await?;
+    let beside = stored_with_no_item(written::owner_key(), "beside.pdf").await?;
+    // What an upload leaves whose record was not kept: its file, and the path that was noted. The
+    // database gave the record's key to another upload's record meanwhile, as SQLite does.
+    let mut left = beside.clone();
+    left.uuid = serde_json::from_str("\"5d7ba5bb-30d9-4747-ae32-1c8a0fc2dedb\"")?;
+    left.original_path = format!("{}/{}/left.pdf", beside.id, left.uuid);
+    laravel::storage::disk("public")?
+        .put(&left.original_path, files::pdf())
+        .await?;
+    assert_eq!(stored_files().await.len(), 3);
+
+    jobs::remove_later(&library, RemoveFile::of(&recorded)).await?;
+    jobs::remove_later(&library, RemoveFile::of(&left)).await?;
+    // It waits where Spatie's own removals wait, and carries what names the file and no more.
+    let waiting = db::table("jobs").select(["queue", "payload"]).get::<Waiting>().await?;
+    assert_eq!(waiting.len(), 2);
+    for waiting in &waiting {
+        assert_eq!(waiting.queue, library.config.queue_name);
+        assert!(waiting.payload.contains("media.remove"), "{}", waiting.payload);
+        assert!(!waiting.payload.contains("application/pdf"), "{}", waiting.payload);
+    }
+    work(&app).await;
+
+    let mut files = stored_files().await;
+    files.sort();
+    let mut wanted = vec![recorded.original_path.clone(), beside.original_path.clone()];
+    wanted.sort();
+    assert_eq!(files, wanted);
+    assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
+
+    // Run again, as a job may be, it finds nothing and fails for nothing.
+    jobs::remove_later(&library, RemoveFile::of(&left)).await?;
+    work(&app).await;
+    assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
+
+    Ok(())
+}
+
+#[derive(db::FromRow)]
+struct Waiting {
+    queue: String,
+    payload: String,
+}
+
+/// `POST {admin}/direct/storage`: hands a form straight to the Media Settings screen's `create`,
+/// past the admin's own answer for a screen that adds nothing.
+async fn direct_create(request: Request) -> laravel::Result<String> {
+    let sent = request.parse::<common::Sent>()?;
+
+    Ok(
+        match Storage::<Account>::new().create(&request, &sent.into_values()).await? {
+            Ok(id) => format!("added {id}"),
+            Err(invalid) => format!("refused {invalid:?}"),
+        },
+    )
+}
+
+fn with_a_way_past_the_admins_answer() -> Application {
+    bare()
+        .with_services(|app| {
+            app.admin().routes(|route| {
+                route.post("/direct/storage", direct_create);
+            });
+        })
+        .create()
+}
+
+/// The screen's own refusal of a bucket on SQLite, asked with nothing in front of it: the form's
+/// other rules come after it, and it says why before it reads what was sent.
+#[laravel::test(app = with_a_way_past_the_admins_answer)]
+async fn on_sqlite_the_screens_own_door_refuses_a_bucket_whoever_opens_it(app: Application) -> laravel::Result<()> {
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let answered = app
+        .post("/admin/direct/storage")
+        .with_cookies_from(&adas)
+        .form(form(&[("service", "other"), ("bucket", "UPPER")]))
+        .await;
+    answered.assert_ok();
+    let said = answered.text();
+    if driver() == "sqlite" {
+        assert!(
+            said.contains("Nothing was changed.") && said.contains("The site's database is SQLite"),
+            "{said}"
+        );
+    } else {
+        // The control: elsewhere the form is read, and refused for its bucket's name.
+        assert!(said.contains("A bucket's name is 3 to 63 lowercase letters"), "{said}");
+    }
+    assert_eq!(rows(place::TABLE).await, 0);
+
+    Ok(())
+}
+
+/// A site whose rows are in a file of SQLite's, which waits a twentieth of a second for its one
+/// writer: whatever database the other tests run on.
+static FOLDER: Mutex<Option<tempfile::TempDir>> = Mutex::new(None);
+
+fn on_a_file_of_sqlites() -> Application {
+    let mut folder = FOLDER.lock().unwrap();
+    let folder = folder.get_or_insert_with(|| tempfile::tempdir().expect("a folder"));
+
+    laravel::Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env(
+            "DATABASE_URL",
+            format!(
+                "sqlite://{}/busy.sqlite?mode=rwc&busy_timeout=50",
+                folder.path().display()
+            ),
+        )
+        .create()
+}
+
+/// SQLite waits for its one writer as long as it was told to, and says that it is busy: a change
+/// that met it ended with nothing changed, is not run again, and is told to try again.
+#[laravel::test(app = on_a_file_of_sqlites)]
+async fn sqlites_busy_is_a_wait_that_ended(_: Application) -> laravel::Result<()> {
+    let writer = db::begin().await?;
+    let tries = Mutex::new(0);
+    let busy = actor::change(async |_| {
+        *tries.lock().unwrap() += 1;
+
+        Ok(())
+    })
+    .await
+    .expect_err("a second writer was let in");
+
+    assert_eq!(actor::not_now(&busy), Some(NotNow::BeingChanged), "{busy}");
+    assert_eq!(*tries.lock().unwrap(), 0, "the change was begun");
+    writer.rollback().await?;
+    actor::change(async |_| Ok(())).await?;
+    // The folder is removed with this.
+    FOLDER.lock().unwrap().take();
+
+    Ok(())
+}

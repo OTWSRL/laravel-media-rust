@@ -27,8 +27,10 @@ What is asked:
   second connection, so that it is met in every run.
 - A wait for a row that the server ends by its own limit (two seconds here, set for the test's
   database and taken off again) is not run again: a save and a deletion are answered after one
-  wait, with words to try again, and nothing is changed.
-- An upload that is refused when its file is written leaves no file in the store.
+  wait, with words to try again, and nothing is changed. So is a statement that the server ends by
+  its limit on a statement's time, whose words don't say that someone else holds the file.
+- An upload that is refused when its file is written leaves no file in the store, and no size of
+  it that a worker writes down while the upload is taken back.
 - Spatie's own command for clearing media, run as a program, takes the library's items with
   their media.
 
@@ -1311,21 +1313,41 @@ def said_to(session):
 # What a person is told whose change met a row that someone else held for longer than the
 # database waits.
 BEING_CHANGED = "being changed by someone else just now"
-# How long the server waits for a row in this test, in seconds.
+# How long the server waits for a row, or lets a statement take, in this test, in seconds.
 LOCK_LIMIT = 2
+# What a person is told whose change took longer than the server lets a statement take: whether it
+# waited for someone or was slow, the server doesn't say.
+OUT_OF_TIME = "the database did not finish it in time"
+# How each server is told how long it may wait for a row, and how long a statement may take: the
+# setting, how many of it make a second, and what it is as the server comes.
+LIMITS = {
+    ("postgres", "wait"): ("lock_timeout", 1000, 0),
+    ("postgres", "statement"): ("statement_timeout", 1000, 0),
+    ("mysql", "wait"): ("innodb_lock_wait_timeout", 1, 50),
+    # MySQL's ends a reading and nothing else: a save's first statement, which reads its row and holds it.
+    ("mysql", "statement"): ("max_execution_time", 1000, 0),
+    ("mariadb", "wait"): ("innodb_lock_wait_timeout", 1, 50),
+    ("mariadb", "statement"): ("max_statement_time", 1, 0),
+}
 
 
-def lock_limit(seconds):
-    """Sets how long the server waits for a row, for the site's connections, or with `None`
-    takes the limit off again. The site's connections are ended, so that new ones carry it."""
+def server_limit(kind, seconds):
+    """Sets one of the server's limits for the site's connections, or with `None` takes it off
+    again. The site's connections are ended, so that new ones carry it."""
+    setting, in_a_second, as_it_comes = LIMITS[(SERVER, kind)]
     if SERVER == "postgres":
-        sql(f"alter database {DATABASE} set lock_timeout = '{int(seconds)}s'" if seconds
-            else f"alter database {DATABASE} reset lock_timeout")
+        sql(f"alter database {DATABASE} set {setting} = {int(seconds * in_a_second)}" if seconds
+            else f"alter database {DATABASE} reset {setting}")
         sql(f"select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = '{DATABASE}' "
             "and pid <> pg_backend_pid()")
+        said = sql(f"select setting from pg_settings where name = '{setting}'")
     else:
-        # Fifty seconds is what both servers wait as they come.
-        sql(f"set global innodb_lock_wait_timeout = {int(seconds) if seconds else 50}")
+        sql(f"set global {setting} = {int(seconds * in_a_second) if seconds else as_it_comes}")
+        said = sql(f"select @@global.{setting}")
+    wanted = seconds * in_a_second if seconds else as_it_comes
+    if float(said) != float(wanted):
+        raise RuntimeError(f"the server's {setting} is {said} and not {wanted}")
+    if SERVER != "postgres":
         for connection in sql(f"select id from information_schema.processlist where db = '{DATABASE}' "
                               "and id <> connection_id()").split():
             try:
@@ -1341,26 +1363,37 @@ def lock_limit(seconds):
             pass
 
 
-def a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again():
-    """The server waits only so long for a row: `innodb_lock_wait_timeout` on MySQL and MariaDB,
-    `lock_timeout` on PostgreSQL. A second connection holds a file's row for longer than that. An
-    editor's save of the file and an editor's deletion of it and of another file each wait once,
-    for the limit and no longer, and are told that the file is being changed by someone else and
-    to try again; nothing is changed, and nothing is run a second time."""
-    scenario = "a wait the server ends"
+def a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again(kind):
+    """The server waits only so long for a row (`wait`: `innodb_lock_wait_timeout` on MySQL and
+    MariaDB, `lock_timeout` on PostgreSQL), and lets a statement take only so long, a wait
+    included (`statement`: `statement_timeout`, `max_execution_time`, `max_statement_time`). A
+    second connection holds a file's row for longer than that. An editor's save of the file and an
+    editor's deletion of it and of another file each wait once, for the limit and no longer, and
+    are told to try again: that the file is being changed by someone else, when the server says
+    that it waited for a row, and that it did not finish in time, when that is what the server
+    says. Nothing is changed, and nothing is run a second time."""
+    scenario = "a wait the server ends" if kind == "wait" else "a statement the server ends"
+    words = dict.fromkeys(("save", "deletion"), BEING_CHANGED if kind == "wait" else OUT_OF_TIME)
+    limits = dict.fromkeys(words, LOCK_LIMIT)
+    # MySQL's limit on a statement is on readings alone: a deletion there ends by the other limit,
+    # which is set to come later.
+    both = kind == "statement" and SERVER == "mysql"
+    if both:
+        words["deletion"], limits["deletion"] = BEING_CHANGED, 2 * LOCK_LIMIT
     # Two sessions of the editor: each change is sent back to a page of its own session.
     saver, deleter = sign_in("editor@example.test"), sign_in("editor@example.test")
     mark = uuid.uuid4().hex[:6]
     held_file, other = uploaded(saver, f"Held {mark}.pdf"), uploaded(saver, f"Beside {mark}.pdf")
     title = item(held_file)
-    lock_limit(LOCK_LIMIT)
+    if both:
+        server_limit("wait", limits["deletion"])
+    server_limit(kind, LOCK_LIMIT)
     try:
-        limit = sql("show lock_timeout" if SERVER == "postgres" else "select @@global.innodb_lock_wait_timeout")
-        holds(scenario, "the limit is set", limit in (f"{LOCK_LIMIT}s", str(LOCK_LIMIT)), limit)
         saver, deleter = sign_in("editor@example.test"), sign_in("editor@example.test")
         control = call(saver, "PUT", f"/admin/media/{other}/edit", [("values[title]", f"Beside {mark}"), ("values[caption]", "x")])
-        holds(scenario, "a save that meets no held row is saved", control.status in (302, 303) and BEING_CHANGED not in said_to(saver),
-              str(control.status))
+        after = said_to(saver)
+        holds(scenario, "a save that meets no held row is saved",
+              control.status in (302, 303) and BEING_CHANGED not in after and OUT_OF_TIME not in after, str(control.status))
         held = hold_row("media_items", held_file)
         answers = {}
 
@@ -1387,17 +1420,88 @@ def a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again():
                   status in (302, 303), str(status))
             # One wait of the limit: under two of them, with room for a busy machine.
             holds(scenario, f"the {what} waited once for the limit, and was not run again",
-                  LOCK_LIMIT - 0.5 <= took < 2 * LOCK_LIMIT - 0.3, f"{took} s with a limit of {LOCK_LIMIT} s")
+                  limits[what] - 0.5 <= took < 2 * limits[what] - 0.3, f"{took} s with a limit of {limits[what]} s")
             told = said_to(session)
-            holds(scenario, f"the {what} is told that the file is being changed by someone else, and to try again",
-                  BEING_CHANGED in told and "ry again" in told, told[:300])
+            holds(scenario, f"the {what} is told that \"{words[what]}\" and nothing else, and to try again",
+                  words[what] in told and (BEING_CHANGED in told) != (OUT_OF_TIME in told) and "ry again" in told, told[:300])
         check(scenario, "the held file's title afterwards", item(held_file), title)
         check(scenario, "the other file of the deletion afterwards", item(other), f"Beside {mark}")
         check(scenario, "what waits at the server afterwards", waiting(), 0)
-        print(f"A wait the server ended on {SERVER} with a limit of {LOCK_LIMIT} s: the save was answered "
+        print(f"{scenario[0].upper()}{scenario[1:]} on {SERVER} with a limit of {LOCK_LIMIT} s: the save was answered "
               f"{answers.get('save')}, the deletion {answers.get('deletion')}.")
     finally:
-        lock_limit(None)
+        server_limit(kind, None)
+        if both:
+            server_limit("wait", None)
+
+
+def items_refused(refused):
+    """Has the database refuse the item of a file whose title begins with "Refused", or take it
+    again: what a full disk, a rule of the application's own or a failover does to an insert."""
+    if SERVER == "postgres":
+        sql("drop trigger if exists waits_refused on media_items")
+        if refused:
+            sql("create or replace function waits_refused() returns trigger as $$ begin if new.title like 'Refused%' then "
+                "raise exception 'refused by this test'; end if; return new; end $$ language plpgsql")
+            sql("create trigger waits_refused before insert on media_items for each row execute function waits_refused()")
+    else:
+        sql("drop trigger if exists waits_refused")
+        if refused:
+            # No owner is no item: the column takes no empty value.
+            sql("create trigger waits_refused before insert on media_items for each row "
+                "set new.owner = if(new.title like 'Refused%', null, new.owner)")
+
+
+def a_size_written_while_its_upload_is_taken_back_is_not_left_in_the_store():
+    """A picture is stored and recorded, and its item is about to be refused: the item waits,
+    since a second connection holds every write to that table. Spatie's row of the picture is
+    held as well. A worker makes a size of it and waits to write it down. Then the item is let go
+    and refused, and the upload is taken back, which waits for the row behind the worker. Let go,
+    the worker writes its size down first. Taking the upload back must know of that size, or its
+    file stays in the store with nothing that names it."""
+    scenario = "a size and an upload that is taken back"
+    arts = sign_in("author@example.test")
+    title = f"Refused {uuid.uuid4().hex[:6]}"
+    newest = int(sql("select coalesce(max(id), 0) from media"))
+    before = waiting()
+    answered = {}
+    making, held = None, None
+    items_refused(True)
+    items = hold_writes_to("media_items")
+    sending = threading.Thread(target=lambda: answered.update(answer=upload(arts, f"{title}.png", png(640, 480))), daemon=True)
+    try:
+        sending.start()
+        until_waiting(before + 1, "an upload whose item waits to be written")
+        media = int(sql(f"select coalesce(max(id), 0) from media where id > {newest}"))
+        holds(scenario, "Spatie's record is kept when the item waits", media > 0)
+        held = hold_row("media", media)
+        making = worker("--queue=media-sizes", "--max-jobs=1", "--stop-when-empty")
+        until_waiting(before + 2, "a worker that waits to write its size down", seconds=90)
+        check(scenario, "the picture's files when its size was made", len(files_of(media)), 2)
+        items.release()
+        items = None
+        # The item is refused, and taking the upload back needs the row the worker waits for.
+        until_waiting(before + 2, "an upload that is taken back, behind the worker")
+        time.sleep(0.5)
+        holds(scenario, "both wait for the row", waiting() - before >= 2, str(waiting() - before))
+    finally:
+        if items:
+            items.release()
+        if held:
+            held.release()
+        if making:
+            making.wait(timeout=120)
+        sending.join(timeout=120)
+        items_refused(False)
+    answer = answered.get("answer")
+    check(scenario, "the upload's answer", status_of(answer), 503)
+    check(scenario, "items it left, and records", (sql(f"select count(*) from media_items where title = '{title}'"),
+                                                  sql(f"select count(*) from media where id = {media}")), ("0", "0"))
+    rest = worker("--queue=media,default,media-sizes", "--stop-when-empty")
+    rest.wait(timeout=180)
+    check(scenario, "work left in the queue, and work that failed",
+          (sql("select count(*) from jobs"), sql("select count(*) from failed_jobs")), ("0", "0"))
+    check(scenario, "what the store still holds of the picture", files_of(media), [])
 
 
 def files_in_the_store():
@@ -1447,7 +1551,9 @@ def main():
     a_title_saved_while_a_size_is_written_down_is_saved()
     titles_saved_while_sizes_are_made_are_each_saved()
     a_change_the_server_ends_to_break_a_deadlock_is_run_again()
-    a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again()
+    a_size_written_while_its_upload_is_taken_back_is_not_left_in_the_store()
+    a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again("wait")
+    a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again("statement")
     spaties_own_command_takes_the_items_with_their_media()
 
     if wrong:

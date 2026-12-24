@@ -207,17 +207,22 @@ pub struct Sent {
     ids: Option<Vec<String>>,
 }
 
+impl Sent {
+    /// The form's fields, as the admin hands them to a screen.
+    pub fn into_values(self) -> Values {
+        self.values
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, value)| (key, value.unwrap_or_default()))
+            .collect()
+    }
+}
+
 /// `PUT {admin}/direct/{id}`: hands what was sent straight to the library's `update`, past
 /// everything the admin checks of a form first, the look at the record included. It is how
 /// the tests ask the library's own rules, with nothing in front of them.
 async fn direct_update(Params(id): Params<String>, request: Request) -> laravel::Result<String> {
-    let sent = request.parse::<Sent>()?;
-    let values: Values = sent
-        .values
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(key, value)| (key, value.unwrap_or_default()))
-        .collect();
+    let values = request.parse::<Sent>()?.into_values();
 
     Ok(match Library::<Account>::new(0).update(&request, &id, &values).await? {
         Some(Ok(())) => "saved".to_owned(),

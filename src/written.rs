@@ -15,6 +15,8 @@
 //!   transaction while the file was on its way, as a limit on a transaction that is idle does.
 //!   It then answers with no record, and its own look for one may fail with it. For that end
 //!   the one path it was given is noted ([`NotesThePath`]), and removed ([`the_file_added`]).
+//!   When the store does not let it be removed at that moment, a job of this package's own goes
+//!   on trying ([`RemoveFile`]).
 //!
 //! Both remove files with the one function that removes them for a deletion the queue won't
 //! take: [`place::remove_files`](crate::place::remove_files).
@@ -24,7 +26,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use spatie_medialibrary::{Error, Media, MediaLibrary, ModelRef, PathGenerator};
 
-use crate::place;
+use crate::jobs::{self, RemoveFile};
+use crate::{actor, place, screen};
 
 /// The upload a task has in hand while Spatie's library adds its file: whose media it is, and
 /// what Spatie's library was asked to write for it, once it has asked where.
@@ -171,13 +174,23 @@ pub(crate) async fn the_file_added(
         }
     }
     if let Err(left) = place::remove_files(&asked).await {
-        tracing::error!(
-            disk = %asked.disk,
-            path = %asked.original_path,
-            reason = %left,
-            "Media: a file could not be stored, and what was written of it could not be removed from the store: it \
-             is left there, at its address, with nothing that names it"
-        );
+        match jobs::remove_later(library, RemoveFile::of(&asked)).await {
+            Ok(()) => tracing::warn!(
+                disk = %asked.disk,
+                path = %asked.original_path,
+                reason = %left,
+                "Media: a file could not be stored, and what was written of it could not be removed from the store at \
+                 this moment: its removal is queued"
+            ),
+            Err(unqueued) => tracing::error!(
+                disk = %asked.disk,
+                path = %asked.original_path,
+                reason = %left,
+                queue = %unqueued,
+                "Media: a file could not be stored, and what was written of it could not be removed from the store: it \
+                 is left there, at its address, with nothing that names it"
+            ),
+        }
     }
 
     Added::NotKept(failed.into())
@@ -192,15 +205,37 @@ fn is_this_uploads(found: &Media, asked: &Media) -> bool {
 }
 
 /// Takes back a file that Spatie's library stored and recorded for an upload that is not kept:
-/// its sender was refused when the file was written, or the item could not be written. The
-/// record is deleted through Spatie's own function, which also queues the removal of the file
-/// and of every size a worker has made of it meanwhile; and the file is removed here, by the
-/// task that runs to its end, so that it is gone whatever the queue does.
-pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, actor: i64) {
-    // The upload has no item: the listener that removes the item of a deleted media has
-    // nothing to remove, and is told that this deletion is the library's own.
-    match crate::gone::by_the_library(library.delete_media(media.id)).await {
-        Ok(()) | Err(Error::NotFound(_)) => {}
+/// its sender was refused when the file was written, or the item could not be written. `owner`
+/// is the key its media is owned under.
+///
+/// The record is deleted through Spatie's own function, which also queues the removal of the
+/// file and of every size a worker has made of it meanwhile. It is held by its key first, in a
+/// transaction that does this and nothing else, as a deletion holds it and for the same reason:
+/// see [`screen::hold_media`]. Then, with no transaction open, the file and the sizes the
+/// record named while it was held are removed here, by the work that runs to its end, so that
+/// they are gone whatever the queue does.
+///
+/// The deletion is not said to be the library's own. The item was refused or could not be
+/// written, as far as this knows: a commit that the database kept and whose answer was lost
+/// ends as an error too, and the item is then there. So the listener for a deleted media looks
+/// for it, and removes it with the record.
+pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, owner: i64, actor: i64) {
+    // What the record names once it is held, kept beside the change's answer: a deletion whose
+    // removal the queue did not take is an error too, with the record gone.
+    let named = Mutex::new(media.clone());
+    let deleted = actor::change(async |_| {
+        if let Some(held) = screen::hold_media(&[owner], &[media.id], true).await?.pop() {
+            *named.lock().unwrap_or_else(PoisonError::into_inner) = held;
+        }
+        library.delete_media(media.id).await?;
+
+        Ok(())
+    })
+    .await;
+    match deleted {
+        Ok(()) => {}
+        // Something else deleted it first, its files with it.
+        Err(gone) if matches!(gone.downcast_ref(), Some(Error::NotFound(_))) => {}
         Err(left) => {
             tracing::error!(
                 actor = %actor,
@@ -211,7 +246,8 @@ pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, actor: i64)
             );
         }
     }
-    if let Err(left) = place::remove_files(media).await {
+    let named = named.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Err(left) = place::remove_files(&named).await {
         tracing::error!(
             actor = %actor,
             media = %media.id,
