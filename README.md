@@ -170,7 +170,11 @@ which writes the file's record, then the file, and keeps both. Then one short tr
 sending, read again, and the item's row. No transaction of the library's is open while the file is written, and
 the library has written no row by then: while a file of nine megabytes was nine seconds on its way to a store made
 slow, the one transaction the site had open was Spatie's, which had written to Spatie's table and to no other
-(`tests/waits/slow.py`, asked of each of the three servers).
+(`tests/waits/slow.py`, asked of each of the three servers). The same holds at the library's other doors to a
+store: a bucket that is added, changed, tested or chosen on the Media Settings screen is tested before the change's
+transaction begins, and a deleted file is removed once the deletion's is kept. `tests/storage.rs` asks it of a
+storage service of its own, which notes for each request how many transactions the application has open: none at
+each of those doors, and one, Spatie's, while an upload's file is written (on the three servers).
 
 Since the look stands in a transaction that begins after the write, it sees what became of the person while the
 file was on its way, **on every database**: a person who gets a role without the right, loses the right from their

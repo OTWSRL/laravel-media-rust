@@ -1926,14 +1926,19 @@ enum Plays {
     HandsOn,
     /// A storage service that does what it is asked, each time after four and a half seconds.
     WorksSlowly,
+    /// A storage service that does what it is asked, at once.
+    Works,
 }
 
-/// One request a stand-in was sent: its method, its path and the host it was sent to.
+/// One request a stand-in was sent: its method, its path and the host it was sent to, and how
+/// many transactions the application that sent it had open when it arrived, where a test counts
+/// them.
 #[derive(Debug, Clone)]
 struct Asked {
     method: String,
     path: String,
     host: String,
+    open: i32,
 }
 
 /// A stand-in on a port of this machine, with every request it was sent and the files it holds.
@@ -1973,6 +1978,11 @@ fn from_the_store(path: &str) -> Vec<u8> {
 }
 
 fn listens(plays: Plays) -> Listens {
+    listens_beside(plays, Arc::new(std::sync::atomic::AtomicI32::new(0)))
+}
+
+/// The same, noting with each request what `open` says at the moment the request has arrived.
+fn listens_beside(plays: Plays, open: Arc<std::sync::atomic::AtomicI32>) -> Listens {
     use std::io::{Read, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port of this machine");
@@ -1983,7 +1993,7 @@ fn listens(plays: Plays) -> Listens {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let (all, held) = (Arc::clone(&all), Arc::clone(&held));
+            let (all, held, open) = (Arc::clone(&all), Arc::clone(&held), Arc::clone(&open));
             std::thread::spawn(move || {
                 // One request for each connection: its head, and as much body as it declares.
                 let mut read = Vec::new();
@@ -2024,6 +2034,7 @@ fn listens(plays: Plays) -> Listens {
                     method: method.clone(),
                     path: path.clone(),
                     host: header("host").unwrap_or_default(),
+                    open: open.load(Ordering::SeqCst),
                 });
                 let empty =
                     |status: &str| format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
@@ -2031,8 +2042,10 @@ fn listens(plays: Plays) -> Listens {
                     (Plays::Refuses, _) => {
                         let _ = stream.write_all(empty("500 Internal Server Error").as_bytes());
                     }
-                    (Plays::WorksSlowly, method) => {
-                        std::thread::sleep(std::time::Duration::from_millis(4500));
+                    (Plays::WorksSlowly | Plays::Works, method) => {
+                        if plays == Plays::WorksSlowly {
+                            std::thread::sleep(std::time::Duration::from_millis(4500));
+                        }
                         let body = read[(head_ends + 4).min(read.len())..].to_vec();
                         let mut files = held.lock().unwrap_or_else(PoisonError::into_inner);
                         let answer = match method {
@@ -3016,6 +3029,127 @@ async fn a_workers_removal_is_sent_to_no_place_whose_address_leads_inside(app: A
         Vec::<String>::new()
     );
     empty(FIRST, &folder).await;
+
+    Ok(())
+}
+
+/// A storage service of this test's own, which does what it is asked, and beside it the count
+/// of transactions the application has open: kept by the statements it sends, and read by the
+/// service when a request has arrived.
+static COUNTED: std::sync::OnceLock<(Listens, Arc<std::sync::atomic::AtomicI32>)> = std::sync::OnceLock::new();
+
+fn with_a_service_that_counts() -> Application {
+    let (works, _) = COUNTED.get_or_init(|| {
+        let open = Arc::new(std::sync::atomic::AtomicI32::new(0));
+
+        (listens_beside(Plays::Works, Arc::clone(&open)), open)
+    });
+
+    bare()
+        .with_env("MEDIA_STORAGE_TRUSTED", format!("http://127.0.0.1:{}", works.port))
+        .create()
+}
+
+/// A write to a store that is made inside a database transaction is in neither: the database
+/// can end the transaction while the store keeps what was written, and the transaction holds
+/// its connection and its rows for as long as the store takes. So the library asks a store for
+/// nothing while a transaction of its own is open, at any of its doors: a bucket added, changed,
+/// tested and chosen on the Media Settings screen, and a file deleted. An upload's file is
+/// written inside one transaction, which is Spatie's own around its own write, and inside no
+/// second one of the library's around that.
+///
+/// The service here is a stand-in that notes, for each request it gets, how many transactions
+/// the application has open at that moment, by the statements the application has sent.
+#[laravel::test(app = with_a_service_that_counts)]
+async fn no_store_is_asked_inside_a_transaction_of_the_librarys(app: Application) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let (works, open) = COUNTED.get().expect("the stand-in");
+    let counted = Arc::clone(open);
+    db::listen(move |query| {
+        let sql = query.sql.trim_start().to_lowercase();
+        // The words the framework opens and closes a transaction with, an inner one too.
+        if sql.starts_with("begin") || sql.starts_with("savepoint laravel_savepoint_") {
+            counted.fetch_add(1, Ordering::SeqCst);
+        } else if sql.starts_with("commit")
+            || sql.starts_with("rollback")
+            || sql.starts_with("release savepoint laravel_savepoint_")
+        {
+            counted.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+    // What the service was asked since `from`, each with the transactions open when it arrived.
+    let since = |from: usize| -> Vec<(String, i32)> {
+        works.asked()[from..]
+            .iter()
+            .map(|asked| (asked.method.clone(), asked.open))
+            .collect()
+    };
+    let outside = |what: &str, asked: &[(String, i32)], least: usize| {
+        assert!(asked.len() >= least, "{what}: the service was asked {asked:?}");
+        assert!(
+            asked.iter().all(|(_, open)| *open == 0),
+            "{what}: the service was asked inside a transaction: {asked:?}"
+        );
+    };
+
+    // A bucket added: the test of what is saved writes, reads, reads again and deletes.
+    let mut form = bucket_form("counted", "c", "AKIAEXAMPLEKEY", "a-secret-nobody-has");
+    form[3].1 = format!("http://127.0.0.1:{}", works.port);
+    let from = works.asked().len();
+    add(&app, &adas, &form).await.assert_redirect();
+    let id = kept().await.first().map(|place| place.id).unwrap_or_else(|| {
+        panic!("the bucket was not saved: {:?}", since(from));
+    });
+    outside("a bucket added", &since(from), 4);
+    // The bucket changed, tested, and chosen for new files.
+    let from = works.asked().len();
+    change(
+        &app,
+        &adas,
+        id,
+        &[
+            ("path_style", "1".to_owned()),
+            ("public_url", String::new()),
+            ("key_id", String::new()),
+            ("secret", String::new()),
+        ],
+    )
+    .await
+    .assert_redirect();
+    outside("a bucket changed", &since(from), 4);
+    let from = works.asked().len();
+    act(&app, &adas, "test", &[&id.to_string()]).await.assert_redirect();
+    outside("\"Test connection\"", &since(from), 4);
+    let from = works.asked().len();
+    act(&app, &adas, "use", &[&id.to_string()]).await.assert_redirect();
+    outside("\"Store new files here\"", &since(from), 4);
+    assert_eq!(kept().await[0].current, Some(true), "the bucket was not chosen");
+
+    // An upload: its file is written with one transaction open, Spatie's own, and no second.
+    let from = works.asked().len();
+    let file = uploaded(&app, &adas, "counted.pdf", &files::pdf()).await;
+    let written = since(from);
+    assert_eq!(
+        written,
+        [("PUT".to_owned(), 1)],
+        "an upload's file was not written inside Spatie's transaction alone"
+    );
+    // A deletion: the file is removed once the deletion's transaction is kept.
+    let from = works.asked().len();
+    bulk(&app, &adas, "delete", &[file]).await.assert_redirect();
+    assert!(item(file).await.is_none(), "the file was not deleted");
+    let removed = since(from);
+    assert!(
+        removed.iter().any(|(method, _)| method == "DELETE"),
+        "the file was not removed: {removed:?}"
+    );
+    outside("a deletion", &removed, 1);
+    assert_eq!(works.holds(), Vec::<String>::new(), "a file was left with the service");
 
     Ok(())
 }

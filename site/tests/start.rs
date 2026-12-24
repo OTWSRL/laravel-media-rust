@@ -121,7 +121,10 @@ fn on_sqlite_with_a_bucket_for_the_librarys_files_the_site_does_not_start_and_sa
 fn the_commands_that_put_a_site_right_run_on_sqlite_with_a_bucket_named() {
     let folder = folder();
     let bucket = [("MEDIA_DISK", "s3")];
+    // `key:generate` writes the key into the folder's `.env`, which is there for it.
+    std::fs::write(folder.join(".env"), "APP_KEY=\n").expect("a file for the key");
     for command in [
+        vec!["key:generate", "--force"],
         vec!["migrate", "--force"],
         vec!["migrate:status"],
         vec!["list"],
@@ -130,6 +133,8 @@ fn the_commands_that_put_a_site_right_run_on_sqlite_with_a_bucket_named() {
         let output = ran(&folder, "sqlite", SQLITE, &bucket, &command);
         assert!(output.status.success(), "{command:?}: {}", said(&output));
     }
+    let key = std::fs::read_to_string(folder.join(".env")).expect("the file for the key");
+    assert!(key.trim().len() > "APP_KEY=".len(), "no key was written: {key:?}");
     // `migrate` made the library's tables there.
     let status = said(&ran(&folder, "sqlite", SQLITE, &bucket, &["migrate:status"]));
     assert!(status.contains("create_media_items"), "{status}");
