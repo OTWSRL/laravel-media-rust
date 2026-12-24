@@ -169,8 +169,10 @@ def half_sent(path, headers, body, look, port=8961, wait=1, in_pieces=False):
 
 
 class Answer:
-    def __init__(self, status, headers, body):
+    def __init__(self, status, headers, body, whole=True):
         self.status = status
+        # Whether all of the request had been sent when the answer came.
+        self.whole = whole
         self.location = headers.get("Location", "") or headers.get("X-Inertia-Location", "")
         self.headers = headers
         self.body = body
@@ -208,13 +210,17 @@ def send(session, request, timeout=60):
         return Answer(error.code, error.headers, error.read())
 
 
-def call(session, method, path, form=None, inertia=False, at=None):
-    """Asks through the load balancer, or one copy by its own address when `at` names it."""
+def call(session, method, path, form=None, inertia=False, at=None, come_from=None):
+    """Asks through the load balancer, or one copy by its own address when `at` names it. With
+    `inertia` the request is a visit inside the open page, which says where it comes from as a
+    browser does: from the very page it asks for, as a list's search and the redirect after a
+    save do, or from the address `come_from`."""
     data = urllib.parse.urlencode(form, doseq=True).encode() if form is not None else None
     request = urllib.request.Request((at or BASE) + path, data=data, method=method)
     if inertia:
         request.add_header("X-Inertia", "true")
         request.add_header("X-Inertia-Version", VERSION)
+        request.add_header("Referer", come_from or (at or BASE) + path)
     return send(session, request)
 
 
@@ -227,30 +233,53 @@ def multipart(name, content):
 
 
 def upload_once(session, name, content, at=None, timeout=60):
-    """Sends one file to the library once, and answers with whatever it was told."""
+    """Sends one file to the library once, and answers with whatever it was told. Like a browser
+    it takes an answer that comes while the file is still being sent, and the answer says whether
+    the whole file had gone by then. It raises where the connection was lost and nothing was told."""
     body, kind = multipart(name, content)
-    request = urllib.request.Request((at or BASE) + "/admin/media/upload", data=body, method="POST")
-    request.add_header("Content-Type", kind)
-    request.add_header("Accept", "application/json")
-    return send(session, request, timeout=timeout)
+    address = urllib.parse.urlsplit((at or BASE) + "/admin/media/upload")
+    # The session's cookies for that address, as the jar would send them.
+    request = urllib.request.Request(address.geturl(), method="POST")
+    session.jar.add_cookie_header(request)
+    headers = {"Content-Type": kind, "Content-Length": str(len(body)), "Accept": "application/json",
+               "Sec-Fetch-Site": "same-origin", "Origin": f"http://{address.netloc}",
+               "Cookie": request.get_header("Cookie", ""), "Connection": "close"}
+    connection = http.client.HTTPConnection(address.hostname, address.port, timeout=timeout)
+    sent = 0
+    try:
+        connection.putrequest("POST", address.path)
+        for key, value in headers.items():
+            connection.putheader(key, value)
+        connection.endheaders()
+        try:
+            while sent < len(body) and not select.select([connection.sock], [], [], 0)[0]:
+                connection.send(body[sent:sent + 65536])
+                sent += 65536
+        except OSError:
+            # The other side closed. Its answer may be there all the same: read it.
+            pass
+        answer = connection.getresponse()
+        return Answer(answer.status, answer.headers, answer.read(), whole=sent >= len(body))
+    finally:
+        connection.close()
 
 
 # How long the admin's page waits before it sends a file again: five more tries over half a
-# minute, after it was told that there is no place among the uploads on their way (429), after a
-# proxy's 502, and after a connection that was lost while the file was being sent.
+# minute.
 AGAIN_AFTER = [1, 2, 4, 8, 16]
 
 
 def upload(session, name, content, at=None, timeout=60):
-    """Sends one file to the library as the upload screen does: six tries at the most."""
-    for wait in AGAIN_AFTER + [None]:
-        try:
-            answer = upload_once(session, name, content, at=at, timeout=timeout)
-        except (OSError, http.client.HTTPException):
-            if wait is None:
-                raise
-            answer = None
-        if wait is None or (answer is not None and answer.status not in (429, 502)):
+    """Sends one file to the library as the upload screen does: six tries at the most, and a
+    further one only when nothing of the file can have been kept. That is when it was told that
+    there is no place among the uploads on their way (429), and when a proxy answered 502 while
+    the file was still being sent. A 502 once the whole file had gone and a connection that was
+    lost are the last word: there the page says to look whether the file is there."""
+    for tries, wait in enumerate(AGAIN_AFTER + [None], 1):
+        answer = upload_once(session, name, content, at=at, timeout=timeout)
+        answer.tries = tries
+        again = answer.status == 429 or (answer.status == 502 and not answer.whole)
+        if wait is None or not again:
             return answer
         time.sleep(wait)
 
@@ -976,10 +1005,13 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
         except (OSError, http.client.HTTPException) as error:
             return type(error).__name__
 
+    tries = []
+
     def as_the_page(session, name, content):
         try:
             answer = upload(session, name, content, timeout=180)
-            return answer.status if answer is not None else "no answer"
+            tries.append(answer.tries)
+            return answer.status
         except (OSError, http.client.HTTPException) as error:
             return type(error).__name__
 
@@ -1059,7 +1091,7 @@ def one_persons_uploads_hold_no_more_than_their_places(art):
         holds(scenario, "a copy's temporary folder never held more than the README's sum",
               20 * 1024 <= fullest[copy] <= TMP_SUM_KB and fullest[copy] < room[copy], f"{fullest[copy]} kB of {room[copy]}")
     print(f"The copies' temporary folders at their fullest: {sorted(fullest.values())} kB of {sorted(room.values())}; "
-          f"the author: {count(authors)}; the editor: {count(editors)}.")
+          f"the author: {count(authors)}; the editor: {count(editors)}, and how many tries they took: {count(tries)}.")
     # Afterwards the editor's upload is taken at the first try, and the folders are empty.
     check(scenario, "the editor's upload afterwards, at the first try", told(eve, "Honest afterwards.pdf", honest), 201)
     for copy in copies:
@@ -1442,6 +1474,19 @@ def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follo
           sql(f"select storage from media_items where id = {int(first_item)}"), first)
     until("the worker makes the sizes in the first bucket", lambda: files_under("media-tests", folder) == 3)
     check(scenario, "the file as anyone fetches it", fetched(here(first_file))[0], 200)
+    # Through the load balancer, which hands on the address the visitor's browser uses: someone
+    # who comes to the library from the dashboard is given a whole document of it, and the
+    # library asking for itself, by its search or a view, is drawn inside the page that is open.
+    came = call(ada, "GET", "/admin/media?mode=list", inertia=True, come_from=BASE + "/admin")
+    check(scenario, "what a coming to the library from the dashboard is told", (came.status, came.location),
+          (409, "/admin/media?mode=list"))
+    itself = call(ada, "GET", "/admin/media?mode=list&s=settings", inertia=True, come_from=BASE + "/admin/media?mode=list")
+    check(scenario, "the library's own search, through the load balancer", (itself.status, itself.location), (200, ""))
+    # A copy that is not told that address, as one that is asked at its own, takes nobody for the
+    # page itself: more documents, and nothing else.
+    untold = call(ada, "GET", "/admin/media?mode=list&s=settings", inertia=True, at=COPIES[0],
+                  come_from=BASE + "/admin/media?mode=list")
+    check(scenario, "the same search at a copy that is not told the browser's address", untold.status, 409)
     # A page that shows nothing of the library names what it named before, at either copy, and
     # so does the sign-in page, to the byte.
     for copy in COPIES:
