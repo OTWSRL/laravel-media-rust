@@ -33,7 +33,8 @@ pub(crate) async fn by_the_library<T>(deleting: impl Future<Output = T>) -> T {
     THE_LIBRARY_IS_DELETING.scope((), Box::pin(deleting)).await
 }
 
-/// The item whose media was deleted, when the media was an item's: its key.
+/// The item whose media was deleted, when the media was an item's: the key the media was
+/// owned under, which the item keeps in `owner`.
 fn orphaned(event: &MediaEvent) -> Option<i64> {
     if event.name != DELETED || event.media.owner.kind != OWNER {
         return None;
@@ -48,16 +49,18 @@ fn orphaned(event: &MediaEvent) -> Option<i64> {
 /// it itself. It runs for every event of Spatie's library about a media, and asks the
 /// database nothing for any but this one.
 pub(crate) async fn the_item_goes_too(event: Event<MediaEvent>) -> laravel::Result<()> {
-    let Some(id) = orphaned(&event) else {
+    let Some(owner) = orphaned(&event) else {
         return Ok(());
     };
     if THE_LIBRARY_IS_DELETING.try_with(|()| ()).is_ok() {
         return Ok(());
     }
     // On the heap, for the same reason as in `by_the_library`: this runs deep inside Spatie's
-    // own deletion.
-    Box::pin(Item::query().filter(Item::id.eq(id)).delete()).await?;
-    tracing::info!(item = %id, media = %event.media.id, "Media: an item was removed with its media, which was deleted outside the library's screen");
+    // own deletion. A media whose upload has not written its item yet removes nothing here.
+    let removed = Box::pin(Item::query().filter(Item::owner.eq(owner)).delete()).await?;
+    if removed > 0 {
+        tracing::info!(media = %event.media.id, "Media: an item was removed with its media, which was deleted outside the library's screen");
+    }
 
     Ok(())
 }

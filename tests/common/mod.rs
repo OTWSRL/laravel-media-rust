@@ -186,6 +186,19 @@ pub fn driver() -> String {
     database().0
 }
 
+/// Whether the tests run on SQLite, where the library keeps no file in a bucket: the
+/// application does not start with one named in the environment, and the Media Settings screen
+/// adds none. A test of a bucket says so there and does nothing; `tests/sqlite.rs` holds what
+/// the library does there in its place.
+pub fn no_bucket_here() -> bool {
+    let sqlite = driver() == "sqlite";
+    if sqlite {
+        eprintln!("No bucket on SQLite: this test runs on PostgreSQL, MySQL and MariaDB.");
+    }
+
+    sqlite
+}
+
 /// What a form sends, as the handler reads it.
 #[laravel::input]
 pub struct Sent {
@@ -438,8 +451,10 @@ pub async fn item(id: i64) -> Option<Item> {
 /// The media Spatie's library holds for the item `id`.
 pub async fn media_of(id: i64) -> Option<Media> {
     let library = laravel::resolve::<MediaLibrary>().await.expect("the media library");
+    // An item's media is owned under the key the item keeps for it.
+    let owner = Item::find(id).await.expect("an item")?.owner;
     let stored = library
-        .get_media(&ModelRef::new(otwdesign_media::OWNER, id), "*")
+        .get_media(&ModelRef::new(otwdesign_media::OWNER, owner), "*")
         .await
         .expect("the item's media");
 

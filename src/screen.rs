@@ -22,10 +22,11 @@ use crate::config::MediaConfig;
 use crate::intake::{self, Limits, Taken};
 use crate::item::{Item, TABLE};
 use crate::kinds::{self, Kind};
-use crate::place::{self, NEW_FILES, NEW_SIZES, Removal, Unusable};
+use crate::place::{self, NEW_FILES, NEW_SIZES, NewFiles, Removal, Unusable};
 use crate::shown::{self, Facts};
 use crate::sizes::{self, OWNER};
 use crate::when::{Zone, month_from_key, month_key, month_label};
+use crate::written::{self, Added};
 
 /// The library's name in addresses: `{admin}/media`.
 pub(crate) const SLUG: &str = "media";
@@ -142,6 +143,7 @@ async fn summary() -> laravel::Result<Arc<Summary>> {
 #[derive(Debug, Clone, db::FromRow)]
 struct Listed {
     id: i64,
+    owner: i64,
     title: String,
     alt: String,
     file_name: String,
@@ -172,8 +174,9 @@ impl Listed {
     }
 }
 
-const LISTED: [&str; 10] = [
+const LISTED: [&str; 11] = [
     "id",
+    "owner",
     "title",
     "alt",
     "file_name",
@@ -185,18 +188,19 @@ const LISTED: [&str; 10] = [
     "created_at",
 ];
 
-/// The media that Spatie's library holds for the items `ids`, by item: one query for all.
-async fn media_of(library: &MediaLibrary, ids: &[i64]) -> laravel::Result<BTreeMap<i64, Media>> {
-    if ids.is_empty() {
+/// The media that Spatie's library holds for items, by the key each item's media is owned
+/// under there (`owners`: an item's `owner`): one query for all.
+async fn media_of(library: &MediaLibrary, owners: &[i64]) -> laravel::Result<BTreeMap<i64, Media>> {
+    if owners.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let owners: Vec<ModelRef> = ids.iter().map(|id| ModelRef::new(OWNER, *id)).collect();
-    let stored = library.get_media_for_owners(&owners, "*").await?;
+    let asked: Vec<ModelRef> = owners.iter().map(|owner| ModelRef::new(OWNER, *owner)).collect();
+    let stored = library.get_media_for_owners(&asked, "*").await?;
 
-    Ok(ids
+    Ok(owners
         .iter()
         .zip(stored)
-        .filter_map(|(id, mut media)| (!media.is_empty()).then(|| (*id, media.swap_remove(0))))
+        .filter_map(|(owner, mut media)| (!media.is_empty()).then(|| (*owner, media.swap_remove(0))))
         .collect())
 }
 
@@ -246,8 +250,8 @@ async fn opened(id: i64) -> laravel::Result<Option<Arc<Opened>>> {
         return Ok(None);
     };
     let library = laravel::resolve::<MediaLibrary>().await?;
-    let media = media_of(&library, &[id]).await?;
-    let media = media.get(&id);
+    let media = media_of(&library, &[item.owner]).await?;
+    let media = media.get(&item.owner);
     let file = match media {
         Some(media) => shown::attachment_if_reachable(&library, &Facts::of(&item), media).await?,
         None => None,
@@ -276,24 +280,8 @@ fn value(values: &Values, key: &str) -> String {
     values.get(key).cloned().unwrap_or_default()
 }
 
-/// A picture's file as it is stored, made from the upload a second time: what the door made
-/// the first time was handed to Spatie's library, and the change it was handed over in is
-/// being run again. The same upload gives the same file. One that can no longer be read as the
-/// picture it was is an error, and is never stored as it was sent.
-async fn made_again(file: &UploadedFile, sent: &str, limits: Limits) -> laravel::Result<Vec<u8>> {
-    let (file, sent) = (file.clone(), sent.to_owned());
-    let looked = laravel::task::spawn_blocking(move || intake::look(file.path(), &sent, &limits)).await;
-    match looked {
-        Ok(Ok(Ok(Taken { bytes: Some(bytes), .. }))) => Ok(bytes),
-        Ok(Err(error)) => Err(error.into()),
-        _ => Err(laravel::Error::msg(
-            "an uploaded picture could not be read a second time, to run its change again",
-        )),
-    }
-}
-
 /// Whether the person who sent an upload may still upload, asked when its file is written and
-/// right before its change is kept: a `403` when they may not, or are no longer who the request
+/// right before its item is kept: a `403` when they may not, or are no longer who the request
 /// was let in as.
 async fn may_still_upload<U: AdminUser>(arrived: &Actor) -> laravel::Result<()> {
     let rights = actor::now::<U>(arrived).await?;
@@ -304,48 +292,40 @@ async fn may_still_upload<U: AdminUser>(arrived: &Actor) -> laravel::Result<()> 
     Ok(())
 }
 
-/// Adds a file that passed the door: the item's row, then the file itself, through Spatie's
-/// media library, in one transaction. `bytes` is a picture's file as it is stored; any other
-/// file is added from where the upload lies. `storage` is the place new files go to, as the
-/// request read it when it arrived: Spatie's library is told the same place for the file.
+/// What a person is told whose file was not stored for a reason that is the site's and not the
+/// file's: the store or the database did not go on with it.
+pub(crate) const NOT_STORED: &str = "The file was not stored: the site could not finish storing it. Send it again.";
+
+/// An upload that ended with nothing stored, for a reason that is the site's and not the
+/// file's. It is answered `503` in the upload's own JSON, with [`NOT_STORED`], and never with
+/// the error page: the package's provider says so to the framework.
+#[derive(Debug)]
+pub(crate) struct NotStored;
+
+impl std::fmt::Display for NotStored {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an upload's file was not stored")
+    }
+}
+
+impl std::error::Error for NotStored {}
+
+/// Has Spatie's media library add a file that passed the door, and nothing else: Spatie's own
+/// transaction, Spatie's own write to the store. `bytes` is a picture's file as it is stored;
+/// any other file is added from where the upload lies. `owner` is the key the file's media is
+/// owned under, made for this upload.
 ///
-/// Who is asking is read again last, when the file is written and nothing is left to do but
-/// keep the change. Writing a file to a store takes as long as the store takes, and the admin
-/// has asked the same a moment before it handed the upload over: asked first here, the answer
-/// would be as old as the write is long when the change is kept. A person refused at that
-/// point leaves nothing: the rows go with the transaction, and the file Spatie's library wrote
-/// is removed here.
-async fn add<U: AdminUser>(
-    arrived: &Actor,
+/// No transaction of this package's is open here, and nothing of the database is held by it
+/// while the file is on its way: writing a file to a store takes as long as the store takes.
+/// What became of a file whose adding failed is settled in [`written::the_file_added`].
+async fn store(
+    library: &MediaLibrary,
+    owner: i64,
     taken: &Taken,
     bytes: Option<Vec<u8>>,
     file: &UploadedFile,
-    storage: Option<i64>,
-) -> laravel::Result<(Item, Media)> {
-    let library = laravel::resolve::<MediaLibrary>().await?;
-    let now = laravel::now().timestamp();
-    let (width, height) = match taken.measures {
-        Some((width, height)) => (i32::try_from(width).ok(), i32::try_from(height).ok()),
-        None => (None, None),
-    };
-    let item = create!(Item {
-        title: taken.named.title.clone(),
-        alt: "",
-        caption: "",
-        description: "",
-        file_name: taken.named.stored.clone(),
-        mime_type: taken.named.kind.mime,
-        kind: taken.named.kind.kind.name(),
-        size: i64::try_from(taken.size).unwrap_or(i64::MAX),
-        width: width,
-        height: height,
-        // The uploader is whoever is signed in. Nothing the request sends names one.
-        uploader_id: arrived.id,
-        month: Zone::of_application().month(now),
-        storage: storage,
-    })
-    .await?;
-    let owner = ModelRef::new(OWNER, item.id);
+) -> laravel::Result<Added> {
+    let owner = ModelRef::new(OWNER, owner);
     let collection = sizes::collection(&taken.planned);
     let mut adding = match bytes {
         // A picture: the file made of it at the door, without what was written beside it.
@@ -361,27 +341,46 @@ async fn add<U: AdminUser>(
     }
     // Where the file goes is asked of the library's own provider of disks, by a name that
     // stands for "where new files go": the place an administrator chose, or the environment's.
-    let media = adding
+    let adding = adding
         .storing_conversions_on_disk(NEW_SIZES)
-        .to_media_collection(collection, Some(NEW_FILES))
-        .await?;
-    if let Err(refused) = may_still_upload::<U>(arrived).await {
-        // The error ends the transaction, and the rows with it. The file is in the store
-        // already, where no transaction reaches: it is removed here, by the record Spatie's
-        // library made of it. A store that doesn't answer leaves it there, and the log says so.
-        if let Err(left) = place::remove_files(&media).await {
-            tracing::error!(
-                actor = %arrived.id,
-                media = %media.id,
-                reason = %left,
-                "Media: an upload was refused when its file was written, and the file could not be removed from the store"
-            );
-        }
+        .to_media_collection(collection, Some(NEW_FILES));
 
-        return Err(refused);
-    }
+    Ok(written::the_file_added(library, owner.clone(), adding).await)
+}
 
-    Ok((item, media))
+/// Writes the item of a file that Spatie's library has stored, inside a transaction that
+/// begins after the file was written. `storage` is the place new files go to, as the request
+/// read it when it arrived.
+///
+/// Who is asking is read first, and is the transaction's first reading: on every database it
+/// sees what became of the person while the file was on its way. A person refused here leaves
+/// nothing: the item is not written, and whoever called takes the file back.
+async fn keep<U: AdminUser>(arrived: &Actor, taken: &Taken, owner: i64, storage: Option<i64>) -> laravel::Result<Item> {
+    may_still_upload::<U>(arrived).await?;
+    let now = laravel::now().timestamp();
+    let (width, height) = match taken.measures {
+        Some((width, height)) => (i32::try_from(width).ok(), i32::try_from(height).ok()),
+        None => (None, None),
+    };
+
+    create!(Item {
+        owner: owner,
+        title: taken.named.title.clone(),
+        alt: "",
+        caption: "",
+        description: "",
+        file_name: taken.named.stored.clone(),
+        mime_type: taken.named.kind.mime,
+        kind: taken.named.kind.kind.name(),
+        size: i64::try_from(taken.size).unwrap_or(i64::MAX),
+        width: width,
+        height: height,
+        // The uploader is whoever is signed in. Nothing the request sends names one.
+        uploader_id: arrived.id,
+        month: Zone::of_application().month(now),
+        storage: storage,
+    })
+    .await
 }
 
 /// Whether what went wrong is Spatie's media library refusing the file by a rule of its own:
@@ -397,6 +396,14 @@ fn refused_by_the_store(error: &laravel::Error) -> bool {
         )
     )
 }
+
+/// What a person is told whose save, or whose deletion, met a row that someone else held for
+/// longer than the database waits: nothing was changed, and the same change sent again goes
+/// through once the other has ended.
+const SAVE_NOT_NOW: &str =
+    "Nothing was saved: this file is being changed by someone else just now. Try again in a moment.";
+const DELETION_NOT_NOW: &str = "Nothing was deleted: one of these files is being changed by someone else just now. Try \
+                                again in a moment.";
 
 /// What a person is told when the site's database can't keep a character they sent.
 const NOT_KEPT_BY_THE_DATABASE: &str = "The site's database can't keep a character in this text, such as an emoji: \
@@ -421,8 +428,9 @@ fn a_character_the_database_cant_keep(error: &laravel::Error) -> bool {
     })
 }
 
-/// Holds the rows Spatie's library keeps for the items `ids`, until the transaction ends. `keys`
-/// are those rows' own keys, as they were read before anything was held.
+/// Holds the rows Spatie's library keeps for items, until the transaction ends. `owners` are
+/// the keys the items' media are owned under (an item's `owner`), and `keys` those rows' own
+/// keys, as they were read before anything was held.
 ///
 /// Spatie's library reads a file's row without holding it, queues the removal of the files that
 /// reading names, and then deletes the row. A worker that wrote a size's file in between would
@@ -443,11 +451,11 @@ fn a_character_the_database_cant_keep(error: &laravel::Error) -> bool {
 ///
 /// `each_by_itself`: one statement for each key, where the database holds what it looks at
 /// ([`holds_what_it_looks_at`]). A statement that names one key looks at one row.
-async fn hold_media(ids: &[i64], keys: &[i64], each_by_itself: bool) -> laravel::Result<Vec<Media>> {
+async fn hold_media(owners: &[i64], keys: &[i64], each_by_itself: bool) -> laravel::Result<Vec<Media>> {
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let owners = owners_as_stored(ids)?;
+    let owners = owners_as_stored(owners)?;
     let held: Vec<MediaRecord> = if each_by_itself {
         let mut held = Vec::with_capacity(keys.len());
         for key in keys {
@@ -472,10 +480,10 @@ async fn hold_media(ids: &[i64], keys: &[i64], each_by_itself: bool) -> laravel:
         .collect())
 }
 
-/// The keys of the rows Spatie's library keeps for the items `ids`: a plain reading, which
-/// holds nothing.
-async fn media_keys(ids: &[i64]) -> laravel::Result<Vec<i64>> {
-    let owners = owners_as_stored(ids)?;
+/// The keys of the rows Spatie's library keeps for the items whose media are owned under
+/// `owners`: a plain reading, which holds nothing.
+async fn media_keys(owners: &[i64]) -> laravel::Result<Vec<i64>> {
+    let owners = owners_as_stored(owners)?;
     let rows: Vec<MediaKey> = db::table(MediaRecord::META.table)
         .filter(MediaRecord::owner_kind.eq(OWNER))
         .filter(MediaRecord::owner_id.is_in(owners))
@@ -506,11 +514,12 @@ struct MediaKey {
     id: i64,
 }
 
-/// The items `ids` as Spatie's library names the owner of a file in its table: its own type,
-/// written as JSON.
-fn owners_as_stored(ids: &[i64]) -> laravel::Result<Vec<String>> {
-    ids.iter()
-        .map(|id| Ok(serde_json::to_string(&ModelRef::new(OWNER, *id).id)?))
+/// The keys `owners` as Spatie's library names the owner of a file in its table: its own
+/// type, written as JSON.
+fn owners_as_stored(owners: &[i64]) -> laravel::Result<Vec<String>> {
+    owners
+        .iter()
+        .map(|owner| Ok(serde_json::to_string(&ModelRef::new(OWNER, *owner).id)?))
         .collect()
 }
 
@@ -676,9 +685,9 @@ impl<U: AdminUser> Resource for Library<U> {
             _ => items.order_by(Item::id.desc()),
         };
         let page: Vec<Listed> = items.select(LISTED).for_page(query.page, query.per_page).get().await?;
-        let ids: Vec<i64> = page.iter().map(|listed| listed.id).collect();
+        let owners: Vec<i64> = page.iter().map(|listed| listed.owner).collect();
         let library = laravel::resolve::<MediaLibrary>().await?;
-        let media = media_of(&library, &ids).await?;
+        let media = media_of(&library, &owners).await?;
         // A grid shows a tile and a title. Only the table names who uploaded each file and when.
         let (authors, zone) = if query.grid {
             (BTreeMap::new(), None)
@@ -689,7 +698,7 @@ impl<U: AdminUser> Resource for Library<U> {
         };
         let mut rows = Vec::with_capacity(page.len());
         for listed in &page {
-            let stored = media.get(&listed.id);
+            let stored = media.get(&listed.owner);
             let file = match stored {
                 Some(media) => shown::attachment_if_reachable(&library, &listed.facts(), media).await?,
                 None => None,
@@ -742,7 +751,15 @@ impl<U: AdminUser> Resource for Library<U> {
         let storage = places.current().map(|place| place.id);
         // A row that can't be read may be the one that says where new files go: with one such
         // row no file is stored anywhere, least of all where the environment says.
-        let unusable = if places.unread().is_empty() {
+        let unusable = if !places.unread().is_empty() {
+            Some(Unusable::RowUnreadable)
+        } else if let Some(new_files) = NewFiles::by(&places)
+            && place::sqlite_with_a_bucket(new_files).await?
+        {
+            // With its rows in SQLite the library keeps no file in a bucket: asked here of
+            // what is true at this moment, whatever was so when the application started.
+            Some(Unusable::SqliteWithABucket)
+        } else {
             match places.current() {
                 Some(bucket) if bucket.is_bucket() => place::usable(bucket.id).await?.err(),
                 // This server's disk, which is reached with no key and at no address.
@@ -751,8 +768,6 @@ impl<U: AdminUser> Resource for Library<U> {
                 Some(_) => Some(Unusable::RowUnreadable),
                 None => None,
             }
-        } else {
-            Some(Unusable::RowUnreadable)
         };
         if let Some(why) = unusable {
             return Ok(Err(Invalid::form(
@@ -760,10 +775,8 @@ impl<U: AdminUser> Resource for Library<U> {
             )));
         }
         let file = file.clone();
-        // A picture's file, as the door made it, is handed to Spatie's library whole, once: no
-        // second copy of it is kept for the case that the change is run again.
-        let is_picture = taken.bytes.is_some();
-        let made = Mutex::new(taken.bytes.take());
+        // A picture's file, as the door made it, is handed to Spatie's library whole, once.
+        let bytes = taken.bytes.take();
         // The upload's place among the uploads on their way, which the admin counts. The task
         // below holds the file after the request is over, when its sender has hung up: it
         // takes the place with it, so the file it still holds is still counted.
@@ -772,55 +785,56 @@ impl<U: AdminUser> Resource for Library<U> {
         actor::to_the_end(async move {
             let _place = place;
             let _turn = turn;
-            // What the transaction wrote, kept beside its answer: when it has committed and
-            // work that follows a commit then fails, the answer is that failure alone.
-            let written = Arc::new(Mutex::new(None));
-            // Tried again from the start when the database ends it to break a deadlock, as a
-            // save and a deletion are: on MySQL and MariaDB an upload writes its rows next to
-            // rows another change may hold.
-            let added = actor::change(async |_| {
-                *written.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                let bytes = if is_picture {
-                    let made = made.lock().unwrap_or_else(PoisonError::into_inner).take();
-                    Some(match made {
-                        Some(bytes) => bytes,
-                        // Run again: the picture's file is made again from the upload, which
-                        // still lies where the framework wrote it.
-                        None => made_again(&file, &sent, limits).await?,
-                    })
-                } else {
-                    None
-                };
-                let added = add::<U>(&arrived, &taken, bytes, &file, storage).await?;
-                *written.lock().unwrap_or_else(PoisonError::into_inner) = Some(added.clone());
-
-                Ok(added)
-            })
-            .await;
-            let (item, media) = match added {
-                Ok(added) => added,
-                Err(error) if refused_by_the_store(&error) => {
+            let library = laravel::resolve::<MediaLibrary>().await?;
+            // The file first, by Spatie's library alone, in its own transaction: this package
+            // has none open and holds no row and no connection while the file is on its way.
+            let owner = written::owner_key();
+            let media = match store(&library, owner, &taken, bytes, &file).await? {
+                Added::Kept(media) => *media,
+                Added::NotKept(error) if refused_by_the_store(&error) => {
                     return Ok(Err(Invalid::form(intake::Refused::NotTaken.said(&sent, &limits))));
                 }
-                // The file is stored and recorded: the transaction committed. Something that
-                // runs after a commit failed, such as a size made inside the request where the
-                // queue is `sync`. The person is told what is true: the file is in the library.
-                Err(error) if error.downcast_ref::<db::AfterCommitError>().is_some() => {
-                    let Some(added) = written.lock().unwrap_or_else(PoisonError::into_inner).take() else {
-                        return Err(error);
-                    };
-                    tracing::warn!(
-                        item = %added.0.id,
-                        reason = %error,
-                        "Media: a file was uploaded and is kept; work that follows its upload failed"
-                    );
-                    added
-                }
-                // Not committed: the database refused a character before anything was kept.
-                Err(error) if a_character_the_database_cant_keep(&error) => {
+                // The database refused a character before anything was kept.
+                Added::NotKept(error) if a_character_the_database_cant_keep(&error) => {
                     return Ok(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE)));
                 }
-                Err(error) => return Err(error),
+                Added::NotKept(error) => {
+                    tracing::error!(
+                        actor = %arrived.id,
+                        reason = %error,
+                        "Media: an upload's file was not stored: the store or the database did not go on with it"
+                    );
+
+                    return Err(NotStored.into());
+                }
+            };
+            // Then the item, in a short transaction that first asks who is sending. Tried again
+            // when the database ends it to break a deadlock, as a save and a deletion are: it
+            // reads the person again each time, and the file is not written a second time.
+            let kept = actor::change(async |_| keep::<U>(&arrived, &taken, owner, storage).await).await;
+            let item = match kept {
+                Ok(item) => item,
+                Err(error) => {
+                    // No item: the file Spatie's library stored is taken back, here, by the task
+                    // that runs to its end, outside any transaction.
+                    written::take_back(&library, &media, arrived.id).await;
+                    // Refused: the person may no longer upload, or is no longer who the request
+                    // was let in as. Answered as that.
+                    if error.status().is_client_error() {
+                        return Err(error);
+                    }
+                    if a_character_the_database_cant_keep(&error) {
+                        return Ok(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE)));
+                    }
+                    tracing::error!(
+                        actor = %arrived.id,
+                        media = %media.id,
+                        reason = %error,
+                        "Media: an upload's file was stored and its item could not be written; the file was taken back"
+                    );
+
+                    return Err(NotStored.into());
+                }
             };
             // Said once the file is kept, and by the task that added it.
             tracing::info!(
@@ -830,7 +844,6 @@ impl<U: AdminUser> Resource for Library<U> {
                 bytes = %item.size,
                 "Media: a file was uploaded"
             );
-            let library = laravel::resolve::<MediaLibrary>().await?;
             let file = shown::attachment(&library, &Facts::of(&item), &media).await?;
 
             Ok(Ok(Row::new(item.id)
@@ -965,6 +978,19 @@ impl<U: AdminUser> Resource for Library<U> {
                 Err(error) if a_character_the_database_cant_keep(&error) => {
                     return Ok(Some(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE))));
                 }
+                // The database waited for the file's row as long as it waits, or ended the
+                // save to break a deadlock each time it was tried: nothing was saved, and the
+                // form comes back with what was typed and with words to try again.
+                Err(error) if actor::not_now(&error) => {
+                    tracing::warn!(
+                        actor = %arrived.id,
+                        item = %id,
+                        reason = %error,
+                        "Media: a save was ended by the database, which would not wait longer for a row, and nothing was saved"
+                    );
+
+                    return Ok(Some(Err(Invalid::form(SAVE_NOT_NOW))));
+                }
                 Err(error) => return Err(error),
             };
             if let Some(actor) = saved {
@@ -1028,6 +1054,19 @@ impl<U: AdminUser> Resource for Library<U> {
                                  again.",
                             ));
                         }
+                    }
+                    // The database waited for a file's row as long as it waits, or ended the
+                    // deletion to break a deadlock each time it was tried: nothing was
+                    // deleted, and the person is told to try again.
+                    Err(error) if actor::not_now(&error) => {
+                        tracing::warn!(
+                            actor = %arrived.id,
+                            items = ?ids,
+                            reason = %error,
+                            "Media: a deletion was ended by the database, which would not wait longer for a row, and nothing was deleted"
+                        );
+
+                        return Ok(Notice::error(DELETION_NOT_NOW));
                     }
                     // A file's place can't be used at this moment: nothing was deleted, on
                     // any queue, and the person is told who can look.
@@ -1169,10 +1208,10 @@ async fn save<U: AdminUser>(
         // or has been done and is in what is read. A record the hold doesn't reach, in an
         // application whose media have a model and a table of their own, is read as before.
         // One row, named by its one key.
-        let held = hold_media(&[item.id], media.as_slice(), true).await?.pop();
+        let held = hold_media(&[item.owner], media.as_slice(), true).await?.pop();
         let media = match held {
             Some(media) => Some(media),
-            None => media_of(&library, &[item.id]).await?.remove(&item.id),
+            None => media_of(&library, &[item.owner]).await?.remove(&item.owner),
         };
         if let Some(mut media) = media {
             media.name = title;
@@ -1191,6 +1230,8 @@ const LOOKS_AT_A_SELECTION: u32 = 3;
 #[derive(Debug, Clone, Copy, db::FromRow)]
 struct Ticked {
     id: i64,
+    /// The key the file's media is owned under in Spatie's library.
+    owner: i64,
     uploader_id: i64,
 }
 
@@ -1215,7 +1256,7 @@ async fn deletable(arrived: &Actor, ids: &[i64]) -> laravel::Result<Selection> {
     let ticked: Vec<Ticked> = db::table(TABLE)
         .filter(Item::id.is_in(ids.to_vec()))
         .order_by(Item::id.asc())
-        .select(["id", "uploader_id"])
+        .select(["id", "owner", "uploader_id"])
         .get()
         .await?;
     if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
@@ -1224,7 +1265,7 @@ async fn deletable(arrived: &Actor, ids: &[i64]) -> laravel::Result<Selection> {
     let media = if ticked.is_empty() {
         Vec::new()
     } else {
-        media_keys(&ticked.iter().map(|ticked| ticked.id).collect::<Vec<_>>()).await?
+        media_keys(&ticked.iter().map(|ticked| ticked.owner).collect::<Vec<_>>()).await?
     };
 
     Ok(Selection { files: ticked, media })
@@ -1278,7 +1319,8 @@ async fn delete<U: AdminUser>(
         return Err(SomeoneElseDeleted.into());
     }
     // Spatie's rows for them are held too, before anything is read without a hold: see `hold_media`.
-    let media = hold_media(&found, &selection.media, each_by_itself).await?;
+    let owners: Vec<i64> = ticked.iter().map(|ticked| ticked.owner).collect();
+    let media = hold_media(&owners, &selection.media, each_by_itself).await?;
     // Who is asking, read again now that the rows are held. Who uploaded a file never changes.
     let rights = actor::now::<U>(arrived).await?;
     if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
@@ -1317,8 +1359,8 @@ async fn delete<U: AdminUser>(
     // The items' rows are removed here, by this deletion: the listener that removes an item
     // whose media something else deleted is told that this deletion is the library's own.
     crate::gone::by_the_library(async {
-        for id in &found {
-            library.delete_owner(&ModelRef::new(OWNER, *id), false).await?;
+        for owner in &owners {
+            library.delete_owner(&ModelRef::new(OWNER, *owner), false).await?;
         }
 
         Ok::<(), laravel::Error>(())

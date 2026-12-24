@@ -29,7 +29,7 @@ use spatie_medialibrary::MediaLibrary;
 
 use crate::actor::{self, Actor, Turn};
 use crate::capability::MANAGE_MEDIA_SETTINGS;
-use crate::place::{self, AMAZON, BUCKET, Bucket, DISK, Keys, OTHER, Place, Places, places};
+use crate::place::{self, AMAZON, BUCKET, Bucket, DISK, Keys, NewFiles, OTHER, Place, Places, places};
 use crate::proof;
 use crate::reach::{self, Rules};
 use crate::when::Zone;
@@ -85,6 +85,39 @@ const AT_THE_SAME_MOMENT: &str = "Nothing was saved: another change to the stora
                                   Look at the list, and try again if this storage is not there.";
 
 const NO_LONGER_THERE: &str = "That storage is no longer there.";
+
+/// What a change of the storages is told when the database would not go on with it at this
+/// moment: it waited for the rows another change holds for as long as it waits, or ended the
+/// change to break a deadlock each time it was tried.
+const NOT_NOW: &str = "Nothing was changed: the storages are being changed by someone else just now. Try again in a \
+                       moment.";
+
+/// Says in the log that a change of the storages was ended by the database, and by whom it was sent.
+fn ended_by_the_database(actor: i64, error: &laravel::Error) {
+    tracing::warn!(
+        actor = %actor,
+        reason = %error,
+        "Media: a change of the storages was ended by the database, which would not wait longer for a row, and \
+         nothing was changed"
+    );
+}
+
+/// The key of the row that says, where the site's database is SQLite, why no bucket is added
+/// and none takes new files.
+const ON_SQLITE: &str = "sqlite";
+
+/// What a bucket's row says of new files where the site's database is SQLite: that none go
+/// there, and, for one that was chosen while the site ran on another database, that none is
+/// stored anywhere until this server's disk is chosen.
+const NO_NEW_FILES_ON_SQLITE: &str = "None: the site's database is SQLite";
+const CHOSEN_AND_NOT_USED_ON_SQLITE: &str = "Chosen, and no file is stored: the site's database is SQLite. Open \
+                                             \"This server's disk\" and tick its box";
+
+/// What a change that would send new files to a bucket is told where the site's database is
+/// SQLite: the reason, and that nothing was changed.
+fn refused_on_sqlite() -> String {
+    format!("Nothing was changed. {}", place::NO_BUCKET_ON_SQLITE)
+}
 
 /// The Media Settings screen, for an application whose users are `U`.
 pub(crate) struct Storage<U>(PhantomData<fn() -> U>);
@@ -481,8 +514,10 @@ impl<U: AdminUser> Resource for Storage<U> {
         ]
     }
 
+    /// A bucket is added here, on every database but SQLite: there the list has no way to a
+    /// form for one, and the route that takes such a form refuses it (`create`).
     fn creatable(&self) -> bool {
-        true
+        !place::rows_are_in_sqlite()
     }
 
     fn editable(&self) -> bool {
@@ -509,7 +544,35 @@ impl<U: AdminUser> Resource for Storage<U> {
         let library = laravel::resolve::<MediaLibrary>().await?;
         let files = |storage: Option<i64>| held.get(&storage).copied().unwrap_or(0);
         let this_server = places.rows().iter().find(|place| place.kind == DISK);
-        let mut rows = vec![
+        // With the rows in SQLite the library keeps its files on this server's disk only: the
+        // list says so first, and at each bucket.
+        let on_sqlite = place::rows_are_in_sqlite();
+        let mut rows = Vec::new();
+        if on_sqlite {
+            let state = if NewFiles::by(&places) == Some(NewFiles::ToASavedBucket) {
+                " New files are set to go to a bucket, so no file is stored at the moment: open \"This server's \
+                 disk\" and tick its box."
+            } else {
+                ""
+            };
+            rows.push(
+                Row::new(ON_SQLITE)
+                    .cell(
+                        "place",
+                        format!(
+                            "{} No bucket is added here, and none takes new files. Files already in a bucket are still \
+                             shown, and can be deleted.{state}",
+                            place::NO_BUCKET_ON_SQLITE
+                        ),
+                    )
+                    .cell("folder", "")
+                    .cell("served", "")
+                    .cell("files", "")
+                    .cell("new", "—")
+                    .locked(),
+            );
+        }
+        rows.extend([
             Row::new(ENVIRONMENT)
                 .cell(
                     "place",
@@ -532,7 +595,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                         &zone,
                     ),
                 ),
-        ];
+        ]);
         for place in places.rows().iter().filter(|place| place.is_bucket()) {
             let name = if place.opened().is_some() {
                 named(place)
@@ -545,7 +608,14 @@ impl<U: AdminUser> Resource for Storage<U> {
                     .cell("folder", &place.folder)
                     .cell("served", &place.served_from)
                     .cell("files", files(Some(place.id)))
-                    .cell("new", new_files_say(place.takes_new_files(), place.since, &zone)),
+                    .cell(
+                        "new",
+                        match (on_sqlite, place.takes_new_files()) {
+                            (true, true) => CHOSEN_AND_NOT_USED_ON_SQLITE.to_owned(),
+                            (true, false) => NO_NEW_FILES_ON_SQLITE.to_owned(),
+                            (false, current) => new_files_say(current, place.since, &zone),
+                        },
+                    ),
             );
         }
         // A row the program can't read is said, so that someone looks: it is no place to anyone
@@ -702,6 +772,11 @@ impl<U: AdminUser> Resource for Storage<U> {
 
     async fn create(&self, request: &Request, values: &Values) -> laravel::Result<Result<String, Invalid>> {
         let arrived = Actor::of(request)?;
+        // No bucket is added where the site's database is SQLite: refused here, at the route,
+        // whatever sent the form, before anything is read of it or sent to any service.
+        if place::sqlite_with_a_bucket(NewFiles::ToASavedBucket).await? {
+            return Ok(Err(Invalid::form(refused_on_sqlite())));
+        }
         // Counted at the door: see `actor::turn`.
         let Some(turn) = actor::turn(&arrived).await? else {
             return Ok(Err(Invalid::form(actor::ANOTHER_CHANGE)));
@@ -779,6 +854,11 @@ impl<U: AdminUser> Resource for Storage<U> {
                 // The table refused it: where nothing could be held (an empty table), two
                 // changes at once are told apart by the table's own unique columns.
                 Err(error) if actor::said_twice(&error) => return Ok(Err(Invalid::form(AT_THE_SAME_MOMENT))),
+                Err(error) if actor::not_now(&error) => {
+                    ended_by_the_database(arrived.id, &error);
+
+                    return Ok(Err(Invalid::form(NOT_NOW)));
+                }
                 Err(error) => return Err(error),
             };
             tracing::warn!(
@@ -910,7 +990,16 @@ impl<U: AdminUser> Resource for Storage<U> {
 
                 Ok(Some(Ok(())))
             })
-            .await?;
+            .await;
+            let saved = match saved {
+                Ok(saved) => saved,
+                Err(error) if actor::not_now(&error) => {
+                    ended_by_the_database(arrived.id, &error);
+
+                    return Ok(Some(Err(Invalid::form(NOT_NOW))));
+                }
+                Err(error) => return Err(error),
+            };
             if matches!(saved, Some(Ok(()))) {
                 tracing::warn!(
                     actor = %arrived.id,
@@ -1033,6 +1122,17 @@ enum Chosen {
 /// be reached with its keys as they are saved, and this server's disk only when a small file can
 /// be written to it and removed again at this moment.
 async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> laravel::Result<Result<(), String>> {
+    // Where the site's database is SQLite no bucket takes new files: not a saved one, and not
+    // the environment's place or this server's disk where that is a bucket in truth. Asked
+    // first, before a bucket is tested or the disk tried.
+    let asked_for = match chosen {
+        Chosen::Environment => NewFiles::AsTheEnvironmentSays,
+        Chosen::ThisServer => NewFiles::ToThisServersDisk,
+        Chosen::Bucket(_) => NewFiles::ToASavedBucket,
+    };
+    if place::sqlite_with_a_bucket(asked_for).await? {
+        return Ok(Err(refused_on_sqlite()));
+    }
     match chosen {
         Chosen::Bucket(key) => {
             if let Err(why) = tested(key).await? {
@@ -1101,6 +1201,11 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
             Ok(Ok(done)) => done,
             Ok(Err(why)) => return Ok(Err(why)),
             Err(error) if actor::said_twice(&error) => return Ok(Err(AT_THE_SAME_MOMENT.to_owned())),
+            Err(error) if actor::not_now(&error) => {
+                ended_by_the_database(arrived.id, &error);
+
+                return Ok(Err(NOT_NOW.to_owned()));
+            }
             Err(error) => return Err(error),
         };
         // Said when it was changed, and not when what was chosen took new files already.
@@ -1168,7 +1273,16 @@ async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> lara
 
             Ok(Ok(found))
         })
-        .await?;
+        .await;
+        let removed = match removed {
+            Ok(removed) => removed,
+            Err(error) if actor::not_now(&error) => {
+                ended_by_the_database(arrived.id, &error);
+
+                return Ok(Notice::error(NOT_NOW));
+            }
+            Err(error) => return Err(error),
+        };
 
         Ok(match removed {
             Ok(removed) => {

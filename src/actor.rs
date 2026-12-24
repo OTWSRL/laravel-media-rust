@@ -93,10 +93,14 @@ impl Actor {
 /// where a session that was ended can't be noticed, is the admin's to say: [`Access::now`].
 ///
 /// It is a look, and it holds nothing: the person's own row is read and not locked, so no
-/// other request of theirs waits for a change of theirs. What it can see depends on the
-/// database: PostgreSQL and SQLite answer each question as things stand when it is asked;
-/// on MySQL and MariaDB a transaction answers as things stood at its first reading, so what
-/// became of the person after that is seen by their next request, not by this change.
+/// other request of theirs waits for a change of theirs. What it can see depends on where it
+/// stands in its transaction: PostgreSQL and SQLite answer each question as things stand when
+/// it is asked; on MySQL and MariaDB a transaction answers as things stood at its first
+/// reading. An upload's look is its transaction's first reading, and that transaction begins
+/// once the file is written: so it sees, on every database, what became of the person while
+/// the file was on its way. A save's and a deletion's first reading comes once their rows are
+/// held: what became of the person while they waited for a row is seen, and what becomes of
+/// them between that reading and the commit is seen by their next request.
 pub(crate) async fn now<U: AdminUser>(arrived: &Actor) -> laravel::Result<Rights> {
     let actor = Actor {
         id: arrived.id,
@@ -214,34 +218,62 @@ pub(crate) fn said_twice(error: &laravel::Error) -> bool {
 /// How many times a change is tried before the database's refusal to go on is the answer.
 const ATTEMPTS: u32 = 5;
 
-/// Whether the database ended a change so that it may be run again: to break a deadlock, for a
-/// serialization failure, or for a lock it could not get. They are the answers the framework's
-/// own transactions run again for, by the same numbers.
-///
-/// The framework knows them when they are the error itself. A statement that Spatie's library
-/// sent comes back inside Spatie's own error, so the causes are looked through here. A change
-/// that has committed is never run again, whatever went wrong after it: it would be made twice.
-fn may_be_run_again(error: &laravel::Error) -> bool {
-    const AGAIN: [u16; 3] = [1020, 1205, 1213];
+/// What the database said when it ended a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// It ended the change to break a deadlock, or for a serialization failure: nothing was
+    /// waited for, and the change may be run again from the start.
+    ToBeRunAgain,
+    /// It waited for a row for as long as it waits, and gave up: MySQL's and MariaDB's 1205
+    /// (`innodb_lock_wait_timeout`), PostgreSQL's 55P03 (`lock_timeout`), SQLite's busy and
+    /// locked. Run again, the change would wait as long again, with a connection each time.
+    AfterItsWait,
+}
 
+/// What the database said when it ended a change, when it said one of the two things above.
+///
+/// Read from the database's own error by its numbers: MySQL's and MariaDB's 1213 and
+/// PostgreSQL's 40P01 for a deadlock, 40001 and MariaDB's 1020 for a serialization failure;
+/// 1205, 55P03 and SQLite's two for a wait that ended. The framework knows them when they are
+/// the error itself. A statement that Spatie's library sent comes back inside Spatie's own
+/// error, so the causes are looked through here. A change that has committed is never run
+/// again, whatever went wrong after it: it would be made twice.
+fn ended(error: &laravel::Error) -> Option<Ended> {
     if error.downcast_ref::<db::AfterCommitError>().is_some() {
-        return false;
+        return None;
     }
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<db::DatabaseError>(),
-            Some(db::DatabaseError::Database(ended))
-                if matches!(
-                    ended.kind,
-                    db::ErrorKind::Deadlock | db::ErrorKind::SerializationFailure | db::ErrorKind::Busy | db::ErrorKind::Locked
-                ) || ended.mysql_errno.is_some_and(|number| AGAIN.contains(&number))
-        )
+    error.chain().find_map(|cause| {
+        let Some(db::DatabaseError::Database(said)) = cause.downcast_ref::<db::DatabaseError>() else {
+            return None;
+        };
+        if matches!(said.kind, db::ErrorKind::Deadlock | db::ErrorKind::SerializationFailure)
+            || said.mysql_errno == Some(1020)
+        {
+            return Some(Ended::ToBeRunAgain);
+        }
+        let waited = said.mysql_errno == Some(1205)
+            || said.code.as_deref() == Some("55P03")
+            || matches!(said.kind, db::ErrorKind::Busy | db::ErrorKind::Locked);
+
+        waited.then_some(Ended::AfterItsWait)
     })
 }
 
+/// Whether a change ended with nothing changed because the database would not go on with it at
+/// this moment: it waited for a row someone else holds for as long as it waits, or it ended
+/// the change to break a deadlock at every one of its tries. The person is told to try again,
+/// in the form their address answers a refusal, and is never shown the error page for it.
+pub(crate) fn not_now(error: &laravel::Error) -> bool {
+    ended(error).is_some()
+}
+
 /// Runs a change in a transaction of its own, and runs it again from the start when the
-/// database ends it to break a deadlock. Tried again, it reads everything that decides it
-/// again: the items, and who is asking.
+/// database ends it to break a deadlock or for a serialization failure. Tried again, it reads
+/// everything that decides it again: the items, and who is asking.
+///
+/// A wait for a row that the database itself ended is not run again. The database waited as
+/// long as whoever runs it lets it wait, and a second try would wait as long again with one of
+/// the copy's connections: the change ends with that answer at once ([`not_now`]).
 ///
 /// A change holds the rows of the files it changes and Spatie's rows for them, in that order,
 /// and nothing else. Two changes of the same files therefore wait for each other and don't
@@ -262,7 +294,7 @@ where
     for attempt in 1..ATTEMPTS {
         let once = change.clone();
         match db::transaction(async |transaction| Box::pin(once(transaction)).await).await {
-            Err(error) if may_be_run_again(&error) => {
+            Err(error) if ended(&error) == Some(Ended::ToBeRunAgain) => {
                 tracing::debug!(attempt, reason = %error, "Media: a change was ended by the database and is run again");
             }
             answer => return answer,
@@ -312,9 +344,10 @@ mod tests {
         assert!(changes.0.lock().unwrap().is_empty(), "someone is still counted");
     }
 
-    /// What ends a change for good. That a deadlock is run again, one met inside Spatie's
-    /// library too, is asked of the three servers (`tests/waits/waits.py`): the framework lets
-    /// nothing else make a server's own error.
+    /// What ends a change for good, with the error it ended with. That a deadlock is run again,
+    /// one met inside Spatie's library too, and that a wait the server ended is not, is asked of
+    /// the three servers (`tests/waits/waits.py`): the framework lets nothing else make a
+    /// server's own error.
     #[test]
     fn a_change_is_not_run_again_for_what_is_its_answer() {
         for answer in [
@@ -324,7 +357,8 @@ mod tests {
             laravel::Error::from(db::DatabaseError::PoolTimedOut),
             laravel::Error::msg("anything"),
         ] {
-            assert!(!may_be_run_again(&answer), "{answer}");
+            assert_eq!(ended(&answer), None, "{answer}");
+            assert!(!not_now(&answer), "{answer}");
         }
     }
 }

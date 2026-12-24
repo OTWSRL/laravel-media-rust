@@ -1,7 +1,7 @@
 //! One row for each file of the library, as WordPress keeps one `attachment` post for each. The
 //! library's screens search, sort and filter this table and nothing else. The file itself, and
 //! its smaller sizes, belong to Spatie's media library, in its own `media` table: each row here
-//! owns exactly one row there.
+//! owns exactly one row there, under the key it keeps in `owner`.
 
 use laravel::db::Transaction;
 
@@ -14,6 +14,11 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // have no such setting, and the schema builder says nothing to them.
             table.charset("utf8mb4");
             table.id();
+            // The key the item's media is kept under in Spatie's table, as its owner there. It is
+            // made for the upload, before the item's own key exists: a file is stored first, and
+            // its item written once the file is there. An item is found by it when its media is
+            // deleted by something else, and no two items may say the same.
+            table.big_integer("owner");
             table.string("title");
             // The text that stands in for a picture where it can't be seen.
             table.string("alt");
@@ -42,6 +47,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // list by date needs none: keys grow with time.
             table.index(["title"]);
             table.index(["uploader_id"]);
+            table.unique(["owner"]);
         })
         .await
 }

@@ -31,7 +31,9 @@ mod screen;
 mod settings;
 mod shown;
 mod sizes;
+mod start;
 mod when;
+mod written;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -41,8 +43,9 @@ use std::sync::Arc;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{Providers, ServiceProvider};
+use laravel::http::IntoResponse;
 use otwdesign_admin::{Admin, AdminUser, Attachment, RegistersAdmin};
-use spatie_medialibrary::{DiskProvider, MediaLibrary, ModelRef};
+use spatie_medialibrary::{DefaultPathGenerator, DiskProvider, MediaLibrary, ModelRef, PathGenerator};
 
 pub use config::MediaConfig;
 pub use item::{Item, TABLE};
@@ -60,6 +63,7 @@ type Configure = Arc<dyn Fn(&mut MediaLibrary) + Send + Sync>;
 pub struct MediaServiceProvider<U> {
     configure: Option<Configure>,
     disks: place::Theirs,
+    paths: Option<Arc<dyn PathGenerator>>,
     user: PhantomData<fn() -> U>,
 }
 
@@ -79,13 +83,15 @@ pub fn service_provider<U: AdminUser>() -> MediaServiceProvider<U> {
     MediaServiceProvider {
         configure: None,
         disks: place::Theirs::default(),
+        paths: None,
         user: PhantomData,
     }
 }
 
 impl<U> MediaServiceProvider<U> {
-    /// Sets up Spatie's media library for the application's own models: their collections,
-    /// their conversions, a path generator.
+    /// Sets up Spatie's media library for the application's own models: their collections and
+    /// their conversions. A provider of disks and a path generator are handed over with
+    /// [`disk_provider`](Self::disk_provider) and [`path_generator`](Self::path_generator).
     ///
     /// An application has one media library, and this package builds it: from Spatie's
     /// settings, then with what is given here, then with the library's own collections and
@@ -117,25 +123,43 @@ impl<U> MediaServiceProvider<U> {
         self.disks = place::Theirs(Some(Arc::new(provider)));
         self
     }
+
+    /// Hands over the application's own `PathGenerator` for Spatie's media library, when it
+    /// has one: where in a disk each file lies.
+    ///
+    /// A media library has one path generator, and this package sets its own around it: the
+    /// one given here, or Spatie's own, decides every path as it would without this package,
+    /// and the package notes the path an upload's file is written to, so that the file can be
+    /// removed when the upload fails after it was written. One set with
+    /// `library.path_generator(..)` inside [`library`](Self::library) would be replaced.
+    #[must_use]
+    pub fn path_generator(mut self, generator: impl PathGenerator + 'static) -> Self {
+        self.paths = Some(Arc::new(generator));
+        self
+    }
 }
 
 /// Puts the application's one media library into the container. It is a provider of its own,
 /// added after Spatie's, because Spatie's provider puts one there too, built from the settings
 /// alone, and the later of two takes the place.
-struct BuildsTheLibrary(Option<Configure>, place::Theirs);
+struct BuildsTheLibrary(Option<Configure>, place::Theirs, Option<Arc<dyn PathGenerator>>);
 
 impl ServiceProvider for BuildsTheLibrary {
     fn register(&self, app: &mut Registrar) {
-        let (configure, theirs) = (self.0.clone(), self.1.clone());
+        let (configure, theirs, paths) = (self.0.clone(), self.1.clone(), self.2.clone());
         let for_the_library = theirs.clone();
         app.singleton(move |app| {
-            let (configure, theirs) = (configure.clone(), for_the_library.clone());
+            let (configure, theirs, paths) = (configure.clone(), for_the_library.clone(), paths.clone());
             async move {
                 let mut library = MediaLibrary::from_config(app.config());
                 if let Some(configure) = configure {
                     configure(&mut library);
                 }
                 sizes::register(&mut library);
+                // Where in a disk a file lies: the application's own answer, or Spatie's. The
+                // path an upload's file is written to is noted on the way: see `written`.
+                let paths = paths.unwrap_or_else(|| Arc::new(DefaultPathGenerator::default()));
+                library.path_generator(written::NotesThePath(paths));
                 // Where a file is stored and found again: the place an administrator chose, a
                 // disk the environment names, or one the application's own provider answers for.
                 let disks = place::Disks {
@@ -162,7 +186,11 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
     /// middleware it wants on the admin.
     fn providers(&self, providers: &mut Providers) {
         providers.add(spatie_medialibrary::service_provider());
-        providers.add(BuildsTheLibrary(self.configure.clone(), self.disks.clone()));
+        providers.add(BuildsTheLibrary(
+            self.configure.clone(),
+            self.disks.clone(),
+            self.paths.clone(),
+        ));
     }
 
     fn config(&self, config: &mut Config, env: &Env) {
@@ -180,6 +208,15 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         // How many changes each person has on their way in this copy: see `actor::OnTheirWay`.
         app.singleton(|_| async { Ok(actor::OnTheirWay::default()) });
         app.migrations().add(migrations());
+        // An upload that ended with nothing stored, for a reason that is the site's, is told so
+        // in the upload's own answer and not with the error page.
+        app.errors()
+            .status::<screen::NotStored>(503)
+            .render(|_: &screen::NotStored, _, status| {
+                let said = serde_json::json!({ "row": null, "error": screen::NOT_STORED });
+
+                Some((status, laravel::http::Json(said)).into_response())
+            });
         // An item goes with its media, whoever deletes the media: see `gone`.
         app.events().listen_at_dispatch(gone::the_item_goes_too);
     }
@@ -196,6 +233,7 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         // What the operator allows and forbids of a bucket's address: read here, so that an
         // entry that can't be read stops the application and is never read as "nothing".
         reach::Rules::read(&settings.storage_trusted, &settings.storage_inside).map_err(laravel::Error::msg)?;
+        start::refuses_sqlite_with_a_bucket().await?;
         let library = app.resolve::<MediaLibrary>().await?;
         if !sizes::registered(&library) {
             return Err(laravel::Error::msg(
@@ -266,7 +304,7 @@ pub async fn attachment(id: i64) -> laravel::Result<Option<Attachment>> {
         return Ok(None);
     };
     let library = laravel::resolve::<MediaLibrary>().await?;
-    let stored = library.get_media(&ModelRef::new(OWNER, id), "*").await?;
+    let stored = library.get_media(&ModelRef::new(OWNER, item.owner), "*").await?;
     let Some(media) = stored.first() else {
         return Ok(None);
     };

@@ -58,6 +58,11 @@ fn in_a_bucket() -> Application {
     let Some((key, secret)) = key_and_secret() else {
         return create();
     };
+    // With its rows in SQLite the application does not start with its files in a bucket: the
+    // tests here then get the usual host, and do nothing.
+    if driver() == "sqlite" {
+        return create();
+    }
 
     bare()
         .with_env("MEDIA_DISK", "s3")
@@ -76,6 +81,12 @@ fn stored() -> bool {
     let there = key_and_secret().is_some();
     if !there {
         eprintln!("No store: set MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET, or run ./test-all.sh.");
+    }
+    // With its rows in SQLite the library keeps no file in a bucket: there these tests do
+    // nothing, and the tests of that refusal run in their place.
+    if there && driver() == "sqlite" {
+        eprintln!("No bucket on SQLite: this test runs on PostgreSQL, MySQL and MariaDB.");
+        return false;
     }
 
     there

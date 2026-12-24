@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
-use laravel::config::filesystems::S3Disk;
+use laravel::config::filesystems::{DiskConfig, S3Disk};
 use laravel::context::Context;
 use laravel::db;
 use laravel::model::model;
@@ -479,6 +479,136 @@ pub(crate) fn place_of(name: &str) -> Option<i64> {
     pinned_key(name)
 }
 
+/// Whether the library's rows are kept in SQLite: asked of the connection they are written on,
+/// the application's default one, by the driver it was made with. What the connection is
+/// called says nothing: an application names its connections as it likes. An application whose
+/// default connection is not defined writes no row anywhere, and keeps none in SQLite.
+pub(crate) fn rows_are_in_sqlite() -> bool {
+    db::default_connection().is_ok_and(|connection| connection.driver() == db::Driver::Sqlite)
+}
+
+/// Whether the disk named `name` in the application's configuration keeps its files anywhere
+/// but in a folder of the machine the application runs on: asked of the configuration the
+/// framework builds the disk from, by the kind of disk it says, and not of the name or of the
+/// setting that named it. A local disk does not; a bucket of any service does; a disk that
+/// reads through to another is what the disk that takes its writes is. No disk is built for
+/// the question, so that it can be asked when the application starts.
+///
+/// # Errors
+///
+/// Fails for a name that is no disk of the application's: such a disk stores nothing.
+fn is_a_bucket_as_configured(name: &str) -> laravel::Result<bool> {
+    let config = laravel::config::config();
+    let mut name = name;
+    // A disk that reads through to another names the disk that takes its writes, and that one
+    // may do the same: followed a few steps, and taken for a bucket when it doesn't end.
+    for _ in 0..8 {
+        match config.filesystems.disks.get(name) {
+            Some(DiskConfig::Local(_)) => return Ok(false),
+            Some(DiskConfig::ReadThrough(through)) => name = &through.primary,
+            Some(_) => return Ok(true),
+            None => {
+                return Err(laravel::Error::msg(format!(
+                    "the library's files are set to go to the disk `{name}`, which is no disk of the application's"
+                )));
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// The same of a disk that the application's own provider of disks answered with: asked of the
+/// disk itself, which names a folder when it is a local one and none when it is a bucket. A
+/// disk that can't say is taken for a bucket.
+fn is_a_bucket(disk: &Disk) -> bool {
+    !matches!(disk.path(""), Ok(Some(_)))
+}
+
+/// Where new files go, as it is asked of [`sqlite_with_a_bucket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NewFiles {
+    /// Where the environment says: `MEDIA_DISK`, and `MEDIA_CONVERSIONS_DISK` for the sizes.
+    AsTheEnvironmentSays,
+    /// To this server's disk, the framework's `public`.
+    ToThisServersDisk,
+    /// To a bucket saved on the Media Settings screen.
+    ToASavedBucket,
+}
+
+impl NewFiles {
+    /// Where new files go by the places as they were read: to the one that says so, or where
+    /// the environment says. `None` when the row that says so is of a kind the program does
+    /// not know: no file goes there, and whoever asks says that.
+    pub(crate) fn by(places: &Places) -> Option<Self> {
+        match places.current() {
+            None => Some(Self::AsTheEnvironmentSays),
+            Some(place) if place.kind == DISK => Some(Self::ToThisServersDisk),
+            Some(place) if place.is_bucket() => Some(Self::ToASavedBucket),
+            Some(_) => None,
+        }
+    }
+}
+
+/// Why the library keeps no file in a bucket while its rows are in SQLite, and what to change.
+/// Said when the application starts, to whoever sees the Media Settings screen, and on it.
+pub(crate) const NO_BUCKET_ON_SQLITE: &str = "The site's database is SQLite, and with SQLite the library keeps its \
+                                              files on this server's disk only. A bucket is for a site that runs as \
+                                              several copies; SQLite is one server's file and lets one writer in at \
+                                              a time; and the library's file is written inside a database \
+                                              transaction, so every request that writes would wait for each file's \
+                                              way to the bucket. Keep the files on this server's disk, or run the \
+                                              site on PostgreSQL, MySQL or MariaDB.";
+
+/// Whether the application has a provider of disks of its own, which answers for the disks the
+/// environment names in the framework's place.
+pub(crate) async fn has_its_own_disks() -> laravel::Result<bool> {
+    Ok(laravel::resolve::<Theirs>().await?.0.is_some())
+}
+
+/// Whether the library's rows are in SQLite and its new files would go to a bucket: the one
+/// answer to that question, asked when the application starts, by every upload, and by each
+/// door of the Media Settings screen.
+///
+/// It is judged by what is true. The database is the driver of the connection the rows are
+/// written on ([`rows_are_in_sqlite`]). A bucket is what the disk for new files is: for the
+/// environment's choice, the disks `MEDIA_DISK` and `MEDIA_CONVERSIONS_DISK` stand for, by the
+/// kind of disk the application's configuration says each is, or, when the application has a
+/// provider of disks of its own, by the disk that provider answers with; for this server's
+/// disk, the framework's `public` disk as it is configured; and a bucket saved on the screen
+/// is one. It asks the database nothing.
+///
+/// # Errors
+///
+/// Fails when the environment names a disk that the application does not have, and when the
+/// application's own provider of disks can't answer.
+pub(crate) async fn sqlite_with_a_bucket(new_files: NewFiles) -> laravel::Result<bool> {
+    if !rows_are_in_sqlite() {
+        return Ok(false);
+    }
+
+    Ok(match new_files {
+        NewFiles::ToASavedBucket => true,
+        NewFiles::ToThisServersDisk => is_a_bucket_as_configured(THIS_SERVER)?,
+        NewFiles::AsTheEnvironmentSays => {
+            let library = laravel::resolve::<spatie_medialibrary::MediaLibrary>().await?;
+            let theirs = laravel::resolve::<Theirs>().await?;
+            let mut named = vec![library.config.disk.clone()];
+            named.extend(library.config.conversions_disk.clone());
+            let mut a_bucket = false;
+            for name in named {
+                a_bucket = a_bucket
+                    || match &theirs.0 {
+                        Some(theirs) => is_a_bucket(&theirs.resolve(&theirs.pin(&name).await?).await?.disk),
+                        None => is_a_bucket_as_configured(&name)?,
+                    };
+            }
+
+            a_bucket
+        }
+    })
+}
+
 /// Why a place can't be used at this moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Unusable {
@@ -490,6 +620,8 @@ pub(crate) enum Unusable {
     RowUnreadable,
     /// The table holds no such place.
     Gone,
+    /// The library's rows are in SQLite, and new files would go to a bucket.
+    SqliteWithABucket,
 }
 
 /// What someone is told who may not see the Media Settings screen: that it is so, and who can
@@ -515,6 +647,13 @@ impl Unusable {
                  the database."
             }
             Self::Gone => "The storage is no longer among the library's storages.",
+            Self::SqliteWithABucket => {
+                "The site's database is SQLite, and new files are set to go to a bucket. With SQLite the library \
+                 keeps its files on this server's disk only: a bucket is for a site that runs as several copies, \
+                 SQLite is one server's file and lets one writer in at a time, and the library's file is written \
+                 inside a database transaction. Choose this server's disk under Media Settings, or run the site on \
+                 PostgreSQL, MySQL or MariaDB."
+            }
         }
     }
 

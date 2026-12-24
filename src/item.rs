@@ -10,12 +10,18 @@ pub const TABLE: &str = "media_items";
 ///
 /// The row holds what the library's screens show, search and sort by. The file itself, and the
 /// smaller sizes of a picture, belong to Spatie's media library: each item owns one media
-/// there, under the owner kind [`OWNER`](crate::OWNER) and the item's own key. An application
-/// reads an item's addresses with [`attachment`](crate::attachment).
+/// there, under the owner kind [`OWNER`](crate::OWNER) and the key the item keeps in
+/// [`owner`](Self::owner). An application reads an item's addresses with
+/// [`attachment`](crate::attachment).
 #[model(table = "media_items")]
 pub struct Item {
     /// The item's key.
     pub id: i64,
+    /// The key Spatie's media library keeps the item's media under: with the owner kind
+    /// [`OWNER`](crate::OWNER) it names the media's owner there. It is a number made for the
+    /// upload, and not the item's own key: an upload's file is stored first, by Spatie's
+    /// library, and its item is written once the file is there. No two items have the same.
+    pub owner: i64,
     /// The title, as plain text. It starts as the file's name without its ending.
     pub title: String,
     /// The text that stands in for a picture where it can't be seen.

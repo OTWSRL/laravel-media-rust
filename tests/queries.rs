@@ -241,6 +241,30 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
     let ran = queries.take();
     assert_eq!(ran.len(), REFUSED_SAVE, "a refused save ran:\n  {}", ran.join("\n  "));
     assert!(holds_nothing(&ran), "a refused save ran:\n  {}", ran.join("\n  "));
+    // And the library's own refusal behind it, with nothing of the admin's in front: the
+    // save handed straight to the library, as another door to it would hand it. It reads the
+    // file and its media once, and is refused before a row is held or the person read again.
+    let title = item(plain).await.expect("the file").title;
+    queries.take();
+    let refused = app
+        .put(format!("/admin/direct/{plain}"))
+        .with_cookies_from(&arts)
+        .form(form(&[("title", "Mine now")]))
+        .await;
+    assert_eq!(refused.status().as_u16(), 403, "{}", refused.text());
+    let ran = queries.take();
+    assert_eq!(
+        ran.len(),
+        REFUSED_SAVE_AT_THE_LIBRARYS_OWN_DOOR,
+        "a save refused by the library itself ran:\n  {}",
+        ran.join("\n  ")
+    );
+    assert!(
+        holds_nothing(&ran),
+        "a save refused by the library itself ran:\n  {}",
+        ran.join("\n  ")
+    );
+    assert_eq!(item(plain).await.expect("the file").title, title);
 
     Ok(())
 }
@@ -282,6 +306,11 @@ const REFUSED_DELETE: usize = 4;
 /// What a save runs that is refused for the same reason: the admin's two, and the item and
 /// its media as the form reads them.
 const REFUSED_SAVE: usize = 4;
+/// What a save runs that the library itself refuses, where nothing of the admin's read the
+/// file first: the admin's two, and the item and its media as the library reads them to say
+/// whose the file is. No row is held for it and the person is not read again: with the
+/// refusal left to the look behind the held row, it would be seven and more.
+const REFUSED_SAVE_AT_THE_LIBRARYS_OWN_DOOR: usize = 4;
 
 /// Every statement among `ran` that holds rows for the rest of its transaction, a reading that
 /// holds or a deletion of items, names them by their key and by nothing else, and there are

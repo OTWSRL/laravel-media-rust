@@ -51,6 +51,12 @@ fn stored() -> bool {
     if !there {
         eprintln!("No store: set MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET, or run ./test-all.sh.");
     }
+    // With its rows in SQLite the library keeps no file in a bucket: there these tests do
+    // nothing, and the tests of that refusal run in their place.
+    if there && driver() == "sqlite" {
+        eprintln!("No bucket on SQLite: this test runs on PostgreSQL, MySQL and MariaDB.");
+        return false;
+    }
 
     there
 }
@@ -377,6 +383,9 @@ fn of_the_places(ran: &[String]) -> usize {
 async fn only_who_holds_the_capability_sees_the_screen_or_reaches_one_of_its_addresses(
     app: Application,
 ) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     people().await?;
     // A role that holds everything of the library and not this: the capability decides, not
     // the library's own.
@@ -458,6 +467,9 @@ async fn only_who_holds_the_capability_sees_the_screen_or_reaches_one_of_its_add
 async fn an_address_that_leads_inside_or_is_not_plain_https_is_refused_and_nothing_is_saved(
     app: Application,
 ) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
     let queries = Queries::listen();
@@ -1570,6 +1582,9 @@ async fn planted(bucket: &str, folder: &str, served_from: &str, current: Option<
 async fn what_a_page_names_is_what_the_table_says_when_it_is_asked_and_nothing_is_kept_of_it(
     app: Application,
 ) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
@@ -1863,6 +1878,9 @@ async fn no_two_places_take_new_files_and_no_two_rows_are_one_place_whatever_wri
 
 #[laravel::test(app = create)]
 async fn an_open_session_alone_changes_nothing_of_where_files_are_kept(app: Application) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     use laravel::time::ToSpan;
 
     account_as("Ada", "administrator").await?;
@@ -2194,6 +2212,9 @@ async fn a_place_is_saved_only_when_its_address_fits_beside_the_others_in_one_an
 async fn what_adding_a_service_means_is_said_on_the_form_that_adds_one_and_on_no_other_page(
     app: Application,
 ) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
@@ -2228,6 +2249,9 @@ const LOST_WITH_THE_CONTAINER: &str = "is not found by the other copies and is l
 async fn this_servers_disk_is_chosen_on_its_own_screen_and_only_while_it_can_be_written(
     app: Application,
 ) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     use std::os::unix::fs::PermissionsExt;
 
     let disk = laravel::storage::fake("public")?;
@@ -2320,6 +2344,9 @@ fn with_a_service_that_refuses() -> Application {
 async fn a_service_of_the_operators_own_is_reached_at_the_address_they_named_and_at_no_other_host(
     app: Application,
 ) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     account_as("Art", "author").await?;
@@ -2394,6 +2421,9 @@ fn with_a_service_that_stalls() -> Application {
 async fn a_test_that_is_cut_says_that_it_took_too_long_and_still_removes_its_file(
     app: Application,
 ) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;
@@ -2437,6 +2467,9 @@ fn with_a_service_that_is_slow() -> Application {
 async fn a_test_whose_steps_each_end_in_time_and_take_too_long_together_is_stopped_and_removes_its_file(
     app: Application,
 ) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
     let _disk = laravel::storage::fake("public")?;
     account_as("Ada", "administrator").await?;
     let adas = enter(&app, "Ada").await;

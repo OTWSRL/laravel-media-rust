@@ -12,7 +12,11 @@ use serde_json::Value;
 /// A file written straight to the table, as a fixture: the list reads this table alone. It
 /// has no media, so its row carries no file.
 async fn plant(title: &str, file_name: &str, kind: &str, month: i32, uploader: &Account) -> laravel::Result<Item> {
+    // The key its media would be owned under: none is, and each row has its own.
+    static OWNERS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+
     create!(Item {
+        owner: OWNERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         title: title,
         alt: "",
         caption: "",
