@@ -272,8 +272,20 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   query from here, and runs both, on each of the four databases.
 - *A large file is cut on its way to a bucket*, by a kill or at the stop's deadline. A file of more than 8 MB is sent
   in parts, and what the store has of them can stay there as an unfinished upload, which no listing of files shows
-  and a storage service charges for. Nothing in this package removes it: **the bucket's own rule for unfinished uploads is the operator's to set**
-  (`tests/waits/stops.py` leaves one in the test store, on the three servers).
+  and a storage service charges for. Nothing in this package removes it: **that is the bucket's own to do, and the
+  operator's to see to** (`tests/waits/stops.py` leaves one in the test store, on the three servers).
+  MinIO removes such an upload by itself a day after it began, and refuses a rule for it. Amazon S3 keeps it until a
+  rule of the bucket's says otherwise: in the bucket's lifecycle rules, one that deletes incomplete multipart uploads
+  after a day (`AbortIncompleteMultipartUpload`, `DaysAfterInitiation: 1`). For another service, look for the same in
+  its documentation. What is there now is listed, and removed one by one, with Amazon's own tool:
+
+  ```sh
+  aws s3api list-multipart-uploads --bucket my-bucket
+  aws s3api abort-multipart-upload --bucket my-bucket --key <Key> --upload-id <UploadId>
+  ```
+
+  (Both commands, and MinIO's own removal with its day set to twenty seconds, were run against MinIO; Amazon's rule was
+  not run.)
 
 **It is a look, and it holds nothing.** The person's own row is read and not locked, so no request of theirs, and
 nobody else's, waits for a change of theirs: while one person's file of nine megabytes was nine seconds on its way
