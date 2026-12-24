@@ -91,11 +91,18 @@ providers.add(otwdesign_media::service_provider::<User>().library(|library| {
 Don't put a `MediaLibrary` of the application's own into the container: it would take this one's place, and pictures
 would be kept in no smaller size. The application doesn't start in that case, and says why.
 
-Two things of Spatie's library are handed to the provider itself, and one set inside `.library(..)` would be
-replaced: a `DiskProvider` of the application's own (`.disk_provider(..)`: the package sets its own, which asks the
-application's for every disk that is no place of the Media Settings screen), and a `PathGenerator`
-(`.path_generator(..)`: the package sets its own around it, which decides no path and notes the one an upload's
-file is written to, so that the file can be removed when the upload fails after it was written).
+Two things of Spatie's library are handed to the provider itself: a `DiskProvider` of the application's own
+(`.disk_provider(..)`: the package sets its own, which asks the application's for every disk that is no place of the
+Media Settings screen), and a `PathGenerator` (`.path_generator(..)`: the package sets its own around it, which
+decides no path and notes the one an upload's file is written to, so that the file can be removed when the upload
+fails after it was written). Spatie's documents set both on the library itself. Set so inside `.library(..)` they
+would be replaced by the package's, and every file would go to Spatie's default folders or disks: **the application
+does not start then**, and the error names what was set and where to hand it over. The same holds for the job that
+makes a size (`library.conversion_job(..)`), which is this package's for every model and has nowhere to be handed
+to, and for a collection of the owner kind `media_item` under one of the library's own names. A copy of the library
+that is kept inside `.library(..)` stops the application too: it has nothing of what the package adds, and while it
+is there the package can't tell what the library itself holds. Take the library from the container instead, once the
+application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and `tests/own.rs` hold each.
 
 ## The screens
 
@@ -190,7 +197,13 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
 **What becomes of a file whose upload is not kept.**
 
 - *Refused, or its item can't be written*: as above, the record goes through Spatie's library and the file by the
-  request's own removal, in the task that runs the upload to its end, outside any transaction.
+  request's own removal, in the work that runs the upload to its end, outside any transaction. The record is held by
+  its key before it is read, as a deletion holds it, so that a size a worker writes down at that moment is removed
+  with the file (`tests/waits/waits.py`, on the three servers, with a worker held at that moment). Where the
+  database kept the item after all and its answer was lost, as a connection cut during a commit does, the item goes
+  with the record: the library lists no item of an upload whose sender was told that it was not stored
+  (`src/hosted.rs`, on each of the four databases). Taking an upload back runs four queries, and what the queue
+  writes.
 - *Spatie's library itself fails once the file is written.* Its transaction is one that is idle while the file
   is on its way, and a database can end such a session by a limit of its own: PostgreSQL's
   `idle_in_transaction_session_timeout`, MariaDB's `idle_transaction_timeout`, a pooler's, a failover. The file is
@@ -200,7 +213,11 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   database is away, the library removes the file: it notes the one path Spatie's library asked about for that
   upload (through its path generator, with the upload's own task and nowhere else), and removes that path unless
   Spatie's library answers that the record was kept. A path of another upload is never touched, and a file that
-  is not there is no error. The upload is answered `503` in its own JSON, "The file was not stored: the site could
+  is not there is no error. Where the store does not let the file be removed at that moment either, its removal is
+  queued on `MEDIA_QUEUE` as a job of this package's own (`media.remove`), which is tried eight times over six and a
+  half hours and leaves the file where it is when it finds a record of it; after the last try it lies in
+  `failed_jobs` with the file's path. Where the queue doesn't take the job, the log names the file that is left, as an
+  error. The upload is answered `503` in its own JSON, "The file was not stored: the site could
   not finish storing it. Send it again.", and not with the error page, wherever the site can still answer.
   `tests/waits/slow.py` sets each of the two limits to three seconds, on PostgreSQL and on MariaDB, and sends a
   file that is six seconds on its way: `503`, those words, and nothing left in the bucket; a file that is there
@@ -208,12 +225,53 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   way, every connection ended and none let in: the bucket holds nothing more afterwards, and no record and no item
   are there when the database is back. **A limit on idle transactions shorter than a file's way to the store
   means that file can't be uploaded**: the write inside the transaction is Spatie's, and stays.
-- *Its sender hangs up.* An upload that was read whole runs to its end as a task of its own: it is stored and
+- *Its sender hangs up.* An upload that was read whole runs to its end as work of its own: it is stored and
   recorded, or neither (`tests/waits/slow.py` hangs up at four moments of a file's way, on the three servers).
-- *The copy is killed* between Spatie's commit and the item's: the file and Spatie's record of it are there and no
-  item is. No screen lists it. Spatie's table names it, under the owner kind `media_item` and a key no item has,
-  and Spatie's own command removes the record and, by the worker, the file: `media-library:clear media_item
-  --ids <the record's key> --force` (`tests/kept.rs` leaves such a record and runs it).
+- *Its copy is told to stop*, as a deployment does it: SIGTERM, and up to twenty seconds for what is on its way
+  (`SERVER_SHUTDOWN_TIMEOUT`). The framework waits for its requests, and for the background work of requests whose
+  sender has gone, and an upload is such work, with the line it leaves in the log. So is a save, a deletion with
+  the files it removes itself, each change of the storages, and a connection test with the removal of its file. An
+  upload whose last bytes arrive once the copy is stopping is stored too. (From the moment it is stopping the
+  framework takes no background work, and does take what follows a commit: the change is then run as that, behind a
+  transaction with nothing in it, one begin and one commit more.) Where the database doesn't let that transaction
+  begin, nothing is changed: an upload is answered `503` as above, and a save, a deletion, a change of the storages
+  and a connection test say that the site was being stopped or restarted just then, and to try again.
+  `tests/waits/stops.py` holds each of them at such a moment, with its sender gone, sends the copy SIGTERM, and
+  counts the store, both tables and the log's lines when it has ended, on each of the four databases.
+- *Its copy is killed, or the stop comes to its deadline.* What is on its way then is cut where it is. Cut between
+  Spatie's commit and the item's, an upload leaves the file, at its public address, and Spatie's record of it, and
+  no item. **No screen lists it, nothing removes it by itself, and the log has no line about it.** Spatie's table
+  names it, under the owner kind `media_item` and a key no item has. This query finds every such record that is
+  older than an hour, which no upload on its way is:
+
+  ```sql
+  -- PostgreSQL
+  select id from media where owner_kind = 'media_item'
+  and (data->>'created_at')::bigint < extract(epoch from now()) - 3600
+  and not exists (select 1 from media_items where media_items.owner::text = media.owner_id);
+  ```
+
+  ```sql
+  -- MySQL and MariaDB
+  select id from media where owner_kind = 'media_item'
+  and json_extract(data, '$.created_at') < unix_timestamp() - 3600
+  and not exists (select 1 from media_items where media_items.owner = cast(media.owner_id as signed));
+  ```
+
+  ```sql
+  -- SQLite
+  select id from media where owner_kind = 'media_item'
+  and json_extract(data, '$.created_at') < unixepoch() - 3600
+  and not exists (select 1 from media_items where media_items.owner = cast(media.owner_id as integer));
+  ```
+
+  Spatie's own command then removes a record and, by the worker, its file: `media-library:clear media_item --ids
+  <the record's key> --force`, with commas between several keys. `tests/waits/stops.py` cuts an upload so, reads the
+  query from here, and runs both, on each of the four databases.
+- *A large file is cut on its way to a bucket*, by a kill or at the stop's deadline. A file of more than 8 MB is sent
+  in parts, and what the store has of them can stay there as an unfinished upload, which no listing of files shows
+  and a storage service charges for. Nothing in this package removes it: **the bucket's own rule for unfinished uploads is the operator's to set**
+  (`tests/waits/stops.py` leaves one in the test store, on the three servers).
 
 **It is a look, and it holds nothing.** The person's own row is read and not locked, so no request of theirs, and
 nobody else's, waits for a change of theirs: while one person's file of nine megabytes was nine seconds on its way
@@ -288,16 +346,25 @@ each of the three servers, for a save, and the save that was ended is answered a
 the library's while it waits for one, so the two holds that ended an upload on MySQL and MariaDB end nothing now
 (the same test), and its file is never written a second time: only the short transaction of its item is run again.
 
-**A wait for a row that the database itself ends is not run again.** The database waits for a row as long as
+**A wait that the database itself ends is not run again.** The database waits for a row as long as
 whoever runs it lets it: `innodb_lock_wait_timeout` on MySQL and MariaDB (fifty seconds as they come),
 `lock_timeout` on PostgreSQL, the busy timeout of SQLite. When it gives up (1205, 55P03, SQLite's busy), the change
 ends there, with nothing changed, and the person is told in the form their address answers a refusal: a save's
 form comes back with what was typed and "Nothing was saved: this file is being changed by someone else just now.
 Try again in a moment."; a deletion and a change of the storages say the same as their notice. The status is the
-one a refused form has, not `503`: the admin draws a status of its own as its error page and takes the form away. `tests/waits/waits.py` sets
-the limit to two seconds on each of the three servers and holds a file's row from a second connection: a save and
+one a refused form has, not `503`: the admin draws a status of its own as its error page and takes the form away.
+A database can also limit how long one statement takes, a wait included: `statement_timeout` on PostgreSQL (57014),
+`max_statement_time` on MariaDB (1969), and `max_execution_time` on MySQL (3024), which ends a reading and so a
+save at its first statement. The statement may have waited for someone, or the database was slow, and it doesn't
+say which, so the words are "Nothing was saved: the database did not finish it in time. Try again in a moment.",
+and it is not run again either. `tests/waits/waits.py` sets
+each limit to two seconds on each of the three servers and holds a file's row from a second connection: a save and
 a deletion are each answered after one wait, with those words, and nothing is changed; `tests/waits/places.py`
-asks the same of each change of the storages. (Run again as a deadlock is, a save and a deletion were answered
+asks the same of each change of the storages. Two limits end in the error page, with nothing changed.
+PostgreSQL's `transaction_timeout` closes the connection, and the library can't tell that from a connection that was
+lost. And on SQLite with the sessions in the database, a writer that is held for longer than two busy timeouts (ten
+seconds as it comes) lets the library say its words and then has the framework's own saving of the session fail.
+(Run again as a deadlock is, a save and a deletion were answered
 with the error page after five waits: ten seconds on MariaDB with the limit at two, which is four minutes at that
 server's own fifty.)
 
@@ -603,7 +670,9 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   many as one `/16`. The rule is on the sum: it doesn't start with `0.0.0.0/0` or `::/0`, with the two halves
   `0.0.0.0/1,128.0.0.0/1`, with the 256 networks `0.0.0.0/8` to `255.0.0.0/8` or the sixty-four from `64.0.0.0/8`
   up, each of which is no wider than a proxy's, with an IPv6 network that holds every IPv4 address written as an
-  IPv6 one (`::/16`, `::ffff:0.0.0.0/95`), nor with an entry that is no address and no network, `*` among them
+  IPv6 one (`::/16`, `::ffff:0.0.0.0/95`), nor with an entry that is no address and no network, `*` among them, nor
+  with an IPv4 address written inside an IPv6 one, single or as a network (`::ffff:127.0.0.1`): nobody would match
+  it, since a sender with an IPv4 address is known by that address, and the message names the spelling to write
   (`site/src/app.rs`, `site/tests/proxies.rs`). An address two entries both hold is counted twice. What an
   honest setting loses: `10.0.0.0/8` is taken alone and not beside another IPv4 entry, so the three private
   ranges together are not taken; name the proxy's own address or its own network.
@@ -648,16 +717,19 @@ What several copies cost, as Spatie's library works:
   along, and work on Spatie's table. They know nothing of the library's own rows. So the package listens for the
   event Spatie's library sends when it has deleted a media, and removes the item that owned it, in the transaction
   that deleted the media: `media-library:clear media_item` empties the library, items and files, and so does an
-  application's own call of Spatie's library for one media. It leaves no item without a file
-  (`tests/queue.rs`). The library's own deletion removes its items itself and runs the queries it ran before.
+  application's own call of Spatie's library for one media (`tests/queue.rs`). One moment is not covered: a file that
+  is being uploaded while the command runs has its record before it has its item, and **cleared between the two it
+  becomes an item with no file**, which the library lists and which can be deleted. Run the command when nobody
+  uploads. The library's own deletion removes its items itself and runs the queries it ran before.
   A deletion is a long chain of calls, and a program built without optimisation keeps the most of each on a
   thread's stack: `tests/waits/depth.sh` deletes the most files one request may name, two hundred, and runs the
   command over three hundred, against the site as cargo builds it for development, on each database, with the
   stack a thread usually has and again with half of it.
 - A copy that dies while Spatie's library writes a file leaves a file nothing points to. Spatie's
   `media-library:clean` finds such files; it asks for every writer to be stopped while it runs. A copy that dies
-  between Spatie's record of a file and the library's own item leaves the file with Spatie's record and no item
-  ("What becomes of a file whose upload is not kept").
+  between Spatie's record of a file and the library's own item leaves the file with Spatie's record and no item, and
+  one that dies while a large file is on its way can leave an unfinished upload in the bucket ("What becomes of a file
+  whose upload is not kept"). Told to stop, a copy finishes both first, within the stop's own time.
 
 ## Where the files are kept
 
@@ -733,7 +805,7 @@ answers with.
   here" under a bucket is refused at its route with the reason; the action is under every row, since the admin
   draws a list's actions for all its rows alike. This server's disk is chosen on its own screen, as everywhere.
   "Test connection" and a saved bucket's own form (its keys, its public address) stay: old files are served from
-  it, and deleted from it.
+  it, and deleted from it. Under the first row, which is no storage, it says so.
 - A deletion of a file that lies in a bucket, on SQLite, removes the items' rows in its transaction and the files
   afterwards: by the worker, or, with the `sync` queue, once the transaction is kept.
 
@@ -1056,6 +1128,7 @@ a save): the reading of the places an administrator saved, to name where their p
 | --- | --- |
 | An upload | 12, and what the queue writes for each size |
 | A refused upload | 4 |
+| An upload whose sender lost the right while its file was written | 15, and what the queue writes |
 | A save | 9, and 4 more when the title changed |
 | A save of someone else's file that is refused | 4, none of which holds a row |
 | Deleting one file | 12, and 3 more for each further file (5 on MySQL and MariaDB), and what the queue writes for each |
@@ -1141,7 +1214,8 @@ a program of its own on each of the three servers, with rows held from a second 
 places two administrators change at once (`tests/waits/places.sh`, the same way), the test of a store
 that is slow (`tests/waits/slow.sh`: the same site on each of the three servers, with its files in the bucket
 behind a proxy that hands a megabyte a second on, and on SQLite with its files in a folder and the database's one
-writer held back), the largest deletions with half a thread's stack
+writer held back), the test of copies that are told to stop while a change is on its way
+(`tests/waits/stops.sh`, on each of the four databases), the largest deletions with half a thread's stack
 (`tests/waits/depth.sh`), the browser tests of the
 library's screens (`e2e/media.spec.ts`, Playwright, against the example site in `site/` on SQLite), and the
 two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,
