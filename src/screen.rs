@@ -613,18 +613,23 @@ impl<U: AdminUser> Resource for Library<U> {
     }
 
     /// Where the library's files are served from, when an administrator saved buckets on the
-    /// Media Settings screen: the address of each, as the table has them at this moment. The
-    /// admin asks for a whole document of one of the library's pages, and of a form that shows
-    /// the library's files, and writes what is named into that one answer's policy. The places
-    /// are read once for a request, so a page that read them to show a file reads nothing more
-    /// for this, and a document of a page that did not reads them here: one query.
+    /// Media Settings screen: the address of each, as the table has them at this moment.
+    ///
+    /// The admin asks whenever someone comes to one of the library's pages from another page,
+    /// or to another screen's form that shows the library's files, and writes what is named
+    /// into the policy of that one document. For a coming inside the open page it asks before
+    /// anything of the library's page is done: with a bucket named here the answer is a load of
+    /// the page as a document, for the admin's own two queries and the one of this reading. A
+    /// page that asks for itself, by its search, its paging or the redirect after a save, asks
+    /// nobody. The places are read once for a request, so a document of a page that read them to
+    /// show a file reads nothing more for this, and one of a page that did not reads them here.
     ///
     /// Nothing is kept of it between two requests and nothing is read when the application
     /// starts: every copy names what the table says when it is asked. The disk the server's
-    /// environment names is told to the admin once, at start, as before.
+    /// environment names is told to the admin once, at start.
     ///
-    /// It is asked of people who hold a form's capability and not always the library's, and
-    /// names only what the address of any file kept there says too.
+    /// It is asked for people who may see the library and for nobody else: someone who may open
+    /// a form and may not see the library is told nothing of the buckets.
     async fn picture_sources(&self, _: &Request) -> laravel::Result<Vec<String>> {
         Ok(place::places().await?.served_from().map(str::to_owned).collect())
     }
