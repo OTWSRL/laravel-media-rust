@@ -82,14 +82,24 @@ impl<'a> Facts<'a> {
     }
 }
 
+/// The item's file at `url`, in no smaller size. Without one it is a file that is there and
+/// can't be reached: a form that keeps it shows it by its name.
+pub(crate) fn at(url: String, item: &Facts<'_>) -> Attachment {
+    let shown = Attachment::new(url, item.file_name, item.mime_type)
+        .title(item.title)
+        .alt(item.alt);
+
+    match item.picture {
+        Some((width, height)) => shown.picture(width, height),
+        None => shown,
+    }
+}
+
 /// What an item is shown as: its file, and, for a picture, the sizes the worker has made of it
 /// so far. A size that is not made yet is not among them; the picture itself always is.
 pub(crate) async fn attachment(library: &MediaLibrary, item: &Facts<'_>, media: &Media) -> laravel::Result<Attachment> {
-    let mut shown = Attachment::new(address(library, media, "").await?, item.file_name, item.mime_type)
-        .title(item.title)
-        .alt(item.alt);
-    if let Some((width, height)) = item.picture {
-        shown = shown.picture(width, height);
+    let mut shown = at(address(library, media, "").await?, item);
+    if item.picture.is_some() {
         for size in SIZES {
             if media.has_generated_conversion(size.name)
                 && let Some((width, height)) = sizes::measured(media, size.name)

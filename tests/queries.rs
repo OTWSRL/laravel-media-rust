@@ -156,6 +156,51 @@ async fn a_page_runs_a_fixed_number_of_queries_however_many_files_there_are(app:
     Ok(())
 }
 
+/// What an application's own page runs to show the files of a list: the items and their media,
+/// however many, and the saved places where one of the files is kept in one.
+#[laravel::test(app = create)]
+async fn a_page_of_the_site_reads_many_files_in_two_queries(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    people().await?;
+    let eves = enter(&app, "Eve").await;
+    let mut ids = Vec::new();
+    for number in 0..20 {
+        ids.push(uploaded(&app, &eves, &format!("file-{number}.png"), &files::png(8, 8)).await);
+    }
+    let queries = Queries::listen();
+    for (asked, budget) in [
+        (Vec::new(), 0),
+        (vec![ids[0]], 2),
+        (ids.clone(), 2),
+        // Named twice, or naming nothing: no query more.
+        ([ids.clone(), ids.clone(), vec![0, -1, i64::MAX]].concat(), 2),
+    ] {
+        queries.take();
+        let files = otwdesign_media::attachments(&asked).await?;
+        let ran = queries.take();
+        assert_eq!(ran.len(), budget, "{} ids ran:\n  {}", asked.len(), ran.join("\n  "));
+        assert_eq!(files.len(), asked.len().min(ids.len()));
+    }
+    queries.take();
+    assert!(otwdesign_media::attachment(ids[3]).await?.is_some());
+    assert_eq!(queries.take().len(), 2);
+
+    // Files of the storages an administrator saved: those are read as well, once for all of them.
+    for id in &ids[..5] {
+        kept_on(*id, "media-storage-999").await?;
+    }
+    queries.take();
+    assert_eq!(otwdesign_media::attachments(&ids).await?.len(), 15);
+    let ran = queries.take();
+    assert_eq!(ran.len(), 3, "ran:\n  {}", ran.join("\n  "));
+
+    // What names no item at all has no media to ask for.
+    assert!(otwdesign_media::attachments(&[0]).await?.is_empty());
+    assert_eq!(queries.take().len(), 1);
+
+    Ok(())
+}
+
 #[laravel::test(app = create)]
 async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::Result<()> {
     let _disk = laravel::storage::fake("public")?;

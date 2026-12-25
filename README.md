@@ -1013,11 +1013,41 @@ if let Some(file) = otwdesign_media::attachment(id).await? {
     let medium = file.sizes.iter().find(|size| size.name == "medium");
     // …
 }
+
+// The files of a whole list, by their ids: here the featured images of twenty posts.
+let posts = otwdesign_content::published(Kind::Post).limit(20).get().await?;
+let ids: Vec<i64> = posts.iter().filter_map(|post| post.featured_media).collect();
+let pictures = otwdesign_media::attachments(&ids).await?;
+for post in &posts {
+    let picture = post.featured_media.and_then(|id| pictures.get(&id));
+    // …
+}
 ```
+
+`attachment` runs two queries, for the item and for its media, and so does `attachments`, however many ids it is
+given: none for no ids, and one more, once for a request, where one of the files is kept in a storage that was added
+on the Media Settings screen. Ask for a page's files with `attachments`, and not for each with `attachment`. An id
+that names no file, because it was deleted, is not among the answer, and neither is a file that can't be reached at
+the moment: treat both as no picture. The ids are named in one statement, so ask for a page of them and not for
+thousands. `tests/queries.rs` holds the numbers.
 
 Everything in it is text to escape where it is printed. `otwdesign_media::Item` is the row itself, a Laravel model
 over `media_items`; the file belongs to Spatie's library, under the owner kind `media_item` and the key the item
 keeps in `owner`: a number made for the upload, since the file is stored before the item has a key of its own.
+
+## The library in other packages' forms
+
+This package's Media screen is the admin's library, so a form of any package can keep a file of it by its id: a
+featured image, a logo, a data sheet. The package that has the form asks the admin and never this one. The admin's
+README says how, under "A file of the library, in a form of your own".
+
+- Whoever holds `upload_files` may choose from the library, and is asked the same as on the Media screen. A field that
+  takes a picture opens it on its images.
+- Showing the file that a form holds costs two queries, the item and its media, and a new choice the same two when it
+  is saved. A form that holds none asks nothing.
+- A file that was deleted is gone from the form that kept it. One whose storage can't be reached at the moment is
+  shown by its name and stays chosen: the storage may come back.
+- An id is never given to another file, on any of the four databases.
 
 ## Settings
 
@@ -1151,6 +1181,7 @@ a save): the reading of the places an administrator saved, to name where their p
 | A bucket added, changed or removed there | 8 |
 | "Store new files here" | 9 for a bucket, 7 for the environment's place, 10 for this server's disk the first time |
 | "Test connection" | 3 |
+| A file for a form of another package that holds one, or for a page of your own | 2, and as many for a list of them |
 
 The three of a grid page are: the counts behind the two filters and the total, grouped by the database and answered
 from one index; the page of items; and their media, from Spatie's table, in one query for the page. The table adds
@@ -1207,7 +1238,7 @@ place's number. `tests/white_label.rs` holds it.
 
 ## Not in this version
 
-A featured image on a post, cropping and rotating, replacing a file, galleries, players for sound and film, and
+Cropping and rotating, replacing a file, galleries, players for sound and film, and
 attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash. Changing where
 new files are kept moves no file: a tool that copies the library's files to the new place is the next version's,
 and with it removing a place that was used. A bucket that not everyone may read can't be a place: addresses signed

@@ -42,7 +42,7 @@ mod written;
 #[cfg(test)]
 extern crate self as otwdesign_media;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -52,7 +52,7 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::{Providers, ServiceProvider};
 use laravel::http::IntoResponse;
 use otwdesign_admin::{Admin, AdminUser, Attachment, RegistersAdmin};
-use spatie_medialibrary::{DefaultPathGenerator, DiskProvider, MediaLibrary, ModelRef, PathGenerator};
+use spatie_medialibrary::{DefaultPathGenerator, DiskProvider, MediaLibrary, PathGenerator};
 
 pub use config::MediaConfig;
 pub use item::{Item, TABLE};
@@ -309,20 +309,27 @@ fn said_without_a_password<'a>(address: &str, why: &'a str) -> &'a str {
 /// storage that is no longer among the library's.
 ///
 /// It is how an application's own pages read the library: a post's featured image, a download
-/// link. Everything in it is text to escape where it is printed.
+/// link. Everything in it is text to escape where it is printed. A page that shows several
+/// files reads them with [`attachments`].
 ///
 /// # Errors
 ///
 /// Fails when the database or the disk's settings can't be read.
 pub async fn attachment(id: i64) -> laravel::Result<Option<Attachment>> {
-    let Some(item) = Item::find(id).await? else {
-        return Ok(None);
-    };
-    let library = laravel::resolve::<MediaLibrary>().await?;
-    let stored = library.get_media(&ModelRef::new(OWNER, item.owner), "*").await?;
-    let Some(media) = stored.first() else {
-        return Ok(None);
-    };
+    Ok(attachments(&[id]).await?.remove(&id))
+}
 
-    shown::attachment_if_reachable(&library, &shown::Facts::of(&item), media).await
+/// The files several items stand for, each by its item's key: the featured images of a list of
+/// posts, say. An item that [`attachment`] would answer `None` for is not among them.
+///
+/// It reads the items in one query and their media in another, however many there are, and
+/// nothing at all for no ids. A file kept in a storage that was added on the Media Settings
+/// screen needs the storages read as well: one more, once for a request. The ids are named in
+/// one statement: ask for a page of them, not for thousands.
+///
+/// # Errors
+///
+/// Fails when the database or the disk's settings can't be read.
+pub async fn attachments(ids: &[i64]) -> laravel::Result<BTreeMap<i64, Attachment>> {
+    screen::attachments(ids).await
 }

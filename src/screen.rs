@@ -204,6 +204,33 @@ async fn media_of(library: &MediaLibrary, owners: &[i64]) -> laravel::Result<BTr
         .collect())
 }
 
+/// The files behind the items `ids`, each by its item's key: see
+/// [`attachments`](crate::attachments).
+pub(crate) async fn attachments(ids: &[i64]) -> laravel::Result<BTreeMap<i64, Attachment>> {
+    let ids: BTreeSet<i64> = ids.iter().copied().collect();
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let items: Vec<Listed> = db::table(TABLE)
+        .filter(Item::id.is_in(ids))
+        .select(LISTED)
+        .get()
+        .await?;
+    let library = laravel::resolve::<MediaLibrary>().await?;
+    let owners: Vec<i64> = items.iter().map(|item| item.owner).collect();
+    let media = media_of(&library, &owners).await?;
+    let mut files = BTreeMap::new();
+    for item in &items {
+        if let Some(media) = media.get(&item.owner)
+            && let Some(file) = shown::attachment_if_reachable(&library, &item.facts(), media).await?
+        {
+            files.insert(item.id, file);
+        }
+    }
+
+    Ok(files)
+}
+
 /// What a list says beside the name of a file whose place is no longer among the library's.
 const CANT_BE_REACHED: &str = "its storage is no longer among the library's storages, and the file can't be reached";
 
@@ -604,6 +631,27 @@ impl<U: AdminUser> Resource for Library<U> {
 
     fn grid(&self) -> bool {
         true
+    }
+
+    /// The file of an item, for a form of any package that keeps the item's id. An item whose
+    /// file can't be reached is there all the same, and is answered with no address: were it
+    /// `None`, that form would be saved without it.
+    async fn attachment(&self, _: &Request, id: &str) -> laravel::Result<Option<Attachment>> {
+        let opened = match key(id) {
+            Some(id) => opened(id).await?,
+            None => None,
+        };
+
+        Ok(opened.map(|opened| {
+            opened
+                .file
+                .clone()
+                .unwrap_or_else(|| shown::at(String::new(), &Facts::of(&opened.item)))
+        }))
+    }
+
+    fn pictures(&self) -> Option<(&str, &str)> {
+        Some((KIND, Kind::Image.name()))
     }
 
     fn editable(&self) -> bool {
