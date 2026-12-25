@@ -2,6 +2,8 @@
 # files they embed. Everything else stays out: build folders, node_modules, git histories.
 *
 !laravel-admin-rust/Cargo.toml
+!laravel-admin-rust/build.rs
+!laravel-admin-rust/database/migrations/**
 !laravel-admin-rust/src/**
 !laravel-admin-rust/dist/**
 !laravel-admin-rust/brand/**
