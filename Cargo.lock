@@ -3737,6 +3737,7 @@ name = "otwdesign-laravel-admin"
 version = "0.2.0"
 dependencies = [
  "form_urlencoded",
+ "hmac",
  "http-body-util",
  "laravel-rust",
  "laravel-rust-http",
