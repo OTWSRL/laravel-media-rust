@@ -637,7 +637,8 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   rows in SQLite the application does not start with `MEDIA_DISK` on one ("SQLite: files on this server's disk").
 - **The local disk** (`public`, the default) is for one server and for development. The framework serves it under
   `/storage`, and the library then names each file by its path alone, whatever host a request claimed.
-- **The queue is in the database** (`QUEUE_CONNECTION=database`) or in Redis, where the worker finds it. With `sync`
+- **The queue is in the database** (`QUEUE_CONNECTION=database`) or in Redis, where the worker finds it. On MariaDB
+  the framework's `database` queue needs 10.6: on an older one no job is ever run, so use Redis there. With `sync`
   there is no worker, and every size is made inside the upload's request, after the file is stored and recorded:
   fine for looking at the screens on a laptop, wrong for a site. When that work fails there, the upload is answered
   as what it is, a file that is in the library, and the failure is a warning in the log.
@@ -787,7 +788,8 @@ row.
 
 ### SQLite: files on this server's disk
 
-Every database the framework runs on is supported: PostgreSQL, MySQL, MariaDB and SQLite. One pairing is not:
+Every database the framework runs on is supported: PostgreSQL, MySQL (the framework asks for 8.0.19), MariaDB (for
+10.5, and for 10.6 where the queue is in the database) and SQLite. One pairing is not:
 **with its rows in SQLite the library keeps no file in a bucket.** A bucket is for a site that runs as several
 copies; SQLite is one server's file and lets one writer in at a time; and the library's file is written inside a
 database transaction (Spatie's), so every request that writes would wait for each file's way to the bucket, and
