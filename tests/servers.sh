@@ -45,7 +45,7 @@ case "${1:-}" in
                 mc anonymous set-json /tmp/read-by-address.json "store/$1" >/dev/null
             ' sh "$bucket"
         done
-        echo "PostgreSQL 54961, MySQL 33961, MariaDB 33962 and MinIO 9961 are up, on 127.0.0.1."
+        echo "PostgreSQL 54961, MySQL 33961, MariaDB 33962 and 33963 (10.6) and MinIO 9961 are up, on 127.0.0.1."
         ;;
     down)
         # The file asks for the two values even to remove what it describes.

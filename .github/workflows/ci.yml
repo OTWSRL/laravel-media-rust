@@ -2,7 +2,7 @@
 # lint, the Rust tests on SQLite, PostgreSQL, MySQL and MariaDB with the library in a folder and
 # in a real bucket, the browser tests of the library's screens, and two copies of the example
 # site with a worker, asked to behave as one.
-# The script starts no server: the step before it starts the four of tests/databases.yml with
+# The script starts no server: the step before it starts the five of tests/databases.yml with
 # Docker, which the runner has.
 #
 # This repository is private, so the jobs don't run on GitHub unless switched on:
@@ -58,7 +58,7 @@ jobs:
       # The browser the tests of the library's screens run in.
       - run: npm ci --no-audit --no-fund && npx playwright install --with-deps chromium
         working-directory: laravel-media-rust
-      # The script asks for the four servers running and healthy, and starts none itself.
+      # The script asks for the five servers running and healthy, and starts none itself.
       - run: ./tests/servers.sh up
         working-directory: laravel-media-rust
       - run: ./test-all.sh

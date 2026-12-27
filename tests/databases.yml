@@ -1,5 +1,5 @@
-# What the tests run on besides SQLite and a folder: three database servers, and MinIO, an
-# S3-compatible store. `./test-all.sh` asks for all four running and healthy, says how to start
+# What the tests run on besides SQLite and a folder: three database servers, an older one, and MinIO,
+# an S3-compatible store. `./test-all.sh` asks for all five running and healthy, says how to start
 # them, and never starts, stops or removes one itself:
 #
 #   ./tests/servers.sh up      start them, with a key for the store made up for the occasion
@@ -60,6 +60,18 @@ services:
     environment:
       MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
     ports: ["127.0.0.1:33962:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mariadb", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 90
+
+  # The oldest MariaDB the framework runs on.
+  mariadb106:
+    image: mariadb:10.6
+    environment:
+      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+    ports: ["127.0.0.1:33963:3306"]
     tmpfs: [/var/lib/mysql]
     healthcheck:
       test: ["CMD", "mariadb", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]

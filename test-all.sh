@@ -9,8 +9,9 @@
 #
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
 # the library in a real bucket (on SQLite the library keeps no file in a bucket, and the tests
-# of that run in their place), the test of changes that wait on each of those three (the
-# example site on 127.0.0.1:8963, started and stopped by tests/waits/waits.sh), the test of the
+# of that run in their place) and on MariaDB 10.6, the oldest the framework runs on, the test of
+# changes that wait on each of the first three (the example site on 127.0.0.1:8963, started and
+# stopped by tests/waits/waits.sh), the test of the
 # places two administrators change at once on each of those three (the same site and port,
 # tests/waits/places.sh), the test of a
 # store that is slow on each of the three servers and of an upload that waits for SQLite's one
@@ -23,8 +24,9 @@
 # behind a load balancer and a queue worker, their rows in PostgreSQL and their files in MinIO.
 #
 # What it uses, and what it starts and removes:
-# - The four servers of tests/databases.yml, the Compose project `media-tests`: PostgreSQL on
-#   54961, MySQL on 33961, MariaDB on 33962 and MinIO on 9961, on this machine's own address.
+# - The five servers of tests/databases.yml, the Compose project `media-tests`: PostgreSQL on
+#   54961, MySQL on 33961, MariaDB on 33962, MariaDB 10.6 on 33963 and MinIO on 9961, on this
+#   machine's own address.
 #   They have to be running: ./tests/servers.sh up starts them, and this script never starts,
 #   stops or removes one. On them it makes and drops only its own databases (`media_tests`,
 #   `media_waits`, `media_stack` and the copies of the first that the framework makes for tests running at
@@ -75,9 +77,11 @@ step() { printf '\n== %s\n' "$1"; }
 postgres() { docker exec media-tests-postgres-1 psql -U postgres "$@"; }
 mysql() { docker exec media-tests-mysql-1 mysql -uroot "$@"; }
 mariadb() { docker exec media-tests-mariadb-1 mariadb -uroot "$@"; }
+mariadb106() { docker exec media-tests-mariadb106-1 mariadb -uroot "$@"; }
 SERVERS='postgres|postgres://postgres@127.0.0.1:54961
 mysql|mysql://root@127.0.0.1:33961
-mariadb|mariadb://root@127.0.0.1:33962'
+mariadb|mariadb://root@127.0.0.1:33962
+MariaDB 10.6|mariadb://root@127.0.0.1:33963'
 
 step "The lock file holds one version of the framework"
 # Spatie's crates take any Laravel Rust from 0.3 up, and the admin takes 0.7. A lock file can hold
@@ -169,11 +173,11 @@ if ! docker info >/dev/null 2>&1; then
     echo "Docker isn't running, and the rest needs it. Start Docker and run this again." >&2
     exit 1
 fi
-for server in postgres mysql mariadb minio; do
+for server in postgres mysql mariadb mariadb106 minio; do
     state=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "media-tests-$server-1" 2>/dev/null || true)
     if [ "$state" != "running healthy" ]; then
         echo "The test server media-tests-$server-1 isn't running and healthy (it is: ${state:-not there})." >&2
-        echo "Start the four with:  ./tests/servers.sh up" >&2
+        echo "Start the five with:  ./tests/servers.sh up" >&2
         echo "and remove them when you are done with:  ./tests/servers.sh down" >&2
         exit 1
     fi
@@ -181,7 +185,7 @@ done
 # The tests reach the servers by their ports, and this script by their containers' names. Where
 # the two don't meet, the tests would run on whatever else listens there: each container is
 # asked where it listens.
-for server in "postgres 5432 54961" "mysql 3306 33961" "mariadb 3306 33962" "minio 9000 9961"; do
+for server in "postgres 5432 54961" "mysql 3306 33961" "mariadb 3306 33962" "mariadb106 3306 33963" "minio 9000 9961"; do
     set -- $server
     listens=$(docker port "media-tests-$1-1" "$2" 2>/dev/null || true)
     if [ "$listens" != "127.0.0.1:$3" ]; then
@@ -207,13 +211,14 @@ drop() {
         postgres) postgres -qc "DROP DATABASE IF EXISTS \"$2\" WITH (FORCE)" >/dev/null 2>&1 || true ;;
         mysql) mysql -e "DROP DATABASE IF EXISTS \`$2\`" >/dev/null 2>&1 || true ;;
         mariadb) mariadb -e "DROP DATABASE IF EXISTS \`$2\`" >/dev/null 2>&1 || true ;;
+        mariadb106) mariadb106 -e "DROP DATABASE IF EXISTS \`$2\`" >/dev/null 2>&1 || true ;;
     esac
 }
 drop_copies() {
     for copy in $(postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'media\_tests\_%'" 2>/dev/null); do
         drop postgres "$copy"
     done
-    for server in mysql mariadb; do
+    for server in mysql mariadb mariadb106; do
         for copy in $("$server" -N -B -e "SHOW DATABASES LIKE 'media\_tests\_%'" 2>/dev/null); do
             drop "$server" "$copy"
         done
@@ -256,7 +261,7 @@ tidy_up() {
     fi
     if [ -n "$made_databases" ]; then
         drop_copies
-        for server in postgres mysql mariadb; do
+        for server in postgres mysql mariadb mariadb106; do
             drop "$server" media_tests
             drop "$server" media_waits
         done
@@ -271,7 +276,7 @@ trap 'exit 130' INT TERM
 lock
 made_databases=yes
 drop_copies
-for server in postgres mysql mariadb; do
+for server in postgres mysql mariadb mariadb106; do
     drop "$server" media_tests
     drop "$server" media_waits
 done
@@ -280,6 +285,7 @@ postgres -qc "CREATE DATABASE media_tests" -c "CREATE DATABASE media_stack" -c "
 # One text for each client: of several `-e`, the MySQL client makes one statement, which is none.
 mysql -e "CREATE DATABASE media_tests; CREATE DATABASE media_waits"
 mariadb -e "CREATE DATABASE media_tests; CREATE DATABASE media_waits"
+mariadb106 -e "CREATE DATABASE media_tests"
 # Databases created with a character set of three bytes a character, for tests/characters.rs.
 # The framework gives each running test a numbered copy of the database it is told, and would
 # make a missing copy with the server's own set, which keeps every character: so the copies
@@ -288,6 +294,7 @@ for number in 1 2 3 4; do
     for copy in "media_tests_mb3_unit_$number" "media_tests_mb3_table_unit_$number" "media_tests_mb3_spaties_unit_$number"; do
         mysql -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
         mariadb -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
+        mariadb106 -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
     done
 done
 
@@ -310,7 +317,7 @@ while IFS='|' read -r name url <&3; do
     step "Rust tests on $name"
     case "$name" in
         # With the second variable set, a test of the three-byte databases that finds none fails.
-        mysql | mariadb)
+        mysql | mariadb | "MariaDB 10.6")
             MEDIA_TEST_DATABASE_URL="$url/media_tests" MEDIA_TEST_MB3_DATABASE_URL="$url/media_tests_mb3" \
                 MEDIA_TEST_MB3_REQUIRED=1 cargo test --workspace --locked
             ;;

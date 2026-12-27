@@ -662,8 +662,7 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
   rows in SQLite the application does not start with `MEDIA_DISK` on one ("SQLite: files on this server's disk").
 - **The local disk** (`public`, the default) is for one server and for development. The framework serves it under
   `/storage`, and the library then names each file by its path alone, whatever host a request claimed.
-- **The queue is in the database** (`QUEUE_CONNECTION=database`) or in Redis, where the worker finds it. On MariaDB
-  the framework's `database` queue needs 10.6: on an older one no job is ever run, so use Redis there. With `sync`
+- **The queue is in the database** (`QUEUE_CONNECTION=database`) or in Redis, where the worker finds it. With `sync`
   there is no worker, and every size is made inside the upload's request, after the file is stored and recorded:
   fine for looking at the screens on a laptop, wrong for a site. When that work fails there, the upload is answered
   as what it is, a file that is in the library, and the failure is a warning in the log.
@@ -818,7 +817,7 @@ row.
 ### SQLite: files on this server's disk
 
 Every database the framework runs on is supported: PostgreSQL, MySQL (the framework asks for 8.0.19), MariaDB (for
-10.5, and for 10.6 where the queue is in the database) and SQLite. One pairing is not:
+10.6: its `upsert` fails on an earlier one) and SQLite. One pairing is not:
 **with its rows in SQLite the library keeps no file in a bucket.** A bucket is for a site that runs as several
 copies; SQLite is one server's file and lets one writer in at a time; and the library's file is written inside a
 database transaction (Spatie's), so every request that writes would wait for each file's way to the bucket, and
@@ -1299,8 +1298,9 @@ stopped. With one of these taken out, the run named beside it fails.
 | An upload's place and its turn are kept until its work is done | `tests/waits/waits.sh`, on the three servers |
 | A character that Spatie's table can't keep is refused with the reason | the Rust tests on MySQL and MariaDB |
 
-`./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL and MariaDB with the
-tests of the library in a real bucket, the test of changes that wait (`tests/waits/waits.sh`: the example site as
+`./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL, MariaDB and
+MariaDB 10.6, the oldest the framework runs on, with the tests of the library in a real bucket, the test of changes
+that wait (`tests/waits/waits.sh`: the example site as
 a program of its own on each of the three servers, with rows held from a second connection), the test of the
 places two administrators change at once (`tests/waits/places.sh`, the same way), the test of a store
 that is slow (`tests/waits/slow.sh`: the same site on each of the three servers, with its files in the bucket
@@ -1312,10 +1312,10 @@ library's screens (`e2e/media.spec.ts`, Playwright, against the example site in 
 two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,
 with their rows in PostgreSQL and their files in MinIO, asked to behave as one copy with a disk would, and attacked
 as a site that copied its files would be. It needs Node, a browser for Playwright
-(`npx playwright install chromium`) and the four servers of `tests/databases.yml`:
+(`npx playwright install chromium`) and the five servers of `tests/databases.yml`:
 
 ```sh
-./tests/servers.sh up       # PostgreSQL 54961, MySQL 33961, MariaDB 33962, MinIO 9961, on 127.0.0.1
+./tests/servers.sh up       # PostgreSQL 54961, MySQL 33961, MariaDB 33962 and 33963, MinIO 9961, on 127.0.0.1
 ./test-all.sh
 ./tests/servers.sh down
 ```
