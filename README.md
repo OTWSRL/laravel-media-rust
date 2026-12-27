@@ -14,7 +14,7 @@ that use it. Spatie's provider, which comes along, also serves the script and th
 component to anyone, at `/vendor/media-library/uploads.js` and `uploads.css`. This package doesn't use them, and the
 addresses that component would send files to are not mounted.
 
-It is early, and so is everything under it: Laravel Rust is in beta (0.5), and Spatie's crate is at 0.1.
+It is early, and so is everything under it: Laravel Rust is in beta (0.7), and Spatie's crate is at 0.1.
 
 ## Installing
 
@@ -23,16 +23,16 @@ bucket:
 
 ```toml
 [dependencies]
-laravel-rust = { version = "0.5", default-features = false, features = ["inertia", "minijinja", "s3"] }
+laravel-rust = { version = "0.7", default-features = false, features = ["inertia", "minijinja", "s3"] }
 otwdesign-laravel-admin = "0.2"
 otwdesign-laravel-media = "0.1"
 spatie-laravel-medialibrary = "=0.1.14"
 ```
 
-The admin and this package are built on Laravel Rust 0.5, and **the lock file has to hold that one version of the
+The admin and this package are built on Laravel Rust 0.7, and **the lock file has to hold that one version of the
 framework.** Spatie's crates take any from 0.3 up, so there can be a second one in it for them, and the build then fails
-with dozens of errors about types that look alike. A new application gets one while 0.5 is the newest; the admin's
-README says under "Installing" when there are two, and the step that puts it right.
+with dozens of errors about types that look alike. The admin's README says under "Installing" when there are two, and
+the step that puts it right.
 
 Register the provider after the admin's own, naming the same user type:
 
@@ -702,7 +702,8 @@ The package keeps nothing in a process and nothing on a copy's disk. Rows are in
 - **The copies are told who stands in front of them.** Behind a load balancer every request comes from its
   address. The application believes what it says about the visitor only when it is told that address
   (the framework's `trust_proxies`; the example site reads it from `TRUSTED_PROXIES`). Without it every visitor is
-  the load balancer: one count of wrong passwords for everyone. Name the load balancer's own address, not a whole
+  the load balancer: one count of wrong passwords for everyone. So it is where the application says which headers it
+  believes (`trust_forwarded_headers`) and leaves out `X-Forwarded-For`. Name the load balancer's own address, not a whole
   network: whoever is believed can say they are any visitor. The example site says at start, in one line of its
   log, whom it believes, as it read the setting. It takes addresses and networks that hold, all of them together,
   no more addresses than a proxy's network can: of IPv4 addresses as many as one `/8` holds, of IPv6 addresses as
