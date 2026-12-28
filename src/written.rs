@@ -24,6 +24,7 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use otwdesign_admin::NotKnown;
 use spatie_medialibrary::{Error, Media, MediaLibrary, ModelRef, PathGenerator};
 
 use crate::jobs::{self, RemoveFile};
@@ -225,7 +226,17 @@ const TAKES_BACK: u16 = 30;
 ///
 /// It waits for longer than a change that somebody asked for: a record that something else holds
 /// past that is left without its file, and the log names it.
-pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, owner: i64, actor: i64) {
+///
+/// `why` is what the item's change ended with. Where the database didn't say whether it kept the
+/// item ([`NotKnown`]), the library may list it. So its file goes only with its record: as long as
+/// that can't be deleted either, the file stays, and this is `false`.
+pub(crate) async fn take_back(
+    library: &MediaLibrary,
+    media: &Media,
+    owner: i64,
+    actor: i64,
+    why: &laravel::Error,
+) -> bool {
     // What the record names once it is held, kept beside the change's answer: the files go
     // whatever that is.
     let named = Mutex::new(media.clone());
@@ -243,6 +254,19 @@ pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, owner: i64,
         Ok(()) => {}
         // Something else deleted it first, its files with it.
         Err(gone) if matches!(gone.downcast_ref(), Some(Error::NotFound(_))) => {}
+        Err(left) if why.is::<NotKnown>() => {
+            tracing::error!(
+                actor = %actor,
+                media = %media.id,
+                disk = %media.disk,
+                path = %media.original_path,
+                reason = %left,
+                "Media: the database did not say whether an upload's item was kept, and its record could not be deleted \
+                 either: its file stays where it is. Whoever sent it is told to look in the library"
+            );
+
+            return false;
+        }
         Err(left) => {
             tracing::error!(
                 actor = %actor,
@@ -263,6 +287,8 @@ pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, owner: i64,
              its address"
         );
     }
+
+    true
 }
 
 #[cfg(test)]

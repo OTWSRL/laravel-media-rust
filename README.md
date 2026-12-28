@@ -198,7 +198,10 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   with the file (`tests/waits/waits.py`, on the three servers, with a worker held at that moment). Where the
   database kept the item after all and its answer was lost, as a connection cut during a commit does, the item goes
   with the record: the library lists no item of an upload whose sender was told that it was not stored
-  (`src/hosted.rs`, on each of the four databases). Taking an upload back runs four queries, and what the queue
+  (`src/hosted.rs`, on each of the four databases). Where the record can't be deleted either, as while the database
+  is away for longer than half a minute, the item may be in the library, so the file stays with it. Whoever sent it
+  reads "The database did not say whether this file was stored. Look in the library before you send it again.", and the
+  log has the file's place. Taking an upload back runs four queries, and what the queue
   writes.
 - *Spatie's library itself fails once the file is written.* Its transaction is one that is idle while the file
   is on its way, and a database can end such a session by a limit of its own: PostgreSQL's

@@ -322,13 +322,29 @@ async fn may_still_upload<U: AdminUser>(arrived: &Actor) -> laravel::Result<()> 
 
 /// What a person is told whose file was not stored for a reason that is the site's and not the
 /// file's: the store or the database did not go on with it.
-pub(crate) const NOT_STORED: &str = "The file was not stored: the site could not finish storing it. Send it again.";
+const NOT_STORED: &str = "The file was not stored: the site could not finish storing it. Send it again.";
+
+/// The same where the database didn't say whether it kept the file, and couldn't be asked again.
+const NOBODY_KNOWS: &str =
+    "The database did not say whether this file was stored. Look in the library before you send it again.";
 
 /// An upload that ended with nothing stored, for a reason that is the site's and not the
-/// file's. It is answered `503` in the upload's own JSON, with [`NOT_STORED`], and never with
-/// the error page: the package's provider says so to the framework.
-#[derive(Debug)]
-pub(crate) struct NotStored;
+/// file's, or of which nobody knows. It is answered `503` in the upload's own JSON, with what it
+/// [says](Self::said), and never with the error page: the package's provider says so to the framework.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NotStored {
+    Surely,
+    AsFarAsAnybodyKnows,
+}
+
+impl NotStored {
+    pub(crate) const fn said(self) -> &'static str {
+        match self {
+            Self::Surely => NOT_STORED,
+            Self::AsFarAsAnybodyKnows => NOBODY_KNOWS,
+        }
+    }
+}
 
 impl std::fmt::Display for NotStored {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -866,7 +882,7 @@ impl<U: AdminUser> Resource for Library<U> {
                         "Media: an upload's file was not stored: the store or the database did not go on with it"
                     );
 
-                    return Err(NotStored.into());
+                    return Err(NotStored::Surely.into());
                 }
             };
             // Then the item, in a short transaction that first asks who is sending. Tried again
@@ -895,7 +911,9 @@ impl<U: AdminUser> Resource for Library<U> {
                 Err(error) => {
                     // No item: the file Spatie's library stored is taken back, here, by the task
                     // that runs to its end, outside any transaction.
-                    written::take_back(&library, &media, owner, arrived.id).await;
+                    if !written::take_back(&library, &media, owner, arrived.id, &error).await {
+                        return Err(NotStored::AsFarAsAnybodyKnows.into());
+                    }
                     // Refused: the person may no longer upload, or is no longer who the request
                     // was let in as. Answered as that.
                     if error.status().is_client_error() {
@@ -911,7 +929,7 @@ impl<U: AdminUser> Resource for Library<U> {
                         "Media: an upload's file was stored and its item could not be written; the file was taken back"
                     );
 
-                    return Err(NotStored.into());
+                    return Err(NotStored::Surely.into());
                 }
             };
             let file = shown::attachment(&library, &Facts::of(&item), &media).await?;
@@ -922,7 +940,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 .attachment(file)))
         };
 
-        actor::to_the_end(upload, |_| Err(NotStored.into())).await
+        actor::to_the_end(upload, |_| Err(NotStored::Surely.into())).await
     }
 
     async fn fields(&self, _: &Request, id: Option<&str>) -> laravel::Result<Vec<Field>> {

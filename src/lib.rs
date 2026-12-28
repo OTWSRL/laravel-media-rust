@@ -223,12 +223,12 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         // How many changes each person has on their way in this copy: see `actor::OnTheirWay`.
         app.singleton(|_| async { Ok(actor::OnTheirWay::default()) });
         app.migrations().add(migrations());
-        // An upload that ended with nothing stored, for a reason that is the site's, is told so
-        // in the upload's own answer and not with the error page.
+        // An upload that ended with nothing stored, for a reason that is the site's, or of which nobody
+        // knows, is told so in the upload's own answer and not with the error page.
         app.errors()
             .status::<screen::NotStored>(503)
-            .render(|_: &screen::NotStored, _, status| {
-                let said = serde_json::json!({ "row": null, "error": screen::NOT_STORED });
+            .render(|ended: &screen::NotStored, _, status| {
+                let said = serde_json::json!({ "row": null, "error": ended.said() });
 
                 Some((status, laravel::http::Json(said)).into_response())
             });

@@ -7,15 +7,17 @@
 mod common;
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{Account, account_as, bare, driver, enter, files, form, rows, stored_files};
 use laravel::container::Inject;
 use laravel::db;
+use laravel::event::Event;
 use laravel::model::create;
 use laravel::prelude::Request;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{RegistersAdmin, Resource};
-use spatie_medialibrary::{Media, MediaLibrary, ModelRef};
+use otwdesign_admin::{NotKnown, RegistersAdmin, Resource};
+use spatie_medialibrary::{Media, MediaEvent, MediaLibrary, ModelRef};
 
 use crate::actor::{self, NotNow};
 use crate::item::Item;
@@ -91,7 +93,7 @@ async fn an_upload_that_is_taken_back_takes_along_its_sizes_and_an_item_that_was
     kept(ours, "Kept, and its answer lost").await?;
     kept(theirs, "Someone else's").await?;
 
-    written::take_back(&library, &media, ours, 1).await;
+    written::take_back(&library, &media, ours, 1, &nobody_knows()).await;
 
     let listed: Vec<String> = Item::query().get().await?.into_iter().map(|item| item.title).collect();
     assert_eq!(listed, ["Someone else's"]);
@@ -100,10 +102,61 @@ async fn an_upload_that_is_taken_back_takes_along_its_sizes_and_an_item_that_was
     assert_eq!(stored_files().await, left);
     assert_eq!(rows("jobs").await, 1, "its removal was not queued as well");
     // Taken back twice, it finds nothing to do and nothing wrong.
-    written::take_back(&library, &media, ours, 1).await;
+    written::take_back(&library, &media, ours, 1, &nobody_knows()).await;
     work(&app).await;
     assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
     assert_eq!(stored_files().await, left);
+
+    Ok(())
+}
+
+/// How an upload's change ends whose commit was sent, and whose answer never came.
+fn nobody_knows() -> laravel::Error {
+    laravel::Error::new(504, NotKnown)
+}
+
+/// Whether the listener below lets nobody delete a media, as a database does that is away.
+static AWAY: AtomicBool = AtomicBool::new(false);
+
+async fn nothing_is_deleted(event: Event<MediaEvent>) -> laravel::Result<()> {
+    if event.name == "media.deleted" && AWAY.load(Ordering::SeqCst) {
+        return Err(laravel::Error::msg("the database is away"));
+    }
+
+    Ok(())
+}
+
+fn with_a_database_that_goes_away() -> Application {
+    bare()
+        .with_env("QUEUE_CONNECTION", "database")
+        .with_services(|app| {
+            app.events().listen_at_dispatch(nothing_is_deleted);
+        })
+        .create()
+}
+
+/// The answer to an item's commit is lost, and its record can't be deleted either: the item may be in the library, so its
+/// file stays with it, and the sender is told to look. An upload whose item is known not to be there leaves no file at its
+/// address, whatever becomes of the record.
+#[laravel::test(app = with_a_database_that_goes_away)]
+async fn a_file_stays_where_nobody_knows_whether_its_item_was_kept() -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    let library = library().await?;
+    let ours = written::owner_key();
+    let media = stored_with_no_item(ours, "kept-after-all.pdf").await?;
+    kept(ours, "Kept, and its answer lost").await?;
+
+    AWAY.store(true, Ordering::SeqCst);
+    let is_gone = written::take_back(&library, &media, ours, 1, &nobody_knows()).await;
+    assert!(!is_gone);
+    assert_eq!((rows("media_items").await, rows("media").await), (1, 1));
+    assert_eq!(stored_files().await, std::slice::from_ref(&media.original_path));
+
+    let refused = laravel::Error::msg("the item was not written");
+    let is_gone = written::take_back(&library, &media, ours, 1, &refused).await;
+    AWAY.store(false, Ordering::SeqCst);
+    assert!(is_gone);
+    assert!(stored_files().await.is_empty());
 
     Ok(())
 }
