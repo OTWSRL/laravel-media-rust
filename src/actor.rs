@@ -515,4 +515,18 @@ mod tests {
             assert_eq!(not_now(&answer), None, "{answer}");
         }
     }
+
+    /// A change that may have been made isn't told as one that wasn't, though both are a `504`.
+    #[test]
+    fn a_change_that_may_have_been_made_is_told_as_that() {
+        let not_known = laravel::Error::new(504, NotKnown);
+        assert_eq!(not_now(&not_known), Some(NotNow::Unknown));
+        let too_long = laravel::Error::new(504, std::io::Error::other("not through in time"));
+        assert_eq!(not_now(&too_long), Some(NotNow::OutOfTime));
+        assert_eq!(ended(&too_long), None, "it isn't begun again");
+
+        let nothing = "Nothing was saved";
+        assert!(!NotNow::Unknown.said(nothing, "this file is").contains(nothing));
+        assert!(NotNow::OutOfTime.said(nothing, "this file is").contains(nothing));
+    }
 }
