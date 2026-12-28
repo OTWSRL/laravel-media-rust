@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use laravel::db::{self, Condition};
+use laravel::db::{self, Condition, Transaction};
 use laravel::http::UploadedFile;
 use laravel::model::{Model, create, update};
 use laravel::prelude::Request;
@@ -427,6 +428,11 @@ fn refused_by_the_store(error: &laravel::Error) -> bool {
 /// What a person is told whose save ended with nothing changed, at no fault of what they sent.
 fn save_not_now(why: NotNow) -> Invalid {
     Invalid::form(why.said("Nothing was saved", "this file is"))
+}
+
+/// How long a deletion of `files` may take, in seconds: a statement or two is sent for each.
+fn deletion_takes(files: usize) -> u16 {
+    actor::TAKES + u16::try_from(files / 20).unwrap_or(0)
 }
 
 /// The same of a deletion.
@@ -866,7 +872,24 @@ impl<U: AdminUser> Resource for Library<U> {
             // Then the item, in a short transaction that first asks who is sending. Tried again
             // when the database ends it to break a deadlock, as a save and a deletion are: it
             // reads the person again each time, and the file is not written a second time.
-            let kept = actor::change(async |_| keep::<U>(&arrived, &taken, owner, storage).await).await;
+            // Its place among the uploads is leave for the connection.
+            let kept = actor::change_in_turn(None, actor::TAKES, async |_| {
+                keep::<U>(&arrived, &taken, owner, storage).await
+            })
+            .await
+            // Said once the file is kept, and by the task that added it.
+            .and_then(|made| {
+                made.said(|item, kept| {
+                    tracing::info!(
+                        actor = %item.uploader_id,
+                        item = %item.id,
+                        kind = %item.kind,
+                        bytes = %item.size,
+                        kept,
+                        "Media: a file was uploaded"
+                    );
+                })
+            });
             let item = match kept {
                 Ok(item) => item,
                 Err(error) => {
@@ -891,14 +914,6 @@ impl<U: AdminUser> Resource for Library<U> {
                     return Err(NotStored.into());
                 }
             };
-            // Said once the file is kept, and by the task that added it.
-            tracing::info!(
-                actor = %item.uploader_id,
-                item = %item.id,
-                kind = %item.kind,
-                bytes = %item.size,
-                "Media: a file was uploaded"
-            );
             let file = shown::attachment(&library, &Facts::of(&item), &media).await?;
 
             Ok(Ok(Row::new(item.id)
@@ -1029,7 +1044,18 @@ impl<U: AdminUser> Resource for Library<U> {
 
         let save = async move {
             let _turn = turn;
-            let saved = match actor::change(async |_| save::<U>(id, media, &arrived, &values).await).await {
+            let saved = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
+                save::<U>(id, media, &arrived, &values).await
+            })
+            .await
+            .and_then(|made| {
+                made.said(|saved, kept| {
+                    if let Some(actor) = saved {
+                        tracing::info!(actor = %actor, item = %id, kept, "Media: a file's details were saved");
+                    }
+                })
+            });
+            let saved = match saved {
                 Ok(saved) => saved,
                 Err(error) if a_character_the_database_cant_keep(&error) => {
                     return Ok(Some(Err(Invalid::form(NOT_KEPT_BY_THE_DATABASE))));
@@ -1039,12 +1065,13 @@ impl<U: AdminUser> Resource for Library<U> {
                 // was tried: nothing was saved, and the form comes back with what was typed and
                 // with words to try again.
                 Err(error) => match actor::not_now(&error) {
+                    Some(NotNow::Unknown) => return Ok(Some(Err(save_not_now(NotNow::Unknown)))),
                     Some(why) => {
                         tracing::warn!(
                             actor = %arrived.id,
                             item = %id,
                             reason = %error,
-                            "Media: a save was ended by the database, which would not wait longer, and nothing was saved"
+                            "Media: a save could not wait longer for the database, and nothing was saved"
                         );
 
                         return Ok(Some(Err(save_not_now(why))));
@@ -1052,10 +1079,6 @@ impl<U: AdminUser> Resource for Library<U> {
                     None => return Err(error),
                 },
             };
-            if let Some(actor) = saved {
-                tracing::info!(actor = %actor, item = %id, "Media: a file's details were saved");
-            }
-
             Ok(saved.map(|_| Ok(())))
         };
 
@@ -1080,8 +1103,9 @@ impl<U: AdminUser> Resource for Library<U> {
 
         let deletion = async move {
             let _turn = turn;
-            // What the transaction took away, kept beside its answer: see below.
-            let taken = Arc::new(Mutex::new(Deleted::default()));
+            // Whether Spatie's library had the removal of the files queued: see below.
+            let queued = Arc::new(AtomicBool::new(false));
+            let seconds = deletion_takes(ids.len());
             let mut tries = 0;
             let done = loop {
                 tries += 1;
@@ -1094,15 +1118,35 @@ impl<U: AdminUser> Resource for Library<U> {
                     Ok(theirs) => theirs,
                     Err(refused) => break Err(refused),
                 };
-                let done = actor::change(async |transaction| {
-                    *taken.lock().unwrap_or_else(PoisonError::into_inner) = Deleted::default();
+                let done = actor::change_in_turn(Some(&arrived), seconds, async |transaction: &mut Transaction<'_>| {
                     let each_by_itself = holds_what_it_looks_at(transaction.driver());
                     let deleted = delete::<U>(&arrived, &theirs, each_by_itself).await?;
-                    *taken.lock().unwrap_or_else(PoisonError::into_inner) = deleted.clone();
+                    // What waits for the commit is done in the order it was asked for, and nothing
+                    // of it after what failed. This is the last of it.
+                    let queued = Arc::clone(&queued);
+                    transaction
+                        .after_commit(async move || {
+                            queued.store(true, Ordering::Release);
+
+                            Ok(())
+                        })
+                        .await?;
 
                     Ok(deleted)
                 })
-                .await;
+                .await
+                .and_then(|made| {
+                    made.said(|deleted, kept| {
+                        if !deleted.items.is_empty() {
+                            tracing::info!(
+                                actor = %arrived.id,
+                                items = ?deleted.items,
+                                kept,
+                                "Media: files were permanently deleted"
+                            );
+                        }
+                    })
+                });
                 match done {
                     Ok(deleted) => break Ok(deleted),
                     // One of the files went while this deletion was on its way to it: someone
@@ -1121,12 +1165,14 @@ impl<U: AdminUser> Resource for Library<U> {
                         // deadlock each time it was tried: nothing was deleted, and the person
                         // is told to try again.
                         if let Some(why) = actor::not_now(&error) {
-                            tracing::warn!(
-                                actor = %arrived.id,
-                                items = ?ids,
-                                reason = %error,
-                                "Media: a deletion was ended by the database, which would not wait longer, and nothing was deleted"
-                            );
+                            if why != NotNow::Unknown {
+                                tracing::warn!(
+                                    actor = %arrived.id,
+                                    items = ?ids,
+                                    reason = %error,
+                                    "Media: a deletion could not wait longer for the database, and nothing was deleted"
+                                );
+                            }
 
                             return Ok(deletion_not_now(why));
                         }
@@ -1141,60 +1187,42 @@ impl<U: AdminUser> Resource for Library<U> {
                     }
                 }
             };
-            let deleted = match done {
-                Ok(deleted) => deleted,
-                // The rows are gone: the transaction committed. Spatie's library queues the
-                // removal of the files once that is sure, and the queue didn't take it (its
-                // table may be away, or may not keep a character of a file's title). Left so,
-                // the files would stay at their addresses with nothing that names them. So
-                // the request removes them itself: exactly the files a record names, each
-                // from the place it is recorded in.
-                Err(error) if error.downcast_ref::<db::AfterCommitError>().is_some() => {
-                    let taken = std::mem::take(&mut *taken.lock().unwrap_or_else(PoisonError::into_inner));
-                    if taken.items.is_empty() {
-                        return Err(error);
-                    }
-                    tracing::warn!(
-                        items = ?taken.items,
-                        reason = %error,
-                        "Media: the removal of deleted files could not be queued; the request removes them itself"
-                    );
-                    // What can't be removed now stays where it is, with the rows gone for good:
-                    // said to the person as it is, and to the log with what would remove it.
-                    let mut taken = taken;
-                    for media in &taken.media {
-                        if let Err(left) = place::remove_files(media).await {
-                            tracing::error!(
-                                actor = %arrived.id,
-                                media = %media.id,
-                                disk = %media.disk,
-                                reason = %left,
-                                "Media: a file was deleted from the library and could not be removed from its storage: \
-                                 it is left there, at its address"
-                            );
-                            // The place's key, or 0 for a disk that is no place of the screen's.
-                            taken.left.push(place::place_of(&media.disk).unwrap_or(0));
-                        }
-                    }
-                    taken
-                }
-                Err(error) => return Err(error),
-            };
             let Deleted {
                 items: deleted,
+                media,
                 mut left,
-                ..
-            } = deleted;
+            } = done?;
+            // The rows are gone: the transaction committed. Spatie's library queues the
+            // removal of the files once that is sure, and the queue didn't take it (its
+            // table may be away, or may not keep a character of a file's title), or has not
+            // taken it yet. Left so, the files would stay at their addresses with nothing that
+            // names them. So the request removes them itself: exactly the files a record names,
+            // each from the place it is recorded in.
+            if !deleted.is_empty() && !queued.load(Ordering::Acquire) {
+                tracing::warn!(
+                    items = ?deleted,
+                    "Media: the removal of deleted files could not be queued; the request removes them itself"
+                );
+                // What can't be removed now stays where it is, with the rows gone for good:
+                // said to the person as it is, and to the log with what would remove it.
+                for media in &media {
+                    if let Err(kept_there) = place::remove_files(media).await {
+                        tracing::error!(
+                            actor = %arrived.id,
+                            media = %media.id,
+                            disk = %media.disk,
+                            reason = %kept_there,
+                            "Media: a file was deleted from the library and could not be removed from its storage: \
+                             it is left there, at its address"
+                        );
+                        // The place's key, or 0 for a disk that is no place of the screen's.
+                        left.push(place::place_of(&media.disk).unwrap_or(0));
+                    }
+                }
+            }
             // Each storage once, however many of its files were left and whoever found it so.
             left.sort_unstable();
             left.dedup();
-            if !deleted.is_empty() {
-                tracing::info!(
-                    actor = %arrived.id,
-                    items = ?deleted,
-                    "Media: files were permanently deleted"
-                );
-            }
             if !left.is_empty() {
                 tracing::warn!(
                     actor = %arrived.id,

@@ -295,10 +295,12 @@ of the person while the change waited for a row is seen on all three, and what b
 between that reading and the commit is seen by their next request.
 
 What is not noticed on any of them: **a session that was ended while the change was on its way, where the admin
-can't ask the session's store.** It asks for `SESSION_DRIVER=database` and `file`. With `redis`, `memory` or a
-driver of the application's own the framework gives no way to ask, and such a change goes through; the next
+can't ask the session's store.** It asks for `SESSION_DRIVER=database`. With `redis`, `memory` or a
+driver of the application's own the framework gives no way to ask, and such a change goes through, for as long as its
+request may take: thirty seconds, and an upload's five minutes; the next
 request of that session is turned away as usual. Sessions kept in a cookie can't be ended by the server at all,
-which is why the admin doesn't run on them unless told to.
+and one kept in a file comes back when a request that was on its way ends,
+which is why the admin doesn't run on either unless told to run on the first.
 
 **What a change holds, and whom it can make wait.** A save holds the file's row, and Spatie's row for the file when
 the title changed. A deletion holds the rows of the files it deletes, and Spatie's rows for them. An upload holds no
@@ -326,8 +328,8 @@ asked once more behind the rows.
 
 **One person has two changes on their way in a copy; a third is refused at the door.** A change that waits for a
 row another change holds keeps one of the copy's connections of the database while it waits (ten a copy, unless
-the application set another). Nothing slow is done while a row is held, so the wait is as long as the other change:
-at the most a deletion of two hundred files, the most one request names, which is a second or a few. One person
+the application set another). Nothing slow is done while the library holds a row, so the wait for another change of its
+is as long as that change: at the most a deletion of two hundred files, the most one request names, which is a second or a few. One person
 could send that deletion and, beside it, many saves of the files it deletes: those saves waited for it, nine of them
 took every connection the copy had left, and everyone else's requests waited until the deletion was done. So each
 copy counts the changes each person has on their way: a save, a deletion, and each change on the Media Settings
@@ -335,8 +337,22 @@ screen, counted when it arrives and before anything is asked of the database for
 once. A third is answered at once, as a form or an action that is refused, with the words "two other changes of
 yours are still on their way", and it holds nothing. The count is given back when a change ends, however it ends:
 done, refused, failed, or with its sender gone. It is kept in the running application and nowhere else, since what
-it protects is that copy's own connections; who can fill a person's two is that person, for themselves; uploads are
-not counted here, since the admin counts them with places of their own.
+it protects is that copy's own connections; who can fill a person's two is that person, for themselves.
+
+**All people's changes go in turn with what other packages change, and none waits for longer than eight seconds.** What
+holds a file's row may be the application's own, such as an import, and may hold it for minutes. Five people who each
+saved such a file twice once took every connection the copy has, and no page was answered until the import let go. So a
+save and a deletion are made with the admin's `access.made_within`: of a pool of ten, seven of them at the most, together
+with the saves of other packages, hold a connection, and the next waits for its turn without one. A change has eight
+seconds from the moment it has its turn, a deletion one more for every twenty of its files, and what is left of its
+request's thirty in any case. The database's server is told the same and ends what is left a second later. The person is
+then told "Nothing was saved: the database did not finish it in time. Try again in a moment.", or the same of a
+deletion. An upload is counted while its file is on its way to the store, with the connection it holds there: four at the
+most of a pool of ten (the admin's README, "Files" and the table beside `DB_MAX_CONNECTIONS`). `tests/waits/waits.py` has six people press
+Update twice each on files whose rows it holds, on the three servers: seven wait at the most, a stranger's sign-in page, an
+administrator's screens and a sign-out are answered meanwhile, and the twelve are told so while the rows are held still.
+The changes on the Media Settings screen are the exception. An administrator's two are counted at their door and in no
+turn, and have no time of their own but the database's.
 
 `tests/waits/waits.py` asks it on the three servers: an author's deletion of two hundred files is kept on its way,
 and twelve saves of those files arrive from the same author. Eleven are refused at the door, one waits for a row, so
@@ -357,8 +373,8 @@ the library's while it waits for one, so the two holds that ended an upload on M
 (the same test), and its file is never written a second time: only the short transaction of its item is run again.
 
 **A wait that the database itself ends is not run again.** The database waits for a row as long as
-whoever runs it lets it: `innodb_lock_wait_timeout` on MySQL and MariaDB (fifty seconds as they come),
-`lock_timeout` on PostgreSQL, the busy timeout of SQLite. When it gives up (1205, 55P03, SQLite's busy), the change
+whoever runs it lets it, and no longer than the change has: `innodb_lock_wait_timeout` on MySQL and MariaDB (fifty
+seconds as they come), `lock_timeout` on PostgreSQL, the busy timeout of SQLite. When it gives up (1205, 55P03, SQLite's busy), the change
 ends there, with nothing changed, and the person is told in the form their address answers a refusal: a save's
 form comes back with what was typed and "Nothing was saved: this file is being changed by someone else just now.
 Try again in a moment."; a deletion and a change of the storages say the same as their notice. The status is the
@@ -708,7 +724,10 @@ What several copies cost, as Spatie's library works:
 
 - An upload holds one database connection while the file is written to the store, since Spatie's library writes
   the file inside the transaction that records it: Spatie's own, with nothing of this package's around it. On
-  PostgreSQL, MySQL and MariaDB that is all there is: nobody waits for it. **SQLite has one writer, and there that
+  PostgreSQL, MySQL and MariaDB that is all there is. The admin counts these connections, and leaves the pages theirs:
+  about half of what the pool gives to packages' changes goes to files on their way, four of ten connections, and the next
+  file waits for its turn in the copy's temporary folder. In a pool of one or two an upload to a slow store keeps the others
+  waiting. **SQLite has one writer, and there that
   transaction is it**: every request that writes would wait until the file is written, and with sessions kept in
   the database that is every request of someone signed in. On the local disk a file is written in milliseconds.
   With a store made to take a megabyte a second and a file of nine, pages of the example site that took 0.01 s
@@ -1195,9 +1214,12 @@ files once with nothing held, to refuse it before it holds a row when one isn't 
 the keys of Spatie's rows for them, once however many files there are, so that each of those rows is held by its
 key: that reading is the twelfth, and a deletion that is refused doesn't run it. On MySQL and MariaDB each
 further file is five and not three: there each file's row is removed, and Spatie's row for it held, by a statement
-of its own ("What a change holds", above). Where sessions are kept in the database or in files, each look at who is
-asking before a change also asks whether the session is still stored: one query more for a save and for a
-deletion, two for an upload.
+of its own ("What a change holds", above). Where sessions are kept in the database, each look at who is
+asking before a change also asks whether the session is still stored, in the same query.
+On the servers a change is also told its time: two statements more on PostgreSQL, and four on MySQL and MariaDB, where
+what the connection had is asked for first and given back afterwards. They aren't in the table, nor is the commit. With
+nobody else there, a release build took 0.3 to 0.5 ms longer for a save, an upload or a deletion with them on PostgreSQL 17,
+1.1 to 1.4 ms on MySQL 8.4, and 0.8 to 1 ms on MariaDB 11.4, beside its database on one computer.
 
 **The places an administrator saved are one query, and only where files are used.** A page of the library that
 shows a file kept in one of them reads them once, and so does a worker's job on such a file; an upload reads them

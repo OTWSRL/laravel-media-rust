@@ -77,7 +77,8 @@ WAITING = {
     "postgres": f"select count(*) from pg_stat_activity where datname = '{DATABASE}' and wait_event_type = 'Lock'",
     "mysql": "select (select count(*) from information_schema.innodb_trx where trx_state = 'LOCK WAIT') + (select "
              "count(*) from information_schema.processlist where state like 'Waiting for table%')",
-    "mariadb": "select (select count(*) from information_schema.innodb_lock_waits) + (select count(*) from "
+    # It names a pair for each that a statement waits behind.
+    "mariadb": "select (select count(distinct requesting_trx_id) from information_schema.innodb_lock_waits) + (select count(*) from "
                "information_schema.processlist where state like 'Waiting for table%')",
 }.get(SERVER)
 
@@ -960,6 +961,89 @@ def one_persons_changes_at_once_leave_everyone_else_answered():
           + f"; a worker then took {round(time.time() - started, 1)} s for the {queued} jobs it had queued.")
 
 
+def many_peoples_changes_at_once_leave_everyone_else_answered(admin):
+    """Two changes are on their way for one person, and the site has ten connections: five
+    people whose files something of the application's holds, an import say, once took them all,
+    and every page waited until it let them go. A change of a person's now goes in turn with
+    all that packages change for people, which the admin counts, and has a few seconds that the
+    database's server knows of too.
+
+    Six people press Update twice each on a file of theirs whose row is held here. Asked: seven
+    at the most wait at the server; a stranger's sign-in page, an administrator's screens and
+    somebody's sign-out are answered meanwhile; the twelve are told to try again while the rows
+    are held still, with nothing saved and nothing left waiting; and once they are let go the
+    next change is saved."""
+    scenario = "many people's changes at once"
+    lent = [("contributor@example.test", "contributor"), ("subscriber@example.test", "subscriber")]
+    for email, _ in lent:
+        role_of(email, admin, "author")
+    people = ["admin@example.test", "editor@example.test", "author@example.test", "author2@example.test"] + [
+        email for email, _ in lent]
+    mark = uuid.uuid4().hex[:6]
+    sessions = {email: (sign_in(email), sign_in(email)) for email in people}
+    files = {email: uploaded(sessions[email][0], f"Held {mark}.pdf") for email in people}
+    leaving = sign_in("editor@example.test")
+    before, answers, beside = waiting(), {}, {}
+
+    def timed(kept, what, request):
+        started = time.time()
+        try:
+            status = request().status
+        except OSError as error:
+            status = type(error).__name__
+        kept[what] = (status, round(time.time() - started, 2))
+
+    held = Held(*[f"select id from media_items where id = {key} for update" for key in sorted(files.values())])
+    saving = [threading.Thread(target=timed, daemon=True, args=(answers, (email, number), lambda e=email, n=number: call(
+        sessions[e][n], "PUT", f"/admin/media/{files[e]}/edit", [("values[title]", f"Pressed {mark}")], timeout=90)))
+        for email in people for number in (0, 1)]
+    for thread in saving:
+        thread.start()
+    on_their_way = until_waiting(before + 6, "saves of files that something holds")
+    neighbours = {
+        "a stranger's sign-in page": lambda: call(client(), "GET", "/admin/login", timeout=60),
+        "an administrator's first page": lambda: call(admin, "GET", "/admin", inertia=True, timeout=60),
+        "an administrator's list of users": lambda: call(admin, "GET", "/admin/users", inertia=True, timeout=60),
+        "an editor's sign-out": lambda: call(leaving, "POST", "/admin/logout", timeout=60),
+    }
+    asking = [threading.Thread(target=timed, daemon=True, args=(beside, what, request))
+              for what, request in neighbours.items()]
+    for thread in asking:
+        thread.start()
+    for thread in asking:
+        thread.join(timeout=3)
+    in_time, most = dict(beside), waiting() - before
+    holds(scenario, "the saves were on their way while the others asked, so something was tested",
+          on_their_way and len(answers) < len(saving))
+    for what in neighbours:
+        status, took = in_time.get(what, (None, None))
+        holds(scenario, f"{what} is answered while the saves wait", status in (200, 302, 303, 409), f"{status} in {took} s")
+    holds(scenario, "seven of the saves at the most wait at the server", 0 < most <= 7, str(most))
+    # None of them waits for longer than its request does, whoever holds the rows for however long.
+    deadline = time.time() + 40
+    for thread in saving:
+        thread.join(timeout=max(0, deadline - time.time()))
+    holds(scenario, "each of the twelve is answered while the rows are held",
+          sorted({status for status, _ in answers.values()}) == [302] and len(answers) == len(saving),
+          f"{len(answers)}: {sorted({str(status) for status, _ in answers.values()})}")
+    told = [said_to(sessions[email][number]) for email in people for number in (0, 1)]
+    holds(scenario, "and told that nothing was saved, and to try again",
+          all("Nothing was saved" in said and "Try again in a moment" in said for said in told), str(set(told))[:300])
+    # The server ends by itself what nobody waits for any more, a second or two later.
+    deadline = time.time() + 4
+    while waiting() - before > 0 and time.time() < deadline:
+        time.sleep(0.2)
+    check(scenario, "what waits at the server while the rows are held still", waiting() - before, 0)
+    held.release()
+    check(scenario, "the titles", {item(key) for key in files.values()}, {f"Held {mark}"})
+    again = call(sessions["editor@example.test"][0], "PUT", f"/admin/media/{files['editor@example.test']}/edit",
+                 [("values[title]", f"Again {mark}")])
+    holds(scenario, "the next change is saved",
+          again.status in (302, 303) and item(files["editor@example.test"]) == f"Again {mark}", str(again.status))
+    for email, role in lent:
+        role_of(email, admin, role)
+
+
 def a_size_written_while_its_file_is_deleted_is_not_left_in_the_store():
     """Spatie's row of a picture is held. A worker makes a size of the picture and waits to write
     it down; then the picture is deleted, and the deletion waits too. Let go, the worker writes
@@ -1545,6 +1629,7 @@ def main():
     an_upload_whose_sender_hung_up_keeps_its_place_until_it_is_done()
     changes_at_once_are_each_answered(admin)
     one_persons_changes_at_once_leave_everyone_else_answered()
+    many_peoples_changes_at_once_leave_everyone_else_answered(admin)
     a_size_written_while_its_file_is_deleted_is_not_left_in_the_store()
     a_change_that_is_refused_holds_nothing()
     two_deletions_of_one_file_delete_it_once()

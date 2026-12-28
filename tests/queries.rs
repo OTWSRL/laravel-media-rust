@@ -361,8 +361,8 @@ async fn a_change_runs_a_fixed_number_of_queries(app: Application) -> laravel::R
 
 /// What an upload of a file with no sizes runs. It was 9 until the admin asked who is sending
 /// once more when the body has arrived, in front of the resource: the person's row and their
-/// grants, two more. Where sessions are kept in the database or in files, each look at the
-/// person also asks whether the session is still stored; a test's sessions are kept in memory.
+/// grants, two more. Where sessions are kept in the database, each look at the
+/// person also asks whether the session is still stored, in the same statement; a test's sessions are kept in memory.
 /// It is 12 since an administrator can choose where new files go: an upload reads the saved
 /// places once, to learn which takes it, or that none was chosen and the environment decides.
 const UPLOAD: usize = 12;
@@ -534,7 +534,8 @@ fn sessions_in_the_database() -> Application {
 }
 
 /// Where the session's store can be asked, each look at who is asking also asks whether the
-/// session the request came in on is still stored: one question more for each look.
+/// session the request came in on is still stored: in the statement that reads the person, and
+/// in none of its own.
 #[laravel::test(app = sessions_in_the_database)]
 async fn a_look_at_who_is_asking_asks_once_whether_the_session_is_still_stored(
     app: Application,
@@ -548,7 +549,9 @@ async fn a_look_at_who_is_asking_asks_once_whether_the_session_is_still_stored(
         ran.iter()
             .filter(|sql| {
                 let sql = sql.to_lowercase();
-                sql.starts_with("select exists") && sql.contains("sessions")
+                assert!(!sql.starts_with("select exists"), "a question of its own: {sql}");
+
+                sql.contains("accounts") && sql.contains("exists") && sql.contains("sessions")
             })
             .count()
     };

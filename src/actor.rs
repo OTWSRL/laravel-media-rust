@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::future::BoxFuture;
 use laravel::db::{self, Transaction};
 use laravel::prelude::Request;
-use otwdesign_admin::{Access, AdminUser};
+use otwdesign_admin::{Access, AdminUser, Made, NotKnown, made_within};
 use tokio::sync::oneshot;
 
 use crate::capability::{DELETE_OTHERS_MEDIA, EDIT_OTHERS_MEDIA, UPLOAD_FILES};
@@ -157,8 +157,8 @@ pub(crate) const ANOTHER_CHANGE: &str = "Nothing was changed: two other changes 
 /// (a deletion of many files, and saves of those files beside it) would take them all, and
 /// everyone else's request would wait for a connection. Counted at the door, before anything is
 /// asked of the database, a third change of the same person is refused at once and holds
-/// nothing. Who can fill a person's two: that person alone, and for themselves alone. Uploads
-/// are not counted here: the admin counts them, with places of their own.
+/// nothing. Who can fill a person's two: that person alone, and for themselves alone. What
+/// everyone's changes hold together, uploads included, the admin counts ([`change_in_turn`]).
 #[derive(Debug, Default)]
 pub(crate) struct OnTheirWay(Arc<Mutex<BTreeMap<i64, usize>>>);
 
@@ -277,8 +277,10 @@ pub(crate) enum NotNow {
     /// The database waited for a row someone else holds for as long as it waits, or ended the
     /// change to break a deadlock at every one of its tries.
     BeingChanged,
-    /// The database did not finish it in the time it gives a statement.
+    /// The database did not finish it in the time it gives a statement, or the change had no more time.
     OutOfTime,
+    /// The database did not say whether it keeps the change: it may have been made.
+    Unknown,
     /// The copy is stopping, and the change could not be begun: see [`to_the_end`].
     Stopping,
 }
@@ -292,6 +294,10 @@ impl NotNow {
                 format!("{nothing}: {being_changed} being changed by someone else just now. Try again in a moment.")
             }
             Self::OutOfTime => format!("{nothing}: the database did not finish it in time. Try again in a moment."),
+            Self::Unknown => {
+                "The database did not say whether this was done. Look how it stands before you send it again."
+                    .to_owned()
+            }
             Self::Stopping => {
                 format!("{nothing}: the site was being stopped or restarted just then. Try again in a moment.")
             }
@@ -302,6 +308,14 @@ impl NotNow {
 /// Whether a change ended with nothing changed because the database would not go on with it at
 /// this moment, and why.
 pub(crate) fn not_now(error: &laravel::Error) -> Option<NotNow> {
+    if error.is::<NotKnown>() {
+        return Some(NotNow::Unknown);
+    }
+    // At its own limit, or at the end of what its request had ([`change_in_turn`]).
+    if error.status().as_u16() == 504 {
+        return Some(NotNow::OutOfTime);
+    }
+
     ended(error).map(|ended| match ended {
         Ended::ToBeRunAgain | Ended::AfterItsWait => NotNow::BeingChanged,
         Ended::OutOfTime => NotNow::OutOfTime,
@@ -344,6 +358,40 @@ where
     }
 
     db::transaction(async |transaction| Box::pin(change(transaction)).await).await
+}
+
+/// How long a change may take, in seconds, the wait for the rows that others hold included.
+pub(crate) const TAKES: u16 = 8;
+
+/// The same for a change of what a person sent, `asked_by` them: it goes in turn with all that
+/// packages change for people, which the admin counts for everyone together, and it has `seconds`,
+/// which the database's server is told as well. So whatever holds the rows it needs, and for
+/// however long, the pages keep connections of their own, and what waited is over by itself.
+///
+/// `None` is an upload's: its place among the uploads is leave for a connection already, and a
+/// turn beside it would be a second one.
+///
+/// A change that is made is no error, whatever fails after its commit: the admin reports that.
+pub(crate) async fn change_in_turn<T, F>(asked_by: Option<&Actor>, seconds: u16, change: F) -> laravel::Result<Made<T>>
+where
+    F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
+{
+    let mut attempt = 1;
+    loop {
+        let once = change.clone();
+        let once = async |transaction: &mut Transaction<'_>| Box::pin(once(transaction)).await;
+        let made = match asked_by {
+            Some(actor) => actor.access.made_within(seconds, once).await,
+            None => made_within(seconds, once).await,
+        };
+        match made {
+            Err(error) if attempt < ATTEMPTS && ended(&error) == Some(Ended::ToBeRunAgain) => {
+                tracing::debug!(attempt, reason = %error, "Media: a change was ended by the database and is run again");
+                attempt += 1;
+            }
+            answer => return answer,
+        }
+    }
 }
 
 /// A change that is to be run once, by whoever takes it out.

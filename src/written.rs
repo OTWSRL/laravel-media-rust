@@ -204,6 +204,9 @@ fn is_this_uploads(found: &Media, asked: &Media) -> bool {
     found.uuid == asked.uuid
 }
 
+/// How long an upload may take to be taken back, in seconds.
+const TAKES_BACK: u16 = 30;
+
 /// Takes back a file that Spatie's library stored and recorded for an upload that is not kept:
 /// its sender was refused when the file was written, or the item could not be written. `owner`
 /// is the key its media is owned under.
@@ -219,11 +222,14 @@ fn is_this_uploads(found: &Media, asked: &Media) -> bool {
 /// written, as far as this knows: a commit that the database kept and whose answer was lost
 /// ends as an error too, and the item is then there. So the listener for a deleted media looks
 /// for it, and removes it with the record.
+///
+/// It waits for longer than a change that somebody asked for: a record that something else holds
+/// past that is left without its file, and the log names it.
 pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, owner: i64, actor: i64) {
-    // What the record names once it is held, kept beside the change's answer: a deletion whose
-    // removal the queue did not take is an error too, with the record gone.
+    // What the record names once it is held, kept beside the change's answer: the files go
+    // whatever that is.
     let named = Mutex::new(media.clone());
-    let deleted = actor::change(async |_| {
+    let deleted = actor::change_in_turn(None, TAKES_BACK, async |_| {
         if let Some(held) = screen::hold_media(&[owner], &[media.id], true).await?.pop() {
             *named.lock().unwrap_or_else(PoisonError::into_inner) = held;
         }
@@ -231,7 +237,8 @@ pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, owner: i64,
 
         Ok(())
     })
-    .await;
+    .await
+    .and_then(|made| made.said(|(), _| ()));
     match deleted {
         Ok(()) => {}
         // Something else deleted it first, its files with it.
@@ -241,8 +248,7 @@ pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, owner: i64,
                 actor = %actor,
                 media = %media.id,
                 reason = %left,
-                "Media: an upload was not kept, and the record Spatie's library made of its file could not be \
-                 deleted, or the removal of its file could not be queued"
+                "Media: an upload was not kept, and the record Spatie's library made of its file could not be deleted"
             );
         }
     }
