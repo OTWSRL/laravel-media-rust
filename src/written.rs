@@ -10,7 +10,8 @@
 //!
 //! - The item is refused or can't be written. Spatie's library answered with the file's record
 //!   by then: the record is deleted through Spatie's own function, and the file removed by the
-//!   request itself ([`take_back`]).
+//!   request itself ([`take_back`]). Where the database didn't say whether it kept the item, that
+//!   is settled first ([`settled`]).
 //! - Spatie's library fails after the file may have been written: the database ended its
 //!   transaction while the file was on its way, as a limit on a transaction that is idle does.
 //!   It then answers with no record, and its own look for one may fail with it. For that end
@@ -22,11 +23,14 @@
 //! take: [`place::remove_files`](crate::place::remove_files).
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use otwdesign_admin::NotKnown;
+use futures_util::future::BoxFuture;
+use laravel::db;
 use spatie_medialibrary::{Error, Media, MediaLibrary, ModelRef, PathGenerator};
 
+use crate::item::Item;
 use crate::jobs::{self, RemoveFile};
 use crate::{actor, place, screen};
 
@@ -205,6 +209,62 @@ fn is_this_uploads(found: &Media, asked: &Media) -> bool {
     found.uuid == asked.uuid
 }
 
+/// What became of an upload's item whose change ended with nobody knowing whether it is kept.
+pub(crate) enum Settled {
+    /// It is there, since then or since now.
+    Kept(Box<Item>),
+    /// It isn't there and won't be, and why it isn't now.
+    NotKept(laravel::Error),
+    /// The database couldn't be asked, or didn't say this time either.
+    NobodyKnows(laravel::Error),
+}
+
+/// Settles whether an upload's item is kept, where the database didn't say it at the end of the
+/// change ([`NotKnown`](otwdesign_admin::NotKnown)): that commit may have been made, may never have
+/// arrived, and may still be on its way.
+///
+/// The item is written once more. The table refuses a second item of the same `owner`, so the
+/// database itself has this one wait until the first change is over, and then refuses it where the
+/// first is there. `may_still` asks whether its sender may, and does so once the item is written:
+/// from then on the first isn't there and never will be, whatever is answered.
+///
+/// It waits as long as any change does, and holds nothing afterwards.
+pub(crate) async fn settled<'a>(
+    owner: i64,
+    writes: &(dyn Fn() -> BoxFuture<'a, laravel::Result<Item>> + Sync),
+    may_still: &(dyn Fn() -> BoxFuture<'a, laravel::Result<()>> + Sync),
+) -> Settled {
+    let is_written = AtomicBool::new(false);
+    let again = actor::change_in_turn(None, actor::TAKES, async |_| {
+        is_written.store(false, Ordering::Relaxed);
+        let item = writes().await?;
+        let may = may_still().await;
+        // From here on its end is the commit's to say again.
+        is_written.store(may.is_err(), Ordering::Relaxed);
+
+        may.map(|()| item)
+    })
+    .await
+    .and_then(|made| made.said(screen::is_uploaded));
+    match again {
+        Ok(item) => Settled::Kept(Box::new(item)),
+        Err(refused) if is_written.load(Ordering::Relaxed) => Settled::NotKept(refused),
+        Err(there) if db::is_unique_violation(&there) => {
+            let first = Item::query().filter(Item::owner.eq(owner)).use_write_connection();
+            match first.first().await {
+                Ok(Some(item)) => {
+                    screen::is_uploaded(&item, None);
+
+                    Settled::Kept(Box::new(item))
+                }
+                Ok(None) => Settled::NobodyKnows(there),
+                Err(unasked) => Settled::NobodyKnows(unasked),
+            }
+        }
+        Err(unasked) => Settled::NobodyKnows(unasked),
+    }
+}
+
 /// How long an upload may take to be taken back, in seconds.
 const TAKES_BACK: u16 = 30;
 
@@ -220,23 +280,12 @@ const TAKES_BACK: u16 = 30;
 /// they are gone whatever the queue does.
 ///
 /// The deletion is not said to be the library's own. The item was refused or could not be
-/// written, as far as this knows: a commit that the database kept and whose answer was lost
-/// ends as an error too, and the item is then there. So the listener for a deleted media looks
-/// for it, and removes it with the record.
+/// written, as far as this knows. Were it there all the same, the listener for a deleted media
+/// would find it, and remove it with the record.
 ///
 /// It waits for longer than a change that somebody asked for: a record that something else holds
 /// past that is left without its file, and the log names it.
-///
-/// `why` is what the item's change ended with. Where the database didn't say whether it kept the
-/// item ([`NotKnown`]), the library may list it. So its file goes only with its record: as long as
-/// that can't be deleted either, the file stays, and this is `false`.
-pub(crate) async fn take_back(
-    library: &MediaLibrary,
-    media: &Media,
-    owner: i64,
-    actor: i64,
-    why: &laravel::Error,
-) -> bool {
+pub(crate) async fn take_back(library: &MediaLibrary, media: &Media, owner: i64, actor: i64) {
     // What the record names once it is held, kept beside the change's answer: the files go
     // whatever that is.
     let named = Mutex::new(media.clone());
@@ -254,19 +303,6 @@ pub(crate) async fn take_back(
         Ok(()) => {}
         // Something else deleted it first, its files with it.
         Err(gone) if matches!(gone.downcast_ref(), Some(Error::NotFound(_))) => {}
-        Err(left) if why.is::<NotKnown>() => {
-            tracing::error!(
-                actor = %actor,
-                media = %media.id,
-                disk = %media.disk,
-                path = %media.original_path,
-                reason = %left,
-                "Media: the database did not say whether an upload's item was kept, and its record could not be deleted \
-                 either: its file stays where it is. Whoever sent it is told to look in the library"
-            );
-
-            return false;
-        }
         Err(left) => {
             tracing::error!(
                 actor = %actor,
@@ -287,8 +323,6 @@ pub(crate) async fn take_back(
              its address"
         );
     }
-
-    true
 }
 
 #[cfg(test)]

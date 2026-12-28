@@ -10,20 +10,22 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{Account, account_as, bare, driver, enter, files, form, rows, stored_files};
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
 use laravel::container::Inject;
 use laravel::db;
-use laravel::event::Event;
 use laravel::model::create;
 use laravel::prelude::Request;
 use laravel::testing::prelude::*;
-use otwdesign_admin::{NotKnown, RegistersAdmin, Resource};
-use spatie_medialibrary::{Media, MediaEvent, MediaLibrary, ModelRef};
+use otwdesign_admin::{RegistersAdmin, Resource};
+use spatie_medialibrary::{Media, MediaLibrary, ModelRef};
 
 use crate::actor::{self, NotNow};
 use crate::item::Item;
 use crate::jobs::{self, RemoveFile};
 use crate::settings::Storage;
-use crate::{OWNER, place, written};
+use crate::written::{self, Settled};
+use crate::{OWNER, place};
 
 /// The host, with a worker's queue in the database: what is queued waits there.
 fn queued() -> Application {
@@ -68,10 +70,9 @@ async fn kept(owner: i64, title: &str) -> laravel::Result<Item> {
     .await
 }
 
-/// The database keeps an item's commit, and its answer is lost: to the upload that is a failure
-/// like any other, and it is taken back. The item goes with its record: none is left in the
-/// library with no file behind it. And the request removes the file and the sizes a worker has
-/// written down since the upload read the record, before any worker runs the removal it queued.
+/// An upload is taken back whose item is there all the same. The item goes with its record: none is
+/// left in the library with no file behind it. And the request removes the file and the sizes a worker
+/// has written down since the upload read the record, before any worker runs the removal it queued.
 #[laravel::test(app = queued)]
 async fn an_upload_that_is_taken_back_takes_along_its_sizes_and_an_item_that_was_kept_after_all(
     app: Application,
@@ -93,7 +94,7 @@ async fn an_upload_that_is_taken_back_takes_along_its_sizes_and_an_item_that_was
     kept(ours, "Kept, and its answer lost").await?;
     kept(theirs, "Someone else's").await?;
 
-    written::take_back(&library, &media, ours, 1, &nobody_knows()).await;
+    written::take_back(&library, &media, ours, 1).await;
 
     let listed: Vec<String> = Item::query().get().await?.into_iter().map(|item| item.title).collect();
     assert_eq!(listed, ["Someone else's"]);
@@ -102,7 +103,7 @@ async fn an_upload_that_is_taken_back_takes_along_its_sizes_and_an_item_that_was
     assert_eq!(stored_files().await, left);
     assert_eq!(rows("jobs").await, 1, "its removal was not queued as well");
     // Taken back twice, it finds nothing to do and nothing wrong.
-    written::take_back(&library, &media, ours, 1, &nobody_knows()).await;
+    written::take_back(&library, &media, ours, 1).await;
     work(&app).await;
     assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
     assert_eq!(stored_files().await, left);
@@ -110,53 +111,84 @@ async fn an_upload_that_is_taken_back_takes_along_its_sizes_and_an_item_that_was
     Ok(())
 }
 
-/// How an upload's change ends whose commit was sent, and whose answer never came.
-fn nobody_knows() -> laravel::Error {
-    laravel::Error::new(504, NotKnown)
+/// Whether nobody may upload any more.
+static REFUSES: AtomicBool = AtomicBool::new(false);
+
+fn may_still() -> BoxFuture<'static, laravel::Result<()>> {
+    async {
+        if REFUSES.load(Ordering::SeqCst) {
+            laravel::abort!(403);
+        }
+
+        Ok(())
+    }
+    .boxed()
 }
 
-/// Whether the listener below lets nobody delete a media, as a database does that is away.
-static AWAY: AtomicBool = AtomicBool::new(false);
+/// The database didn't say whether it kept an upload's item. It is written once more, and that says it: the item that is
+/// there is the upload's, one that isn't is made then, and whoever may not upload any more has none.
+#[laravel::test(app = queued)]
+async fn whether_an_item_is_kept_is_settled_by_writing_it_again() -> laravel::Result<()> {
+    let ours = written::owner_key();
+    let first = kept(ours, "Kept, and its answer lost").await?;
+    let Settled::Kept(found) = written::settled(ours, &|| kept(ours, "Written again").boxed(), &may_still).await else {
+        panic!("the item is there");
+    };
+    assert_eq!(
+        (found.id, found.title.as_str()),
+        (first.id, "Kept, and its answer lost")
+    );
 
-async fn nothing_is_deleted(event: Event<MediaEvent>) -> laravel::Result<()> {
-    if event.name == "media.deleted" && AWAY.load(Ordering::SeqCst) {
-        return Err(laravel::Error::msg("the database is away"));
+    let lost = written::owner_key();
+    let Settled::Kept(made) = written::settled(lost, &|| kept(lost, "Written again").boxed(), &may_still).await else {
+        panic!("nothing is in its way");
+    };
+    assert_eq!(made.owner, lost);
+    assert_eq!(rows("media_items").await, 2);
+
+    let theirs = written::owner_key();
+    REFUSES.store(true, Ordering::SeqCst);
+    let refused = written::settled(theirs, &|| kept(theirs, "Written again").boxed(), &may_still).await;
+    REFUSES.store(false, Ordering::SeqCst);
+    let Settled::NotKept(why) = refused else {
+        panic!("it was refused");
+    };
+    assert_eq!(why.status().as_u16(), 403);
+    assert_eq!(rows("media_items").await, 2);
+
+    // Its commit is on its way still: whoever writes it again waits for that, and has what comes of it. SQLite's one
+    // writer has no such moment.
+    for is_kept in [true, false] {
+        if driver() == "sqlite" {
+            break;
+        }
+        let late = written::owner_key();
+        let first = db::transaction(async |_| {
+            kept(late, "On its way").await?;
+            laravel::task::sleep(1.seconds()).await;
+            if !is_kept {
+                laravel::abort!(500, "it never arrived");
+            }
+
+            Ok(())
+        });
+        let again = async {
+            laravel::task::sleep(300.milliseconds()).await;
+
+            written::settled(late, &|| kept(late, "Written again").boxed(), &may_still).await
+        };
+        let (_, Settled::Kept(item)) = tokio::join!(first, again) else {
+            panic!("it is there, or nothing is in its way");
+        };
+        assert_eq!(item.title, if is_kept { "On its way" } else { "Written again" });
     }
 
-    Ok(())
-}
-
-fn with_a_database_that_goes_away() -> Application {
-    bare()
-        .with_env("QUEUE_CONNECTION", "database")
-        .with_services(|app| {
-            app.events().listen_at_dispatch(nothing_is_deleted);
-        })
-        .create()
-}
-
-/// The answer to an item's commit is lost, and its record can't be deleted either: the item may be in the library, so its
-/// file stays with it, and the sender is told to look. An upload whose item is known not to be there leaves no file at its
-/// address, whatever becomes of the record.
-#[laravel::test(app = with_a_database_that_goes_away)]
-async fn a_file_stays_where_nobody_knows_whether_its_item_was_kept() -> laravel::Result<()> {
-    let _disk = laravel::storage::fake("public")?;
-    let library = library().await?;
-    let ours = written::owner_key();
-    let media = stored_with_no_item(ours, "kept-after-all.pdf").await?;
-    kept(ours, "Kept, and its answer lost").await?;
-
-    AWAY.store(true, Ordering::SeqCst);
-    let is_gone = written::take_back(&library, &media, ours, 1, &nobody_knows()).await;
-    assert!(!is_gone);
-    assert_eq!((rows("media_items").await, rows("media").await), (1, 1));
-    assert_eq!(stored_files().await, std::slice::from_ref(&media.original_path));
-
-    let refused = laravel::Error::msg("the item was not written");
-    let is_gone = written::take_back(&library, &media, ours, 1, &refused).await;
-    AWAY.store(false, Ordering::SeqCst);
-    assert!(is_gone);
-    assert!(stored_files().await.is_empty());
+    // A database that can't be asked says nothing.
+    let away = || async { Err(laravel::Error::msg("the database is away")) }.boxed();
+    assert!(matches!(
+        written::settled(written::owner_key(), &away, &may_still).await,
+        Settled::NobodyKnows(_)
+    ));
 
     Ok(())
 }

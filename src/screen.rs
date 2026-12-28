@@ -6,14 +6,15 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures_util::FutureExt;
 use laravel::db::{self, Condition, Transaction};
 use laravel::http::UploadedFile;
 use laravel::model::{Model, create, update};
 use laravel::prelude::Request;
 use laravel::time::Timestamp;
 use otwdesign_admin::{
-    Action, AdminUser, Attachment, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, Notice, Resource,
-    Row, UploadPlace, Uploads, Values,
+    Action, AdminUser, Attachment, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, NotKnown, Notice,
+    Resource, Row, UploadPlace, Uploads, Values,
 };
 use spatie_medialibrary::{Media, MediaLibrary, MediaRecord, ModelRef};
 
@@ -27,7 +28,7 @@ use crate::place::{self, NEW_FILES, NEW_SIZES, NewFiles, Removal, Unusable};
 use crate::shown::{self, Facts};
 use crate::sizes::{self, OWNER};
 use crate::when::{Zone, month_from_key, month_key, month_label};
-use crate::written::{self, Added};
+use crate::written::{self, Added, Settled};
 
 /// The library's name in addresses: `{admin}/media`.
 pub(crate) const SLUG: &str = "media";
@@ -401,6 +402,12 @@ async fn store(
 /// nothing: the item is not written, and whoever called takes the file back.
 async fn keep<U: AdminUser>(arrived: &Actor, taken: &Taken, owner: i64, storage: Option<i64>) -> laravel::Result<Item> {
     may_still_upload::<U>(arrived).await?;
+
+    write(arrived.id, taken, owner, storage).await
+}
+
+/// The item's row and nothing else: `uploader` is whoever is signed in.
+async fn write(uploader: i64, taken: &Taken, owner: i64, storage: Option<i64>) -> laravel::Result<Item> {
     let now = laravel::now().timestamp();
     let (width, height) = match taken.measures {
         Some((width, height)) => (i32::try_from(width).ok(), i32::try_from(height).ok()),
@@ -419,12 +426,24 @@ async fn keep<U: AdminUser>(arrived: &Actor, taken: &Taken, owner: i64, storage:
         size: i64::try_from(taken.size).unwrap_or(i64::MAX),
         width: width,
         height: height,
-        // The uploader is whoever is signed in. Nothing the request sends names one.
-        uploader_id: arrived.id,
+        // Nothing the request sends names one.
+        uploader_id: uploader,
         month: Zone::of_application().month(now),
         storage: storage,
     })
     .await
+}
+
+/// The line of a file that was uploaded, with `kept` where the database didn't say whether its item is.
+pub(crate) fn is_uploaded(item: &Item, kept: Option<&'static str>) {
+    tracing::info!(
+        actor = %item.uploader_id,
+        item = %item.id,
+        kind = %item.kind,
+        bytes = %item.size,
+        kept,
+        "Media: a file was uploaded"
+    );
 }
 
 /// Whether what went wrong is Spatie's media library refusing the file by a rule of its own:
@@ -894,26 +913,40 @@ impl<U: AdminUser> Resource for Library<U> {
             })
             .await
             // Said once the file is kept, and by the task that added it.
-            .and_then(|made| {
-                made.said(|item, kept| {
-                    tracing::info!(
-                        actor = %item.uploader_id,
-                        item = %item.id,
-                        kind = %item.kind,
-                        bytes = %item.size,
-                        kept,
-                        "Media: a file was uploaded"
-                    );
-                })
-            });
+            .and_then(|made| made.said(is_uploaded));
+            // Whether it is kept, where the database didn't say: nothing is taken back before that is
+            // settled, or the item would stand in the library with no file behind it.
+            let kept = match kept {
+                Err(unsaid) if unsaid.is::<NotKnown>() => {
+                    let writes = || write(arrived.id, &taken, owner, storage).boxed();
+                    let may_still = || may_still_upload::<U>(&arrived).boxed();
+                    match written::settled(owner, &writes, &may_still).await {
+                        Settled::Kept(item) => Ok(*item),
+                        Settled::NotKept(error) => Err(error),
+                        Settled::NobodyKnows(unasked) => {
+                            tracing::error!(
+                                actor = %arrived.id,
+                                media = %media.id,
+                                disk = %media.disk,
+                                path = %media.original_path,
+                                reason = %unasked,
+                                "Media: the database did not say whether an upload's item was kept, and could not be \
+                                 asked: its file and its record stay. Whoever sent it is told to look in the library, \
+                                 and where that doesn't list it, nobody was told the file's address"
+                            );
+
+                            return Err(NotStored::AsFarAsAnybodyKnows.into());
+                        }
+                    }
+                }
+                said => said,
+            };
             let item = match kept {
                 Ok(item) => item,
                 Err(error) => {
                     // No item: the file Spatie's library stored is taken back, here, by the task
                     // that runs to its end, outside any transaction.
-                    if !written::take_back(&library, &media, owner, arrived.id, &error).await {
-                        return Err(NotStored::AsFarAsAnybodyKnows.into());
-                    }
+                    written::take_back(&library, &media, owner, arrived.id).await;
                     // Refused: the person may no longer upload, or is no longer who the request
                     // was let in as. Answered as that.
                     if error.status().is_client_error() {

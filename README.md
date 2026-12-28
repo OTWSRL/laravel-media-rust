@@ -196,13 +196,18 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   the request's own removal, in the work that runs the upload to its end, outside any transaction. The record
   is held by its key before it is read, as a deletion holds it, so that a size a worker writes down at that
   moment is removed with the file (`tests/waits/waits.py`, on the three servers, with a worker held at that
-  moment). Where the database kept the item after all and its answer was lost, as a connection cut during a
-  commit does, the item goes with the record: the library lists no item of an upload whose sender was told that
-  it was not stored (`src/hosted.rs`, on each of the four databases). Where the record can't be deleted either,
-  as while the database can't be reached, the item may be in the library, so the file stays with it, and the
-  log has its place. Whoever sent it reads "The database did not say whether this file was stored. Look in the
-  library before you send it again.", or, with the sessions in that same database, the framework's own error:
-  it can't store the session either. Taking an upload back runs four queries, and what the queue writes.
+  moment). Were the item there all the same, it would go with the record. Taking an upload back runs four
+  queries, and what the queue writes.
+- *The database doesn't say whether it kept the item*, as when a connection is cut during a commit, or when the
+  commit takes longer than the five seconds it is waited for. The item is then written once more, and that
+  settles it: the table takes one item of an upload and no second, so the database has the second wait for the
+  first, up to eight seconds, and refuses it where the first is there. The file is in the library then, and its
+  sender is told so. Where the database can't be asked, or takes longer still, nothing is taken away, since the
+  item may be there: the file and its record stay, and the log has their place. Whoever sent it reads "The
+  database did not say whether this file was stored. Look in the library before you send it again.", or, with
+  the sessions in that same database while it is away, the framework's own error: it can't store the session
+  either. Where the library doesn't list the file then, it lies in the store at an address that nobody was
+  told.
 - *Spatie's library itself fails once the file is written.* Its transaction is one that is idle while the file
   is on its way, and a database can end such a session by a limit of its own: PostgreSQL's
   `idle_in_transaction_session_timeout`, MariaDB's `idle_transaction_timeout`, a pooler's, a failover. The file is
