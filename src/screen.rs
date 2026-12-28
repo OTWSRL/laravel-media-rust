@@ -920,7 +920,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 Err(unsaid) if unsaid.is::<NotKnown>() => {
                     let writes = || write(arrived.id, &taken, owner, storage).boxed();
                     let may_still = || may_still_upload::<U>(&arrived).boxed();
-                    match written::settled(owner, &writes, &may_still).await {
+                    match written::settled(owner, media.id, &writes, &may_still).await {
                         Settled::Kept(item) => Ok(*item),
                         Settled::NotKept(error) => Err(error),
                         Settled::NobodyKnows(unasked) => {

@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::future::BoxFuture;
 use laravel::db;
-use spatie_medialibrary::{Error, Media, MediaLibrary, ModelRef, PathGenerator};
+use spatie_medialibrary::{Error, Media, MediaLibrary, MediaRecord, ModelRef, PathGenerator};
 
 use crate::item::Item;
 use crate::jobs::{self, RemoveFile};
@@ -226,11 +226,14 @@ pub(crate) enum Settled {
 /// The item is written once more. The table refuses a second item of the same `owner`, so the
 /// database itself has this one wait until the first change is over, and then refuses it where the
 /// first is there. `may_still` asks whether its sender may, and does so once the item is written:
-/// from then on the first isn't there and never will be, whatever is answered.
+/// from then on the first isn't there and never will be, whatever is answered. It may have been there,
+/// though, and been deleted since. Spatie's record of the file, `media`, went with it then, and no item
+/// is made again without its file.
 ///
 /// It waits as long as any change does, and holds nothing afterwards.
 pub(crate) async fn settled<'a>(
     owner: i64,
+    media: i64,
     writes: &(dyn Fn() -> BoxFuture<'a, laravel::Result<Item>> + Sync),
     may_still: &(dyn Fn() -> BoxFuture<'a, laravel::Result<()>> + Sync),
 ) -> Settled {
@@ -238,7 +241,15 @@ pub(crate) async fn settled<'a>(
     let again = actor::change_in_turn(None, actor::TAKES, async |_| {
         is_written.store(false, Ordering::Relaxed);
         let item = writes().await?;
-        let may = may_still().await;
+        // Read under a lock: MySQL and MariaDB answer any other read as of before the wait.
+        let record = MediaRecord::query().filter(MediaRecord::id.eq(media)).shared_lock();
+        let may = match record.first().await {
+            Ok(Some(_)) => may_still().await,
+            Ok(None) => Err(laravel::Error::msg(
+                "it was deleted while nobody knew whether it was kept",
+            )),
+            Err(unasked) => Err(unasked),
+        };
         // From here on its end is the commit's to say again.
         is_written.store(may.is_err(), Ordering::Relaxed);
 

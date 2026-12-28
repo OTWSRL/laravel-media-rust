@@ -199,13 +199,14 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   moment). Were the item there all the same, it would go with the record. Taking an upload back runs four
   queries, and what the queue writes.
 - *The database doesn't say whether it kept the item*, as when a connection is cut during a commit, or when the
-  commit takes longer than the five seconds it is waited for. The item is then written once more, and that
-  settles it: the table takes one item of an upload and no second, so the database has the second wait for the
-  first, up to eight seconds, and refuses it where the first is there. The file is in the library then, and its
-  sender is told so. Where the database can't be asked, or takes longer still, nothing is taken away, since the
-  item may be there: the file and its record stay, and the log has their place. Whoever sent it reads "The
-  database did not say whether this file was stored. Look in the library before you send it again.", or, with
-  the sessions in that same database while it is away, the framework's own error: it can't store the session
+  commit takes longer than the five seconds it is waited for. The item is then written once more, and that settles it:
+  the table takes one item of an upload and no second, so the database has the second wait for the first, up to eight
+  seconds, and refuses it where the first is there. The file is in the library then, and its sender is told so. Where
+  the first was there and somebody deleted it meanwhile, its record is gone with it, and the item isn't made again:
+  its sender reads that the file was not stored. Where the database can't be asked, or takes longer still, nothing is
+  taken away, since the item may be there: the file and its record stay, and the log has their place. Whoever sent it
+  reads "The database did not say whether this file was stored. Look in the library before you send it again.", or,
+  with the sessions in that same database while it is away, the framework's own error: it can't store the session
   either. Where the library doesn't list the file then, it lies in the store at an address that nobody was
   told.
 - *Spatie's library itself fails once the file is written.* Its transaction is one that is idle while the file

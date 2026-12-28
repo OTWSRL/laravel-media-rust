@@ -129,9 +129,13 @@ fn may_still() -> BoxFuture<'static, laravel::Result<()>> {
 /// there is the upload's, one that isn't is made then, and whoever may not upload any more has none.
 #[laravel::test(app = queued)]
 async fn whether_an_item_is_kept_is_settled_by_writing_it_again() -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
     let ours = written::owner_key();
+    let its_file = stored_with_no_item(ours, "ours.pdf").await?.id;
     let first = kept(ours, "Kept, and its answer lost").await?;
-    let Settled::Kept(found) = written::settled(ours, &|| kept(ours, "Written again").boxed(), &may_still).await else {
+    let Settled::Kept(found) =
+        written::settled(ours, its_file, &|| kept(ours, "Written again").boxed(), &may_still).await
+    else {
         panic!("the item is there");
     };
     assert_eq!(
@@ -140,20 +144,43 @@ async fn whether_an_item_is_kept_is_settled_by_writing_it_again() -> laravel::Re
     );
 
     let lost = written::owner_key();
-    let Settled::Kept(made) = written::settled(lost, &|| kept(lost, "Written again").boxed(), &may_still).await else {
+    let its_file = stored_with_no_item(lost, "lost.pdf").await?.id;
+    let Settled::Kept(made) =
+        written::settled(lost, its_file, &|| kept(lost, "Written again").boxed(), &may_still).await
+    else {
         panic!("nothing is in its way");
     };
     assert_eq!(made.owner, lost);
     assert_eq!(rows("media_items").await, 2);
 
     let theirs = written::owner_key();
+    let its_file = stored_with_no_item(theirs, "theirs.pdf").await?.id;
     REFUSES.store(true, Ordering::SeqCst);
-    let refused = written::settled(theirs, &|| kept(theirs, "Written again").boxed(), &may_still).await;
+    let refused = written::settled(theirs, its_file, &|| kept(theirs, "Written again").boxed(), &may_still).await;
     REFUSES.store(false, Ordering::SeqCst);
     let Settled::NotKept(why) = refused else {
         panic!("it was refused");
     };
     assert_eq!(why.status().as_u16(), 403);
+    assert_eq!(rows("media_items").await, 2);
+
+    // It was kept, and somebody deleted it since, with its record and its file: it isn't made again without them.
+    let deleted = written::owner_key();
+    let its_file = stored_with_no_item(deleted, "deleted.pdf").await?.id;
+    let item = kept(deleted, "Deleted since").await?;
+    db::table("media_items")
+        .filter(db::col("id").eq(item.id))
+        .delete()
+        .await?;
+    library().await?.delete_media(its_file).await?;
+    let gone = written::settled(
+        deleted,
+        its_file,
+        &|| kept(deleted, "Written again").boxed(),
+        &may_still,
+    )
+    .await;
+    assert!(matches!(gone, Settled::NotKept(_)), "it stays deleted");
     assert_eq!(rows("media_items").await, 2);
 
     // Its commit is on its way still: whoever writes it again waits for that, and has what comes of it. SQLite's one
@@ -163,6 +190,7 @@ async fn whether_an_item_is_kept_is_settled_by_writing_it_again() -> laravel::Re
             break;
         }
         let late = written::owner_key();
+        let its_file = stored_with_no_item(late, "late.pdf").await?.id;
         let first = db::transaction(async |_| {
             kept(late, "On its way").await?;
             laravel::task::sleep(1.seconds()).await;
@@ -175,7 +203,7 @@ async fn whether_an_item_is_kept_is_settled_by_writing_it_again() -> laravel::Re
         let again = async {
             laravel::task::sleep(300.milliseconds()).await;
 
-            written::settled(late, &|| kept(late, "Written again").boxed(), &may_still).await
+            written::settled(late, its_file, &|| kept(late, "Written again").boxed(), &may_still).await
         };
         let (_, Settled::Kept(item)) = tokio::join!(first, again) else {
             panic!("it is there, or nothing is in its way");
@@ -186,7 +214,7 @@ async fn whether_an_item_is_kept_is_settled_by_writing_it_again() -> laravel::Re
     // A database that can't be asked says nothing.
     let away = || async { Err(laravel::Error::msg("the database is away")) }.boxed();
     assert!(matches!(
-        written::settled(written::owner_key(), &away, &may_still).await,
+        written::settled(written::owner_key(), its_file, &away, &may_still).await,
         Settled::NobodyKnows(_)
     ));
 
