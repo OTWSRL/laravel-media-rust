@@ -6,8 +6,8 @@
 #[path = "../tests/common/mod.rs"]
 mod common;
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use common::{Account, account_as, bare, driver, enter, files, form, rows, stored_files};
 use futures_util::FutureExt;
@@ -183,34 +183,6 @@ async fn whether_an_item_is_kept_is_settled_by_writing_it_again() -> laravel::Re
     assert!(matches!(gone, Settled::NotKept(_)), "it stays deleted");
     assert_eq!(rows("media_items").await, 2);
 
-    // Its commit is on its way still: whoever writes it again waits for that, and has what comes of it. SQLite's one
-    // writer has no such moment.
-    for is_kept in [true, false] {
-        if driver() == "sqlite" {
-            break;
-        }
-        let late = written::owner_key();
-        let its_file = stored_with_no_item(late, "late.pdf").await?.id;
-        let first = db::transaction(async |_| {
-            kept(late, "On its way").await?;
-            laravel::task::sleep(1.seconds()).await;
-            if !is_kept {
-                laravel::abort!(500, "it never arrived");
-            }
-
-            Ok(())
-        });
-        let again = async {
-            laravel::task::sleep(300.milliseconds()).await;
-
-            written::settled(late, its_file, &|| kept(late, "Written again").boxed(), &may_still).await
-        };
-        let (_, Settled::Kept(item)) = tokio::join!(first, again) else {
-            panic!("it is there, or nothing is in its way");
-        };
-        assert_eq!(item.title, if is_kept { "On its way" } else { "Written again" });
-    }
-
     // A database that can't be asked says nothing.
     let away = || async { Err(laravel::Error::msg("the database is away")) }.boxed();
     assert!(matches!(
@@ -219,6 +191,160 @@ async fn whether_an_item_is_kept_is_settled_by_writing_it_again() -> laravel::Re
     ));
 
     Ok(())
+}
+
+/// Its commit is on its way still: whoever writes it again waits for that, at the database, and has what comes of it. SQLite's
+/// one writer has no such moment.
+#[laravel::test]
+async fn an_item_whose_commit_is_on_its_way_is_waited_for() -> laravel::Result<()> {
+    if driver() == "sqlite" {
+        return Ok(());
+    }
+    let app = common::on_a_database_of_its_own("media_on_its_way").await?;
+    app.scope(async || {
+        let _disk = laravel::storage::fake("public")?;
+        for is_kept in [true, false] {
+            let late = written::owner_key();
+            let its_file = stored_with_no_item(late, "late.pdf").await?.id;
+            let first = db::transaction(async |_| {
+                kept(late, "On its way").await?;
+                laravel::task::sleep(1.seconds()).await;
+                if !is_kept {
+                    laravel::abort!(500, "it never arrived");
+                }
+
+                Ok(())
+            });
+            let again = async {
+                laravel::task::sleep(300.milliseconds()).await;
+
+                written::settled(late, its_file, &|| kept(late, "Written again").boxed(), &may_still).await
+            };
+            let (_, Settled::Kept(item)) = tokio::join!(first, again) else {
+                panic!("it is there, or nothing is in its way");
+            };
+            assert_eq!(item.title, if is_kept { "On its way" } else { "Written again" });
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The number of the connection this is asked on, and the words that end it from another one.
+async fn how_to_end_this_connection() -> laravel::Result<String> {
+    let postgres = driver() == "postgres";
+    let asked = if postgres {
+        "select pg_backend_pid()::bigint"
+    } else {
+        "select cast(connection_id() as signed)"
+    };
+    let number: Option<(i64,)> = db::default_connection()?.query(asked).select_one_as().await?;
+    let number = number.expect("a number").0;
+
+    Ok(if postgres {
+        format!("select pg_terminate_backend({number})")
+    } else {
+        format!("kill {number}")
+    })
+}
+
+/// The second answer can be lost as the first was. A file is taken back only where its item isn't there for sure.
+#[laravel::test]
+async fn an_item_whose_second_answer_is_lost_too_is_nobody_s_to_take_back() -> laravel::Result<()> {
+    if driver() == "sqlite" {
+        return Ok(());
+    }
+    let app = common::on_a_database_of_its_own("media_answers_lost").await?;
+    app.scope(async || {
+        let _disk = laravel::storage::fake("public")?;
+        let ours = written::owner_key();
+        let its_file = stored_with_no_item(ours, "ours.pdf").await?.id;
+        let (asks, mut asked) = tokio::sync::mpsc::channel::<String>(1);
+        let is_cut = Arc::new(tokio::sync::Notify::new());
+        let cuts = Arc::clone(&is_cut);
+        // It began before the change, so it is in no transaction.
+        let other = laravel::task::spawn(async move {
+            let words = asked.recv().await.expect("the words");
+            db::default_connection()?
+                .query(db::AssertSqlSafe(words))
+                .unprepared()
+                .await?;
+            cuts.notify_one();
+
+            Ok::<_, laravel::Error>(())
+        });
+        // The last thing before the end of the change: from here on only that end can fail.
+        let cut_off = || {
+            async {
+                asks.send(how_to_end_this_connection().await?)
+                    .await
+                    .expect("it listens");
+                is_cut.notified().await;
+
+                Ok(())
+            }
+            .boxed()
+        };
+        let settled = written::settled(ours, its_file, &|| kept(ours, "Written again").boxed(), &cut_off).await;
+        assert!(matches!(settled, Settled::NobodyKnows(_)), "{settled:?}");
+        other.await.expect("it ran")?;
+
+        Ok(())
+    })
+    .await
+}
+
+/// Its file's record stays for as long as the item is on its way: nobody takes that away in between.
+#[laravel::test]
+async fn the_record_of_a_file_is_held_until_its_item_is_kept() -> laravel::Result<()> {
+    if driver() == "sqlite" {
+        return Ok(());
+    }
+    let app = common::on_a_database_of_its_own("media_record_held").await?;
+    app.scope(async || {
+        let _disk = laravel::storage::fake("public")?;
+        let ours = written::owner_key();
+        let its_file = stored_with_no_item(ours, "ours.pdf").await?.id;
+        let takes_it = async move || {
+            let record = db::table("media").filter(db::col("id").eq(its_file));
+
+            record.lock_for_update().no_wait().value::<i64>("id").await
+        };
+        let (now, tries) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let (is_now, has_tried) = (Arc::clone(&now), Arc::clone(&tries));
+        // It began before the change, so it is in no transaction.
+        let other = laravel::task::spawn(async move {
+            is_now.notified().await;
+            let had = takes_it().await;
+            has_tried.notify_one();
+
+            had
+        });
+        let meanwhile = || {
+            async {
+                now.notify_one();
+                tries.notified().await;
+
+                Ok(())
+            }
+            .boxed()
+        };
+        let settled = written::settled(ours, its_file, &|| kept(ours, "Written again").boxed(), &meanwhile).await;
+        assert!(matches!(settled, Settled::Kept(_)), "{settled:?}");
+        let had = other
+            .await
+            .expect("it ran")
+            .map_err(|error| error.to_string().to_lowercase());
+        assert!(had.as_ref().is_err_and(|error| error.contains("lock")), "{had:?}");
+        assert_eq!(takes_it().await?, Some(its_file), "it is anybody's again");
+
+        Ok(())
+    })
+    .await
 }
 
 /// The removal of a file that an upload left in the store: a worker removes the one file it

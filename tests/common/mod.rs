@@ -278,15 +278,60 @@ pub fn bare() -> ApplicationBuilder {
 
 /// The same host, with the package's provider as the test set it up.
 pub fn host(media: otwdesign_media::MediaServiceProvider<Account>) -> ApplicationBuilder {
-    let (connection, url) = database();
+    host_on(&database().1, media).refresh_database()
+}
 
-    Application::configure()
+/// The same host on a database of its own of the server's, `name`, which nothing puts back afterwards. A test elsewhere has
+/// one connection, so what two changes do to each other at the database is seen here and nowhere else.
+pub async fn on_a_database_of_its_own(name: &str) -> laravel::Result<Application> {
+    let (connection, url) = database();
+    let there = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DB_CONNECTION", &connection)
         .with_env("DATABASE_URL", &url)
+        .create();
+    let made = there.scope(async || {
+        // What a test before left running there ends first: PostgreSQL drops no database that somebody is in.
+        let ends = format!("select pg_terminate_backend(pid) from pg_stat_activity where datname = '{name}'");
+        for sql in [
+            if connection == "postgres" {
+                ends
+            } else {
+                String::from("do 0")
+            },
+            format!("drop database if exists {name}"),
+            format!("create database {name}"),
+        ] {
+            laravel::db::default_connection()?
+                .query(laravel::db::AssertSqlSafe(sql))
+                .unprepared()
+                .await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    });
+    made.await?;
+    let (server, _) = url.rsplit_once('/').expect("the address names a database");
+    let app = host_on(
+        &format!("{server}/{name}"),
+        otwdesign_media::service_provider::<Account>(),
+    )
+    .create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_exit_code(0);
+    })
+    .await;
+
+    Ok(app)
+}
+
+fn host_on(url: &str, media: otwdesign_media::MediaServiceProvider<Account>) -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("DB_CONNECTION", database().0)
+        .with_env("DATABASE_URL", url)
         .with_env("QUEUE_CONNECTION", "sync")
         .with_migrations(migrations())
-        .refresh_database()
         .with_auth(|auth, _| {
             auth.session::<model::Users<Account>>();
         })

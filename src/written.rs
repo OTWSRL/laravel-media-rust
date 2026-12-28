@@ -210,6 +210,7 @@ fn is_this_uploads(found: &Media, asked: &Media) -> bool {
 }
 
 /// What became of an upload's item whose change ended with nobody knowing whether it is kept.
+#[derive(Debug)]
 pub(crate) enum Settled {
     /// It is there, since then or since now.
     Kept(Box<Item>),
