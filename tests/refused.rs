@@ -436,8 +436,8 @@ async fn a_picture_that_takes_more_memory_decoded_than_its_pixels_may_is_refused
     Ok(())
 }
 
-/// The same at the limit a site starts with, by the picture a reviewer sent: 6324 by 6324 of
-/// sixteen bits and four channels, which a worker of 256 MB was killed by. A header is all the
+/// The same at the limit a site starts with, by a picture of 6324 by 6324 with sixteen bits and four
+/// channels, which is more than a worker of 256 MB can hold. A header is all the
 /// door reads, so a header is all these files truly hold.
 #[laravel::test(app = queued)]
 async fn at_the_default_limit_forty_megapixels_of_sixteen_bits_are_refused_and_of_eight_taken(

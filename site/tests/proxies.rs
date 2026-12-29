@@ -47,8 +47,8 @@ fn said(output: &Output) -> String {
 static EVERY_EIGHTH: &str = include_str!("every-eighth.txt");
 static A_QUARTER: &str = include_str!("a-quarter.txt");
 
-/// The spellings a reviewer started the site with, one by one, and a few more: what stops it,
-/// with which reason, and what it starts with.
+/// Spellings to start the site with, one by one: what stops it, with which reason, and what it starts
+/// with.
 #[test]
 fn a_setting_wider_than_a_proxy_or_unreadable_stops_the_site_when_it_starts() {
     for (setting, why) in [
