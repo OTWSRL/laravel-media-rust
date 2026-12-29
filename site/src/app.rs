@@ -8,6 +8,7 @@ use laravel::{Application, model};
 use otwdesign_admin::RegistersAdmin;
 use otwdesign_admin::capability::{AUTHOR, CONTRIBUTOR, EDITOR};
 
+use crate::credits::CreditsServiceProvider;
 use crate::models::Account;
 use crate::notes::{self, Notes};
 
@@ -160,6 +161,8 @@ pub fn configure() -> ApplicationBuilder {
         .with_providers(|providers| {
             providers.add(otwdesign_admin::service_provider::<Account>());
             providers.add(otwdesign_media::service_provider::<Account>());
+            // Another package, with a box on the page of a file and a column in the library's table.
+            providers.add(CreditsServiceProvider);
             providers.add(SaysWhoIsBelieved);
         })
         .with_services(|app| {

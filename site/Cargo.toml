@@ -30,3 +30,6 @@ serde = { version = "1", features = ["derive"] }
 spatie-laravel-medialibrary = "=0.1.14"
 spatie-laravel-permission = "=0.1.7"
 tracing = "0.1"
+
+[dev-dependencies]
+serde_json = "1"

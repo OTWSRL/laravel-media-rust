@@ -1119,6 +1119,24 @@ README says how, under "A file of the library, in a form of your own".
   shown by its name and stays chosen: the storage may come back.
 - An id is never given to another file, on any of the four databases.
 
+## Boxes and columns of other packages
+
+A package of its own, or the application, may add a box to the page of a file and columns to the library's table: who
+made a picture and under which licence, say. The admin's README says how, under "Adding to another package's screens",
+and it needs nothing from this one:
+
+```rust
+app.admin().extend("media", Credits);
+```
+
+`site/src/credits.rs` in this repository is a whole one, with its table in `site/database/credits`.
+
+- **What is typed into a box** is stored in the change that saves the file's details, or neither is. An upload has no
+  form, so a new file has nothing stored for it until somebody saves its page.
+- **A file that is deleted** takes it along: on the library's screen, and where something deletes its media through
+  Spatie's library, `media-library:clear` included. When it can't be deleted, the file isn't either.
+- **The columns** are in the table. The tiles of the grid have none, and nothing is asked for them.
+
 ## Settings
 
 | Variable | Default | What it sets |

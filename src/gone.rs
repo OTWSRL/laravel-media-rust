@@ -13,9 +13,11 @@
 //! nothing of the kind: its item is not there as far as anyone knows, and the listener looks.
 
 use laravel::event::Event;
+use otwdesign_admin::Boxes;
 use spatie_medialibrary::{MediaEvent, ModelKey};
 
 use crate::item::Item;
+use crate::screen::SLUG;
 use crate::sizes::OWNER;
 
 /// The name Spatie's library gives the event it sends for a deleted media.
@@ -58,10 +60,28 @@ pub(crate) async fn the_item_goes_too(event: Event<MediaEvent>) -> laravel::Resu
     }
     // On the heap, for the same reason as in `by_the_library`: this runs deep inside Spatie's
     // own deletion. A media whose upload has not written its item yet removes nothing here.
-    let removed = Box::pin(Item::query().filter(Item::owner.eq(owner)).delete()).await?;
+    let removed = Box::pin(remove(owner)).await?;
     if removed > 0 {
         tracing::info!(media = %event.media.id, "Media: an item was removed with its media, which was not deleted on the library's screen");
     }
 
     Ok(())
+}
+
+/// Removes the item that owns the media known by `owner`, and has other packages delete what they keep for it. How many
+/// there were: one, or none.
+async fn remove(owner: i64) -> laravel::Result<u64> {
+    let its = || Item::query().filter(Item::owner.eq(owner));
+    // The item's key, which only they know it by.
+    let known_as: Vec<i64> = if Boxes::is_extended(SLUG).await? {
+        its().lock_for_update().pluck(Item::id).await?
+    } else {
+        Vec::new()
+    };
+    let removed = its().delete().await?;
+    if !known_as.is_empty() {
+        Boxes::gone(SLUG, known_as).await?;
+    }
+
+    Ok(removed)
 }

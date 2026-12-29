@@ -13,8 +13,8 @@ use laravel::model::{Model, create, update};
 use laravel::prelude::Request;
 use laravel::time::Timestamp;
 use otwdesign_admin::{
-    Action, AdminUser, Attachment, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, NotKnown, Notice,
-    Resource, Row, UploadPlace, Uploads, Values,
+    Action, AdminUser, Attachment, Boxes, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, NotKnown,
+    Notice, Resource, Row, UploadPlace, Uploads, Values,
 };
 use spatie_medialibrary::{Media, MediaLibrary, MediaRecord, ModelRef};
 
@@ -751,6 +751,12 @@ impl<U: AdminUser> Resource for Library<U> {
         true
     }
 
+    /// Yes: a save has the boxes of other packages kept in its own transaction, behind the file's row, and a deletion
+    /// has what those keep for it deleted with it.
+    fn extendable(&self) -> bool {
+        true
+    }
+
     fn uploads(&self) -> Option<Uploads> {
         Some(Uploads::new(self.largest).accept(kinds::endings()))
     }
@@ -1141,6 +1147,7 @@ impl<U: AdminUser> Resource for Library<U> {
             laravel::abort!(403);
         }
         let values = values.clone();
+        let boxes = Boxes::of(request);
         // Spatie's row for the file, by its key as the form read it: a save of a new title
         // holds that row, and a row is held by its key.
         let media = opened.media;
@@ -1148,7 +1155,7 @@ impl<U: AdminUser> Resource for Library<U> {
         let save = async move {
             let _turn = turn;
             let saved = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
-                save::<U>(id, media, &arrived, &values).await
+                save::<U>(id, media, &arrived, &values, &boxes).await
             })
             .await
             .and_then(|made| {
@@ -1351,6 +1358,7 @@ async fn save<U: AdminUser>(
     media: Option<i64>,
     arrived: &Actor,
     values: &Values,
+    boxes: &Boxes,
 ) -> laravel::Result<Option<i64>> {
     let held: Vec<Item> = Item::query()
         .filter(Item::id.eq(id))
@@ -1402,6 +1410,7 @@ async fn save<U: AdminUser>(
             library.save(&mut media).await?;
         }
     }
+    boxes.save(id).await?;
 
     Ok(Some(rights.me))
 }
@@ -1526,6 +1535,7 @@ async fn delete<U: AdminUser>(
         Ok::<(), laravel::Error>(())
     })
     .await?;
+    Boxes::gone(SLUG, &found).await?;
 
     Ok(Deleted {
         items: found,

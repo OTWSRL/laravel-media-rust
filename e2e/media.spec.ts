@@ -141,6 +141,39 @@ test('a picture is uploaded, resized, shown in the grid and the table, described
     expect(problems.filter((problem) => !problem.includes('422'))).toEqual([]);
 });
 
+test('the box another package has on a file\'s page is saved with it, and its column is in the table', async ({ page }) => {
+    const problems = problemsOf(page);
+    await signIn(page, 'editor@example.test');
+    await upload(page, [{ name: `Lake ${run}.png`, buffer: png(40, 30) }]);
+    await page.locator('.admin-uploads li').getByRole('link', { name: 'Edit' }).click();
+    await expect(page.getByRole('heading', { name: 'Edit File', level: 1 })).toBeVisible();
+
+    const credit = page.getByRole('group', { name: 'Credit', exact: true });
+    const update = page.getByRole('button', { name: 'Update File' });
+    await credit.getByLabel('Licence').selectOption('Creative Commons, with the name');
+    await page.getByLabel('Caption').fill('A lake');
+    await update.click();
+    await expect(credit.getByText('This licence asks for the name of whoever made it.')).toBeVisible();
+    // Nothing was saved, and what was typed is there still, in the box and beside it.
+    await expect(credit.getByLabel('Licence')).toHaveValue('cc-by');
+    await expect(page.getByLabel('Caption')).toHaveValue('A lake');
+    await credit.getByLabel('Made by').fill('Ann <i>of the lake</i>');
+    await update.click();
+    await expect(page.getByText('File updated.')).toBeVisible();
+    await page.reload();
+    await expect(credit.getByLabel('Made by')).toHaveValue('Ann <i>of the lake</i>');
+    await expect(page.getByLabel('Caption')).toHaveValue('A lake');
+
+    await page.goto(`/admin/media?mode=list&s=Lake+${run}`);
+    await expect(page.getByRole('columnheader', { name: 'Made by' })).toBeVisible();
+    await expect(page.getByRole('row', { name: new RegExp(`Lake ${run}`) })).toContainText('Ann <i>of the lake</i>');
+    await page.getByRole('link', { name: 'Grid view' }).click();
+    await expect(page.locator('.admin-grid .admin-tile')).toHaveCount(1);
+    await expect(page.getByText('Made by')).toHaveCount(0);
+
+    expect(problems.filter((problem) => !problem.includes('422'))).toEqual([]);
+});
+
 test('Add Media puts a picture of the library into a text, and an author\'s saved text keeps it and nothing more', async ({ page }) => {
     const problems = problemsOf(page);
     await signIn(page, 'author@example.test');

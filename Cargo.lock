@@ -3418,6 +3418,7 @@ dependencies = [
  "otwdesign-laravel-admin",
  "otwdesign-laravel-media",
  "serde",
+ "serde_json",
  "spatie-laravel-medialibrary",
  "spatie-laravel-permission",
  "tracing",
