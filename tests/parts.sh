@@ -4,9 +4,9 @@
 # The script can be run in parts, each by itself, and a step that none of them ran would be
 # missed without a word. This runs a copy of the script in an empty folder, where everything it
 # calls is a stand-in that writes down how it was called: once whole and once for each part. What
-# the parts ran together has to be what the whole ran, and each has to ask for the servers that
-# its job in .github/workflows/ci.yml starts, for every one of them and for no other. Then a step is left without a
-# part, and another is added that says none: both have to stop the script before it has run anything.
+# the parts ran together has to be what the whole ran, and none of the tests may be in two of them. Each part
+# has to ask for the servers that its job in .github/workflows/ci.yml starts, for every one of them and for no other. Then a
+# step is left without a part, and another is added that says none: both have to stop the script before it has run anything.
 set -eu
 unset CDPATH E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")/.."
@@ -78,7 +78,7 @@ fail() {
 parts=$(sed -n "s/^PARTS='\(.*\)'$/\1/p" test-all.sh)
 [ -n "$parts" ] || { : >"$work/said"; fail "test-all.sh names no parts"; }
 # The jobs on GitHub are the parts, each with the servers it starts.
-jobs=$(sed -n 's/^ *- { part: \([a-z0-9]*\), servers: .*$/\1/p' .github/workflows/ci.yml | tr '\n' ' ')
+jobs=$(sed -n 's/^ *- { part: \([a-z0-9-]*\), servers: .*$/\1/p' .github/workflows/ci.yml | tr '\n' ' ')
 [ "${jobs% }" = "$parts" ] || { : >"$work/said"; fail "the jobs of .github/workflows/ci.yml ($jobs) aren't the parts of test-all.sh ($parts)"; }
 starts() { sed -n "s/^ *- { part: $1, servers: '*\([a-z0-9 ]*\)'* }$/\1/p" .github/workflows/ci.yml; }
 lines() { printf '%s\n' "$@" | sort -u; }
@@ -105,11 +105,27 @@ for part in $parts; do
         sort -u "$work/$what" >"$work/this"
         ! cmp -s "$work/this" "$work/whole.$what" || fail "the part $part is the whole script"
         cat "$work/this" >>"$work/together.$what"
+        cp "$work/this" "$work/$part.$what"
     done
 done
 for what in steps ran; do
     sort -u "$work/together.$what" >"$work/this"
     if ! diff "$work/whole.$what" "$work/this" >"$work/said"; then fail "the parts together ran something else than the whole script (<) did"; fi
+done
+# What every part needs is run in each. A test is run in one.
+grep -E '^(cargo|npx playwright|python3|(depth|places|slow|stops|waits)\.sh) ' "$work/together.ran" | sort | uniq -d >"$work/said"
+[ ! -s "$work/said" ] || fail "more than one part ran these"
+# The name before the hyphen stands for all the parts that begin with it.
+# shellcheck disable=SC2086 # Each part is a line of its own.
+for group in $(printf '%s\n' $parts | sed -n 's/-.*//p' | sort -u); do
+    UP="$(for part in $(printf '%s\n' $parts | grep "^$group-"); do starts "$part"; done | sort -u | tr '\n' ' ') minio"
+    run --part "$group"
+    [ "$status" -eq 0 ] || fail "the part $group ended with $status"
+    for what in steps ran; do
+        sort -u "$work/$group"-*."$what" >"$work/its.$what"
+        sort -u "$work/$what" >"$work/this"
+        if ! diff "$work/its.$what" "$work/this" >"$work/said"; then fail "the part $group ran something else than its own parts (<) did"; fi
+    done
 done
 
 UP=$all

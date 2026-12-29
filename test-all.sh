@@ -10,8 +10,9 @@
 # ./test-all.sh --part <part> runs one of the parts the whole is in, for where a run may take only so
 # long: rust, postgres, mysql, mariadb and copies. The three in the middle are everything that runs on that server,
 # copies is the browser tests and the two copies, and rust is what else there is. It is the whole only when every one has
-# passed on one commit, which is what the last line of each names. `parts_of` below says which step is in which, and
-# `servers_of` which servers a part asks for. On GitHub each is a job of its own.
+# passed on one commit, which is what the last line of each names. The two of copies run by names of their own as well:
+# copies-browsers, and copies-stack, which builds the image. `parts_of` below says which step is in which, and
+# `servers_of` which servers a part asks for. On GitHub each of the smallest is a job of its own.
 #
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
 # the library in a real bucket (on SQLite the library keeps no file in a bucket, and the tests
@@ -61,8 +62,9 @@ unset MEDIA_TEST_DATABASE_URL MEDIA_TEST_STORE_KEY MEDIA_TEST_STORE_SECRET MEDIA
 unset MEDIA_TEST_STORE_ADDRESS
 unset MEDIA_TEST_MB3_DATABASE_URL MEDIA_TEST_MB3_REQUIRED
 cd "$(dirname "$0")"
-# Each of them is run with --part, and together they are the whole.
-PARTS='rust postgres mysql mariadb copies'
+# Each of them is run with --part, and together they are the whole. What stands before the hyphen is a part as well:
+# all of those that begin with it.
+PARTS='rust postgres mysql mariadb copies-browsers copies-stack'
 usage() {
     echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
     exit 2
@@ -75,7 +77,7 @@ case "${1:-}" in
     --part)
         [ "$#" -eq 2 ] || usage
         for known in $PARTS; do
-            if [ "$2" = "$known" ]; then part=$2; fi
+            case "$known" in "$2" | "$2"-*) part=$2 ;; esac
         done
         [ -n "$part" ] || usage
         ;;
@@ -109,11 +111,11 @@ parts_of() {
             "A store that is slow, on "* | \
             "Copies that are told to stop, on "* | \
             "How deep a deletion goes, on "*) echo rust ;;
-        "Browser tests of the library's screens, on SQLite with files in a folder" | \
-            "The two-copy stack: nothing of an earlier run in its way" | \
+        "Browser tests of the library's screens, on SQLite with files in a folder") echo copies-browsers ;;
+        "The two-copy stack: nothing of an earlier run in its way" | \
             "The image" | \
             "The stack: the tables, the roles, the accounts, two web copies, a worker, the load balancer" | \
-            "Two copies and a worker as one") echo copies ;;
+            "Two copies and a worker as one") echo copies-stack ;;
     esac
 }
 # The servers of tests/databases.yml that a part asks for, beside the store, which every one of them uses. The whole asks
@@ -122,7 +124,8 @@ servers_of() {
     case "$1" in
         rust) echo mariadb106 ;;
         postgres | mysql | mariadb) echo "$1" ;;
-        copies) echo postgres ;;
+        copies | copies-stack) echo postgres ;;
+        copies-browsers) ;;
         '') echo "postgres mysql mariadb mariadb106" ;;
     esac
 }
@@ -137,7 +140,7 @@ step() {
     in_a_part "$1"
     now=
     for its in $(parts_of "$1"); do
-        if [ "${part:-$its}" = "$its" ]; then now=1; fi
+        case "$its" in "${part:-$its}" | "$part"-*) now=1 ;; esac
     done
     if [ -n "$now" ]; then printf '\n== %s\n' "$1"; fi
 }

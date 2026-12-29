@@ -71,7 +71,8 @@ jobs:
           - { part: postgres, servers: postgres }
           - { part: mysql, servers: mysql }
           - { part: mariadb, servers: mariadb }
-          - { part: copies, servers: postgres }
+          - { part: copies-browsers, servers: '' }
+          - { part: copies-stack, servers: postgres }
     defaults:
       run:
         working-directory: laravel-media-rust
@@ -106,13 +107,13 @@ jobs:
           shared-key: parts
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 'rust' }}
       - name: Browsers
-        if: matrix.part == 'copies'
+        if: matrix.part == 'copies-browsers'
         run: |
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
-      # The script asks for the servers running and healthy, and starts none itself.
+      # The script asks for the servers running and healthy, and starts none itself. The store it asks for in every part.
       - name: Servers
-        run: ./tests/servers.sh up ${{ matrix.servers }}
+        run: ./tests/servers.sh up ${{ matrix.servers || 'minio' }}
       - run: ./test-all.sh --part ${{ matrix.part }}
       - name: What is left of the disk
         if: always()
