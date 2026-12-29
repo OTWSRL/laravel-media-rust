@@ -62,6 +62,9 @@ unset MEDIA_TEST_DATABASE_URL MEDIA_TEST_STORE_KEY MEDIA_TEST_STORE_SECRET MEDIA
 unset MEDIA_TEST_STORE_ADDRESS
 unset MEDIA_TEST_MB3_DATABASE_URL MEDIA_TEST_MB3_REQUIRED
 cd "$(dirname "$0")"
+# Every script is read to its end before anything runs. On a Mac, sh ends with 0 when a mistake in the writing stops a
+# script that has set a trap, and that would look like a run that passed.
+for script in test-all.sh tests/*.sh; do sh -n "$script"; done
 # Each of them is run with --part, and together they are the whole. What stands before the hyphen is a part as well:
 # all of those that begin with it.
 PARTS='rust postgres mysql mariadb copies-browsers copies-stack'
