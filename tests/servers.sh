@@ -2,8 +2,9 @@
 # Starts, or removes, what the tests run on besides SQLite and a folder: PostgreSQL, MySQL,
 # MariaDB and MinIO, the Compose project `media-tests` of tests/databases.yml.
 #
-#   ./tests/servers.sh up      start them and make the store's two buckets
-#   ./tests/servers.sh down    remove them, with everything they hold
+#   ./tests/servers.sh up               start them and make the store's two buckets
+#   ./tests/servers.sh up <server>...   start those alone, by their names in the file, and the store
+#   ./tests/servers.sh down             remove them, with everything they hold
 #
 # `./test-all.sh` uses them and never starts or removes them: that is this script's, run by a
 # person. `up` starts only where nothing of the project exists, and `down` removes the
@@ -33,7 +34,8 @@ case "${1:-}" in
         MEDIA_TESTS_STORE_KEY="tests$(random 6)"
         MEDIA_TESTS_STORE_SECRET=$(random 20)
         export MEDIA_TESTS_STORE_KEY MEDIA_TESTS_STORE_SECRET
-        compose up -d --wait
+        shift
+        if [ $# -gt 0 ]; then compose up -d --wait minio "$@"; else compose up -d --wait; fi
         # Two buckets whose files anyone may read by their address and nobody may list: what a
         # public bucket of a site's uploads is. One for the Rust tests, one for the two copies.
         # The store's own tool is told the key through its environment, inside the container.
@@ -45,7 +47,7 @@ case "${1:-}" in
                 mc anonymous set-json /tmp/read-by-address.json "store/$1" >/dev/null
             ' sh "$bucket"
         done
-        echo "PostgreSQL 54961, MySQL 33961, MariaDB 33962 and 33963 (10.6) and MinIO 9961 are up, on 127.0.0.1."
+        echo "Up, on 127.0.0.1: ${*:-PostgreSQL 54961, MySQL 33961, MariaDB 33962 and 33963 (10.6)}${1:+,} and MinIO 9961."
         ;;
     down)
         # The file asks for the two values even to remove what it describes.
@@ -60,7 +62,7 @@ case "${1:-}" in
         echo "Nothing of \`$PROJECT\` is left."
         ;;
     *)
-        echo "usage: ./tests/servers.sh up|down" >&2
+        echo "usage: ./tests/servers.sh up [server...]|down" >&2
         exit 2
         ;;
 esac

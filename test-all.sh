@@ -7,6 +7,12 @@
 # with files in a folder, and the crate as it is packed.
 # It is the check before a push; the whole script is the check before a release.
 #
+# ./test-all.sh --part <part> runs one of the parts the whole is in, for where a run may take only so
+# long: rust, postgres, mysql, mariadb and copies. The three in the middle are everything that runs on that server,
+# copies is the browser tests and the two copies, and rust is what else there is. It is the whole only when every one has
+# passed on one commit, which is what the last line of each names. `parts_of` below says which step is in which, and
+# `servers_of` which servers a part asks for. On GitHub each is a job of its own.
+#
 # The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
 # the library in a real bucket (on SQLite the library keeps no file in a bucket, and the tests
 # of that run in their place) and on MariaDB 10.6, the oldest the framework runs on, the test of
@@ -55,14 +61,25 @@ unset MEDIA_TEST_DATABASE_URL MEDIA_TEST_STORE_KEY MEDIA_TEST_STORE_SECRET MEDIA
 unset MEDIA_TEST_STORE_ADDRESS
 unset MEDIA_TEST_MB3_DATABASE_URL MEDIA_TEST_MB3_REQUIRED
 cd "$(dirname "$0")"
+# Each of them is run with --part, and together they are the whole.
+PARTS='rust postgres mysql mariadb copies'
+usage() {
+    echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
+    exit 2
+}
 quick=
+part=
 case "${1:-}" in
     '') ;;
     --quick) quick=1 ;;
-    *)
-        echo "usage: ./test-all.sh [--quick]" >&2
-        exit 2
+    --part)
+        [ "$#" -eq 2 ] || usage
+        for known in $PARTS; do
+            if [ "$2" = "$known" ]; then part=$2; fi
+        done
+        [ -n "$part" ] || usage
         ;;
+    *) usage ;;
 esac
 
 PROJECT=media-tests
@@ -72,7 +89,66 @@ image=
 # The lock of a whole run: `lock` and `unlock`, and where the lock is. tests/locked.sh tests them.
 . ./tests/lock.sh
 
-step() { printf '\n== %s\n' "$1"; }
+# The parts a step is run in, by its name. A step that isn't here would be missed by every part, so
+# it stops the script, whichever way it is run: tests/parts.sh.
+parts_of() {
+    case "$1" in
+        "The lock file holds one version of the framework" | \
+            "The start script takes a server's name and no address, and runs the binary cargo built" | \
+            "The servers: PostgreSQL, MySQL, MariaDB and MinIO") echo "$PARTS" ;;
+        "Rust tests on postgres" | *", on postgres") echo postgres ;;
+        "Rust tests on mysql" | *", on mysql") echo mysql ;;
+        "Rust tests on mariadb" | *", on mariadb") echo mariadb ;;
+        # On SQLite, and on the server that has no part of its own.
+        "The admin's README and the example proxy say the same" | \
+            "Rust: format, lint" | \
+            "Rust tests on "* | \
+            "The crate as it is packed" | \
+            "Changes that wait, on "* | \
+            "The places an administrator chooses, on "* | \
+            "A store that is slow, on "* | \
+            "Copies that are told to stop, on "* | \
+            "How deep a deletion goes, on "*) echo rust ;;
+        "Browser tests of the library's screens, on SQLite with files in a folder" | \
+            "The two-copy stack: nothing of an earlier run in its way" | \
+            "The image" | \
+            "The stack: the tables, the roles, the accounts, two web copies, a worker, the load balancer" | \
+            "Two copies and a worker as one") echo copies ;;
+    esac
+}
+# The servers of tests/databases.yml that a part asks for, beside the store, which every one of them uses. The whole asks
+# for all of them.
+servers_of() {
+    case "$1" in
+        rust) echo mariadb106 ;;
+        postgres | mysql | mariadb) echo "$1" ;;
+        copies) echo postgres ;;
+        '') echo "postgres mysql mariadb mariadb106" ;;
+    esac
+}
+in_a_part() {
+    if [ -z "$(parts_of "$1")" ]; then
+        echo "The step \"$1\" is in no part, so ./test-all.sh --part would never run it. Say in parts_of, in test-all.sh, which part runs it." >&2
+        exit 1
+    fi
+}
+# Begins a step. What it runs stands behind `here`, which says whether the step is run this time.
+step() {
+    in_a_part "$1"
+    now=
+    for its in $(parts_of "$1"); do
+        if [ "${part:-$its}" = "$its" ]; then now=1; fi
+    done
+    if [ -n "$now" ]; then printf '\n== %s\n' "$1"; fi
+}
+here() { [ -n "$now" ]; }
+
+# Asked of every step before the first, and not of the last one after most of an hour.
+sed -n 's/^ *step "\(.*\)"$/\1/p' test-all.sh | while IFS= read -r name; do in_a_part "$name"; done
+
+# What is tested, for a part's word: the commit it began on.
+commit=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+if [ -n "$(git status --porcelain 2>/dev/null)" ]; then commit="$commit and what isn't committed"; fi
 
 postgres() { docker exec media-tests-postgres-1 psql -U postgres "$@"; }
 mysql() { docker exec media-tests-mysql-1 mysql -uroot "$@"; }
@@ -122,20 +198,26 @@ case "$said" in
 esac
 ./tests/built.sh
 ./tests/locked.sh
+./tests/parts.sh
 
 step "The admin's README and the example proxy say the same"
 # The admin's README teaches an nginx block and names tests/stack/nginx.conf as where its lines
 # are run and attacked. The check is tried on changed copies first, then on the two files.
-./tests/proxied.sh
-./tests/proxy.sh
+if here; then
+    ./tests/proxied.sh
+    ./tests/proxy.sh
+fi
 
 step "Rust: format, lint"
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
+if here; then
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+fi
 
 # The crate as it would be published.
 packed_crate() {
     step "The crate as it is packed"
+    here || return 0
     # `--offline`: the list needs nothing from a registry, and asking one would tell it this
     # crate's name and its admin's version before either is published.
     packed=$(cargo package --list --allow-dirty --offline)
@@ -173,11 +255,12 @@ if ! docker info >/dev/null 2>&1; then
     echo "Docker isn't running, and the rest needs it. Start Docker and run this again." >&2
     exit 1
 fi
-for server in postgres mysql mariadb mariadb106 minio; do
+servers=$(servers_of "$part")
+for server in $servers minio; do
     state=$(docker inspect --format '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "media-tests-$server-1" 2>/dev/null || true)
     if [ "$state" != "running healthy" ]; then
         echo "The test server media-tests-$server-1 isn't running and healthy (it is: ${state:-not there})." >&2
-        echo "Start the five with:  ./tests/servers.sh up" >&2
+        echo "Start them with:  ./tests/servers.sh up${part:+ $servers}" >&2
         echo "and remove them when you are done with:  ./tests/servers.sh down" >&2
         exit 1
     fi
@@ -185,8 +268,17 @@ done
 # The tests reach the servers by their ports, and this script by their containers' names. Where
 # the two don't meet, the tests would run on whatever else listens there: each container is
 # asked where it listens.
-for server in "postgres 5432 54961" "mysql 3306 33961" "mariadb 3306 33962" "mariadb106 3306 33963" "minio 9000 9961"; do
-    set -- $server
+ports_of() {
+    case "$1" in
+        postgres) echo "5432 54961" ;;
+        mysql) echo "3306 33961" ;;
+        mariadb) echo "3306 33962" ;;
+        mariadb106) echo "3306 33963" ;;
+        minio) echo "9000 9961" ;;
+    esac
+}
+for server in $servers minio; do
+    set -- "$server" $(ports_of "$server")
     listens=$(docker port "media-tests-$1-1" "$2" 2>/dev/null || true)
     if [ "$listens" != "127.0.0.1:$3" ]; then
         echo "media-tests-$1-1 listens on '$listens' and not on 127.0.0.1:$3: it wasn't made from tests/databases.yml." >&2
@@ -215,13 +307,12 @@ drop() {
     esac
 }
 drop_copies() {
-    for copy in $(postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'media\_tests\_%'" 2>/dev/null); do
-        drop postgres "$copy"
-    done
-    for server in mysql mariadb mariadb106; do
-        for copy in $("$server" -N -B -e "SHOW DATABASES LIKE 'media\_tests\_%'" 2>/dev/null); do
-            drop "$server" "$copy"
-        done
+    for server in $servers; do
+        case "$server" in
+            postgres) copies=$(postgres -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'media\_tests\_%'" 2>/dev/null || true) ;;
+            *) copies=$("$server" -N -B -e "SHOW DATABASES LIKE 'media\_tests\_%'" 2>/dev/null || true) ;;
+        esac
+        for copy in $copies; do drop "$server" "$copy"; done
     done
 }
 # Removes what this run made: its databases, its folders of the buckets, its containers and its image.
@@ -261,11 +352,9 @@ tidy_up() {
     fi
     if [ -n "$made_databases" ]; then
         drop_copies
-        for server in postgres mysql mariadb mariadb106; do
-            drop "$server" media_tests
-            drop "$server" media_waits
+        for server in $servers; do
+            for database in media_tests media_waits media_stack; do drop "$server" "$database"; done
         done
-        drop postgres media_stack
     fi
     exit "$status"
 }
@@ -276,25 +365,25 @@ trap 'exit 130' INT TERM
 lock
 made_databases=yes
 drop_copies
-for server in postgres mysql mariadb mariadb106; do
-    drop "$server" media_tests
-    drop "$server" media_waits
+for server in $servers; do
+    for database in media_tests media_waits media_stack; do
+        drop "$server" "$database"
+        case "$server" in
+            postgres) postgres -qc "CREATE DATABASE $database" ;;
+            *) "$server" -e "CREATE DATABASE $database" ;;
+        esac
+    done
 done
-drop postgres media_stack
-postgres -qc "CREATE DATABASE media_tests" -c "CREATE DATABASE media_stack" -c "CREATE DATABASE media_waits"
-# One text for each client: of several `-e`, the MySQL client makes one statement, which is none.
-mysql -e "CREATE DATABASE media_tests; CREATE DATABASE media_waits"
-mariadb -e "CREATE DATABASE media_tests; CREATE DATABASE media_waits"
-mariadb106 -e "CREATE DATABASE media_tests"
 # Databases created with a character set of three bytes a character, for tests/characters.rs.
 # The framework gives each running test a numbered copy of the database it is told, and would
 # make a missing copy with the server's own set, which keeps every character: so the copies
 # two tests at once can ask for are made here, as such a site's database was made.
-for number in 1 2 3 4; do
-    for copy in "media_tests_mb3_unit_$number" "media_tests_mb3_table_unit_$number" "media_tests_mb3_spaties_unit_$number"; do
-        mysql -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
-        mariadb -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
-        mariadb106 -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
+for server in $servers; do
+    [ "$server" != postgres ] || continue
+    for number in 1 2 3 4; do
+        for copy in "media_tests_mb3_unit_$number" "media_tests_mb3_table_unit_$number" "media_tests_mb3_spaties_unit_$number"; do
+            "$server" -e "CREATE DATABASE \`$copy\` CHARACTER SET utf8mb3"
+        done
     done
 done
 
@@ -311,10 +400,11 @@ export MEDIA_TEST_STORE_KEY MEDIA_TEST_STORE_SECRET MEDIA_TEST_STORE_REQUIRED
 # there and do nothing, and tests/sqlite.rs asks the store what a site that was moved to SQLite
 # with a bucket chosen still does with the files that lie in it.
 step "Rust tests on SQLite, with the library in a folder and the store for what a moved site left in a bucket"
-cargo test --workspace --locked
+if here; then cargo test --workspace --locked; fi
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
 while IFS='|' read -r name url <&3; do
     step "Rust tests on $name"
+    here || continue
     case "$name" in
         # With the second variable set, a test of the three-byte databases that finds none fails.
         mysql | mariadb | "MariaDB 10.6")
@@ -333,7 +423,7 @@ packed_crate
 # of those runs in one transaction on one connection.
 for server in postgres mysql mariadb; do
     step "Changes that wait, on $server"
-    ./tests/waits/waits.sh "$server"
+    if here; then ./tests/waits/waits.sh "$server"; fi
 done
 
 # Two administrators at the places at once, and a change of the places whose sender loses the
@@ -341,7 +431,7 @@ done
 # store named as a service of the operator's own.
 for server in postgres mysql mariadb; do
     step "The places an administrator chooses, on $server"
-    ./tests/waits/places.sh "$server"
+    if here; then ./tests/waits/places.sh "$server"; fi
 done
 
 # A store that takes seconds to take a file: what everyone else gets meanwhile, and what becomes
@@ -351,7 +441,7 @@ done
 # becomes of an upload whose sender is changed while it waits for the database's one writer.
 for server in sqlite postgres mysql mariadb; do
     step "A store that is slow, on $server"
-    ./tests/waits/slow.sh "$server"
+    if here; then ./tests/waits/slow.sh "$server"; fi
 done
 
 # A copy that a deployment tells to stop: what it leaves of an upload, a deletion, a change of the
@@ -360,94 +450,106 @@ done
 # are in a folder, and the store is there for the connection test of a bucket saved before.
 for server in sqlite postgres mysql mariadb; do
     step "Copies that are told to stop, on $server"
-    ./tests/waits/stops.sh "$server"
+    if here; then ./tests/waits/stops.sh "$server"; fi
 done
 
 # The largest deletions there are, against the site as cargo builds it for development, where a
 # long chain of calls takes the most stack: with the stack a thread usually has, and with three quarters.
 for server in sqlite postgres mysql mariadb; do
     step "How deep a deletion goes, on $server"
-    ./tests/waits/depth.sh "$server"
+    if here; then ./tests/waits/depth.sh "$server"; fi
 done
 
-step "Browser tests of the library's screens, on SQLite with files in a folder"
-# The stack below serves on the same port, so this comes first and ends before it starts.
-if lsof -nP -iTCP:8961 -sTCP:LISTEN >/dev/null 2>&1; then
-    echo "Something is listening on port 8961, and it isn't this script's application." >&2
-    exit 1
-fi
-npm ci --no-audit --no-fund
-npx tsc --noEmit -p .
-npx playwright test
-
-step "The two-copy stack: nothing of an earlier run in its way"
-theirs=$(docker ps -aq --filter "label=media-tests.run")
-if [ -n "$theirs" ]; then
-    echo "Containers of an earlier two-copy run are still here:" >&2
-    docker ps -a --filter "label=media-tests.run" --format '  {{.Names}} ({{.Status}})' >&2
-    echo "Look at them, remove them, and run this again." >&2
-    exit 1
-fi
-for port in $PORT 8971 8972; do
-    if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1; then
-        echo "Something is already listening on port $port, which the two-copy test uses. Stop it and run this again." >&2
+browsers() {
+    step "Browser tests of the library's screens, on SQLite with files in a folder"
+    here || return 0
+    # The stack below serves on the same port, so this comes first and ends before it starts.
+    if lsof -nP -iTCP:8961 -sTCP:LISTEN >/dev/null 2>&1; then
+        echo "Something is listening on port 8961, and it isn't this script's application." >&2
         exit 1
     fi
-done
-# The stack gives its load balancer one fixed address on the servers' network, and tells its
-# copies to believe that address alone. So the network has to be the one tests/databases.yml names.
-subnet=$(docker network inspect media-tests_default --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
-if [ "$subnet" != "172.31.96.0/24" ]; then
-    echo "The servers' network has the addresses '$subnet', and tests/databases.yml names 172.31.96.0/24." >&2
-    echo "The servers were started from an earlier file: ./tests/servers.sh down, then ./tests/servers.sh up." >&2
-    exit 1
-fi
+    npm ci --no-audit --no-fund
+    npx tsc --noEmit -p .
+    npx playwright test
+}
+browsers
 
 random() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
-run="run$(random 8)"
-image="media-tests-site:$run"
-
-step "The image"
-# Built from the folder that holds this repository and the admin's beside it.
-if [ -n "${CARGO_BUILD_JOBS:-}" ]; then
-    docker build --load --label "media-tests.run=$run" --build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
-        -f tests/stack/Dockerfile -t "$image" ..
-else
-    docker build --load --label "media-tests.run=$run" -f tests/stack/Dockerfile -t "$image" ..
-fi
-
-STACK_PASSWORD=$(random 16)
-APP_KEY="base64:$(head -c 32 /dev/urandom | base64)"
-MEDIA_STACK_IMAGE="$image"
-MEDIA_STACK_RUN="$run"
-export STACK_PASSWORD APP_KEY MEDIA_STACK_IMAGE MEDIA_STACK_RUN
-# The servers' containers are of the same project and no part of this file: they are left as
-# they are, and Compose is told not to speak of them.
-export COMPOSE_IGNORE_ORPHANS=1
 # The example a site may copy, then what is the test's alone.
 compose() {
     docker compose --env-file /dev/null -p "$PROJECT" -f tests/stack/compose.yml -f tests/stack/compose.test.yml "$@"
 }
-
-step "The stack: the tables, the roles, the accounts, two web copies, a worker, the load balancer"
-compose up -d --no-build migrate install seed web worker proxy
-tries=0
-until curl -s -o /dev/null -f "http://127.0.0.1:$PORT/up"; do
-    tries=$((tries + 1))
-    if [ "$tries" -gt 120 ]; then
-        echo "The stack didn't answer on port $PORT." >&2
-        compose logs --tail 40 migrate install seed web worker proxy >&2 || true
+two_copies() {
+    step "The two-copy stack: nothing of an earlier run in its way"
+    here || return 0
+    theirs=$(docker ps -aq --filter "label=media-tests.run")
+    if [ -n "$theirs" ]; then
+        echo "Containers of an earlier two-copy run are still here:" >&2
+        docker ps -a --filter "label=media-tests.run" --format '  {{.Names}} ({{.Status}})' >&2
+        echo "Look at them, remove them, and run this again." >&2
         exit 1
     fi
-    sleep 1
-done
+    for port in $PORT 8971 8972; do
+        if lsof -nP -iTCP:$port -sTCP:LISTEN >/dev/null 2>&1; then
+            echo "Something is already listening on port $port, which the two-copy test uses. Stop it and run this again." >&2
+            exit 1
+        fi
+    done
+    # The stack gives its load balancer one fixed address on the servers' network, and tells its
+    # copies to believe that address alone. So the network has to be the one tests/databases.yml names.
+    subnet=$(docker network inspect media-tests_default --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null || true)
+    if [ "$subnet" != "172.31.96.0/24" ]; then
+        echo "The servers' network has the addresses '$subnet', and tests/databases.yml names 172.31.96.0/24." >&2
+        echo "The servers were started from an earlier file: ./tests/servers.sh down, then ./tests/servers.sh up." >&2
+        exit 1
+    fi
 
-step "Two copies and a worker as one"
-status=0
-python3 tests/stack/stack.py || status=$?
-if [ "$status" -ne 0 ]; then
-    compose logs --tail 60 web worker >&2 || true
-    exit "$status"
+    run="run$(random 8)"
+    image="media-tests-site:$run"
+
+    step "The image"
+    # Built from the folder that holds this repository and the admin's beside it.
+    if [ -n "${CARGO_BUILD_JOBS:-}" ]; then
+        docker build --load --label "media-tests.run=$run" --build-arg "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" \
+            -f tests/stack/Dockerfile -t "$image" ..
+    else
+        docker build --load --label "media-tests.run=$run" -f tests/stack/Dockerfile -t "$image" ..
+    fi
+
+    STACK_PASSWORD=$(random 16)
+    APP_KEY="base64:$(head -c 32 /dev/urandom | base64)"
+    MEDIA_STACK_IMAGE="$image"
+    MEDIA_STACK_RUN="$run"
+    export STACK_PASSWORD APP_KEY MEDIA_STACK_IMAGE MEDIA_STACK_RUN
+    # The servers' containers are of the same project and no part of this file: they are left as
+    # they are, and Compose is told not to speak of them.
+    export COMPOSE_IGNORE_ORPHANS=1
+
+    step "The stack: the tables, the roles, the accounts, two web copies, a worker, the load balancer"
+    compose up -d --no-build migrate install seed web worker proxy
+    tries=0
+    until curl -s -o /dev/null -f "http://127.0.0.1:$PORT/up"; do
+        tries=$((tries + 1))
+        if [ "$tries" -gt 120 ]; then
+            echo "The stack didn't answer on port $PORT." >&2
+            compose logs --tail 40 migrate install seed web worker proxy >&2 || true
+            exit 1
+        fi
+        sleep 1
+    done
+
+    step "Two copies and a worker as one"
+    status=0
+    python3 tests/stack/stack.py || status=$?
+    if [ "$status" -ne 0 ]; then
+        compose logs --tail 60 web worker >&2 || true
+        exit "$status"
+    fi
+}
+two_copies
+
+if [ -n "$part" ]; then
+    printf '\nPart %s of test-all.sh passed, on commit %s.\n' "$part" "$commit"
+else
+    printf '\nAll checks passed.\n'
 fi
-
-printf '\nAll checks passed.\n'
