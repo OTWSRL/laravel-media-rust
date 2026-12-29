@@ -574,9 +574,9 @@ library starts `magick`, and this package can't bound what that program takes. G
 ImageMagick's own limits: `MAGICK_MEMORY_LIMIT`, `MAGICK_DISK_LIMIT` (its temporary files, in the worker's `/tmp`)
 and `MAGICK_TIME_LIMIT`.
 
-ImageMagick writes its work into the worker's temporary folder, and for a GIF that is far more than the file. In
-the review of this package, with ImageMagick 7.1.1 on the example's stack, the largest GIFs the door takes at the
-default limit (one frame of 6324 × 6324, 27 kB; ten frames of 2000 × 2000, 38 kB) took 0.3 and 0.85 GB there.
+ImageMagick writes its work into the worker's temporary folder, and for a GIF that is far more than the file.
+Measured with ImageMagick 7.1.1 on the example's stack, the largest GIFs the door takes at the default limit (one
+frame of 6324 × 6324, 27 kB; ten frames of 2000 × 2000, 38 kB) took 0.3 and 0.85 GB there.
 **The example's `/tmp` of 96 MB is sized for uploads, without ImageMagick**: on it such a GIF gets no sizes and
 leaves three failed jobs. A worker that runs ImageMagick needs a temporary folder on a disk, of a gigabyte or
 more, and `MAGICK_DISK_LIMIT` set below its size.
