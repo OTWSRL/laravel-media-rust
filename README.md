@@ -144,8 +144,9 @@ As in WordPress:
   and deletes only what they uploaded: someone else's row has no way into its screen, and the screen, the save and
   the deletion each refuse.
 - The two capabilities over other people's files open nothing without `upload_files`.
-- Deleting several files at once looks at every ticked file before it deletes the first: one that isn't the person's
-  to delete refuses the whole action, and nothing is changed.
+- A file has a box in the list only for whoever may delete it, so "Select all" chooses nothing that is refused. And
+  deleting several files at once looks at every ticked file before it deletes the first: one that isn't the person's to
+  delete refuses the whole action, and nothing is changed.
 
 **A change asks who is asking again, as late as it can.** A request carries what was true when it arrived, and a
 change takes time: it may wait for a row someone else holds, or for its turn, and an upload's file takes as long

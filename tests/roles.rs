@@ -153,6 +153,59 @@ async fn the_library_is_for_whoever_may_upload_and_for_nobody_else(app: Applicat
     Ok(())
 }
 
+/// Editing other people's files and deleting them are two capabilities. A row has a link where its file may be edited and a
+/// box where it may be deleted, in the grid, in the table and in the dialog that chooses a file.
+#[laravel::test(app = create)]
+async fn a_file_has_a_box_for_whoever_may_delete_it_and_a_link_for_whoever_may_edit_it(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Abe", "author").await?;
+    let abes = enter(&app, "Abe").await;
+    let theirs = uploaded(&app, &abes, "abes.jpg", &files::jpeg(40, 40)).await;
+
+    for (name, others, opens, ticks) in [
+        ("Nan", vec![], false, false),
+        ("Ed", vec!["edit_others_media"], true, false),
+        ("Del", vec!["delete_others_media"], false, true),
+        ("Bo", vec!["edit_others_media", "delete_others_media"], true, true),
+    ] {
+        role_with(
+            &name.to_lowercase(),
+            &[&["access_admin", "upload_files"], &others[..]].concat(),
+        )
+        .await?;
+        account_as(name, &name.to_lowercase()).await?;
+        let session = enter(&app, name).await;
+        let own = format!("own-of-{name}");
+        uploaded(&app, &session, &format!("{own}.jpg"), &files::jpeg(40, 40)).await;
+
+        let pick = app.get("/admin/media/pick").with_cookies_from(&session).await.json();
+        for list in [
+            page(&app, &session, "/admin/media").await,
+            page(&app, &session, "/admin/media?mode=list").await,
+            pick,
+        ] {
+            assert_eq!(!locked(&list).contains(&"abes".to_owned()), opens, "{name}: a link");
+            assert_eq!(!unticked(&list).contains(&"abes".to_owned()), ticks, "{name}: a box");
+            assert!(
+                !locked(&list).contains(&own) && !unticked(&list).contains(&own),
+                "{name}: their own"
+            );
+        }
+
+        // The addresses behind both say the same.
+        let opened = visit(&app, &session, &format!("/admin/media/{theirs}/edit")).await;
+        assert_eq!(opened.status().as_u16(), if opens { 200 } else { 403 }, "{name}");
+        if !ticks {
+            bulk(&app, &session, "delete", &[theirs]).await.assert_forbidden();
+        }
+        assert!(item(theirs).await.is_some(), "{name}");
+    }
+
+    Ok(())
+}
+
 #[laravel::test(app = create)]
 async fn a_file_is_edited_and_deleted_by_whoever_uploaded_it_and_by_an_editor(app: Application) -> laravel::Result<()> {
     let _disk = laravel::storage::fake("public")?;
@@ -176,6 +229,7 @@ async fn a_file_is_edited_and_deleted_by_whoever_uploaded_it_and_by_an_editor(ap
         );
         assert_eq!(locked(&list).contains(&format!("abes-for-{role}")), !may, "{role}");
         assert!(!locked(&list).contains(&format!("own-of-{role}")), "{role}");
+        assert_eq!(unticked(&list), locked(&list), "{role}");
 
         // Their own file: its screen, its save, its deletion.
         visit(&app, session, &format!("/admin/media/{own}/edit"))

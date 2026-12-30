@@ -259,12 +259,16 @@ fn row(listed: &Listed, file: Option<Attachment>, unreachable: bool, rights: &Ri
         None => row,
     };
 
-    // Everyone who may upload sees every file, as in WordPress, and opens only what is theirs
-    // to edit.
-    if rights.may_edit(listed.uploader_id) {
-        row
-    } else {
-        row.locked()
+    // Everyone who may upload sees every file, as in WordPress, opens only what is theirs to edit, and ticks
+    // only what they may delete, which is all there is to do with what is ticked.
+    match (
+        rights.may_delete(listed.uploader_id),
+        rights.may_edit(listed.uploader_id),
+    ) {
+        (true, true) => row,
+        (true, false) => row.without_edit(),
+        (false, true) => row.without(DELETE),
+        (false, false) => row.locked(),
     }
 }
 

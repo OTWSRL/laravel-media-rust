@@ -637,11 +637,22 @@ pub fn titles(props: &Value) -> Vec<String> {
 
 /// The titles of the rows shown without a way into their edit screen.
 pub fn locked(props: &Value) -> Vec<String> {
+    those(props, |row| row["locked"] == true || row["closed"] == true)
+}
+
+/// The titles of the rows that have no box to tick.
+pub fn unticked(props: &Value) -> Vec<String> {
+    those(props, |row| {
+        row["locked"] == true || row["without"] == serde_json::json!(["delete"])
+    })
+}
+
+fn those(props: &Value, are: impl Fn(&Value) -> bool) -> Vec<String> {
     props["rows"]
         .as_array()
         .expect("a list has rows")
         .iter()
-        .filter(|row| row["locked"] == true)
+        .filter(|row| are(row))
         .map(|row| row["cells"]["title"].as_str().unwrap_or_default().to_owned())
         .collect()
 }

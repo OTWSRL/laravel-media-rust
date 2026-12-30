@@ -250,13 +250,18 @@ test('whoever may not upload has no library, and an author\'s file is their own'
     await expect(arts.locator('.admin-grid .admin-tile')).toHaveCount(1);
     await expect(arts.locator('.admin-grid .admin-tile img')).toBeVisible();
     await expect(arts.getByRole('link', { name: `Edit abes-${run}` })).toHaveCount(0);
-    // Ticked and sent to be deleted all the same, it is refused, and the file stays.
-    arts.once('dialog', (dialog) => void dialog.accept());
-    await arts.getByLabel(`Select abes-${run}`).check();
-    await arts.getByLabel('Select bulk action').selectOption('delete');
-    const refused = arts.waitForResponse((response) => new URL(response.url()).pathname === '/admin/media/bulk');
-    await arts.getByRole('button', { name: 'Apply' }).click();
-    expect((await refused).status()).toBe(403);
+    // It has no box in the grid and none in the table, and "Select all" ticks nothing there.
+    await expect(arts.getByLabel(`Select abes-${run}`)).toHaveCount(0);
+    await arts.goto(`/admin/media?mode=list&s=abes-${run}`);
+    await expect(arts.getByRole('row').filter({ hasText: `abes-${run}` })).toHaveCount(1);
+    await expect(arts.locator('tbody input[type=checkbox]')).toHaveCount(0);
+    // Sent to be deleted all the same, it is refused, and the file stays.
+    const proof = (await arts.context().cookies()).find((cookie) => cookie.name === 'XSRF-TOKEN');
+    const refused = await arts.request.post('/admin/media/bulk', {
+        headers: { 'X-XSRF-TOKEN': decodeURIComponent(proof?.value ?? ''), Origin: 'http://127.0.0.1:8961' },
+        form: { action: 'delete', 'ids[]': /media\/(\d+)\/edit$/.exec(edit ?? '')?.[1] ?? '' },
+    });
+    expect(refused.status()).toBe(403);
     expect((await arts.goto(edit ?? ''))?.status()).toBe(403);
     await arts.context().close();
 
