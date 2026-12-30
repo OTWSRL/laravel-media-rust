@@ -15,11 +15,9 @@ Each time:
 
 The files are always uploaded to a site that runs with the usual stack: the library's own work on
 a deletion is what is asked here. What the admin's own layers take in front of it is not little
-in a build without optimisation. Measured on SQLite, the least stack a thread needs, on the
-admin's 0.2.0 with its 0.1.1 merged in: 1.2 MB to sign in, for the library's page, a save and a
-deletion alike, and 1.36 MB for an upload; built with optimisation, 0.38 and 0.41 MB. (Before the
-merge a sign-in took 0.95 MB, and the deletion was run with half a thread's stack.) The command,
-which no layer of the admin's stands in front of, runs with half the program's.
+in a build without optimisation: with them a deletion takes about half of a thread's stack in a
+site that has every package. The command, which no layer of the admin's stands in front of, runs
+with half the program's.
 
 With a second argument, a number of bytes, the deletion and the command run with that stack and
 no other: how `./tests/waits/depth.sh postgres 786432` looks for the least they need.

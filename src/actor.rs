@@ -359,15 +359,20 @@ fn handed_over<T: Send + 'static>(
 /// database is away: nothing of the change was begun, and nothing of it will be. At the stop's
 /// deadline (`SERVER_SHUTDOWN_TIMEOUT`, twenty seconds unless set) a change is cut where it is,
 /// as a kill cuts it.
-pub(crate) async fn to_the_end<T, F>(
-    change: F,
+///
+/// The change is on the heap before anybody waits for it: whoever does holds a pointer to it on the stack, as in
+/// [`change_in_turn`].
+pub(crate) fn to_the_end<T: Send + 'static>(
+    change: impl Future<Output = laravel::Result<T>> + Send + 'static,
+    not_begun: impl FnOnce(NotNow) -> laravel::Result<T> + Send,
+) -> impl Future<Output = laravel::Result<T>> + Send {
+    run_to_the_end(Arc::new(Mutex::new(Some(Box::pin(change)))), not_begun)
+}
+
+async fn run_to_the_end<T: Send + 'static>(
+    waiting: Waiting<T>,
     not_begun: impl FnOnce(NotNow) -> laravel::Result<T>,
-) -> laravel::Result<T>
-where
-    F: Future<Output = laravel::Result<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    let waiting: Waiting<T> = Arc::new(Mutex::new(Some(Box::pin(change))));
+) -> laravel::Result<T> {
     let (run, answer) = handed_over(&waiting);
     let (answer, why) = match laravel::task::background(run) {
         Ok(()) => (answer.await.ok(), None),
@@ -433,6 +438,21 @@ mod tests {
     }
 
     /// A change that may have been made isn't told as one that wasn't, though both are a `504`.
+    /// Without optimisation a thread's stack holds each future once more for every function that waits for it.
+    #[test]
+    fn whoever_waits_for_a_change_to_end_holds_no_more_than_a_pointer_to_it() {
+        let much = [7_u8; 100_000];
+        let change = async move {
+            std::future::ready(()).await;
+
+            Ok(much.len())
+        };
+        assert!(size_of_val(&change) >= 100_000);
+
+        let nothing = to_the_end(std::future::ready(Ok(0)), |_| Ok(0));
+        assert_eq!(size_of_val(&to_the_end(change, |_| Ok(0))), size_of_val(&nothing));
+    }
+
     #[test]
     fn a_change_that_may_have_been_made_is_told_as_that() {
         let not_known = laravel::Error::new(504, otwdesign_admin::NotKnown);

@@ -11,8 +11,8 @@ use laravel::hash::PasswordHash;
 use laravel::http::client::Attachment;
 use laravel::model::{self, create, model, update};
 use laravel::prelude::{Params, Request};
-use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use laravel::testing::{TestRequest, TestResponse};
 use otwdesign_admin::{AdminUser, NewUser, RegistersAdmin, Resource, UserChanges, UserColumn, Values};
 use otwdesign_media::{Item, Library};
 use serde_json::Value;
@@ -368,6 +368,27 @@ pub fn create() -> Application {
 /// The same host, with a worker's queue in the database: what is queued waits there.
 pub fn queued() -> Application {
     bare().with_env("QUEUE_CONNECTION", "database").create()
+}
+
+/// The stack a thread has in the tests of how much of it a change takes: well under the two megabytes of a server's.
+pub const LITTLE_STACK: usize = 1280 * 1024;
+
+/// Runs `test` with one thread for the tasks it spawns, which has `stack` bytes of stack.
+pub fn on_threads_with(stack: usize, test: impl Future<Output = laravel::Result<()>>) -> laravel::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_stack_size(stack)
+        .enable_all()
+        .build()?
+        .block_on(test)
+}
+
+/// The answer to `request` as a task of its own, as a server has one for it: on the thread's stack is the request and nothing
+/// of the test.
+pub async fn on_its_own(request: TestRequest) -> TestResponse {
+    laravel::task::spawn(async move { request.await })
+        .await
+        .expect("the request is through")
 }
 
 /// Signs in at the admin and returns the response whose cookies carry the session.

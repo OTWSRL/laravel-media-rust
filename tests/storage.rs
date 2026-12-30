@@ -997,6 +997,41 @@ async fn keys_saved_under_another_application_key_are_said_to_be_unreadable_and_
     Ok(())
 }
 
+/// The three changes of the library that go deepest: each asks the store, in a change that runs to its end by itself.
+/// `tests/depth.rs` says why they are asked for on such a thread, and has those that need no store.
+#[test]
+fn a_storage_is_added_tested_and_chosen_with_room_left_on_a_threads_stack() -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    on_threads_with(LITTLE_STACK, async {
+        let app = with_the_store();
+        app.scope(async || {
+            account_as("Ada", "administrator").await?;
+            let adas = enter(&app, "Ada").await;
+            let (key, secret) = key_and_secret().expect("the store's key");
+            let mut form = bucket_form(FIRST, &folder(), &key, &secret);
+            form.retain(|(name, _)| *name != "use_now");
+            let adding = app.post("/admin/media-settings").with_cookies_from(&adas);
+            on_its_own(adding.form(sent(&form))).await.assert_redirect();
+            let [place] = &kept().await[..] else {
+                panic!("one storage is added");
+            };
+            assert_eq!(place.current, None);
+            for (action, says) in [("test", "The connection works"), ("use", "New files are stored there")] {
+                let asking = app.post("/admin/media-settings/bulk").with_cookies_from(&adas);
+                let done = on_its_own(asking.form([("action", action), ("ids[]", &place.id.to_string())])).await;
+                let said = told(&app, &done, "/admin/media-settings").await;
+                assert!(said.contains(says), "{action}: {said}");
+            }
+            assert_eq!(kept().await[0].current, Some(true));
+
+            Ok(())
+        })
+        .await
+    })
+}
+
 #[laravel::test(app = with_the_store)]
 async fn a_file_stays_where_it_was_stored_when_new_files_go_elsewhere(app: Application) -> laravel::Result<()> {
     if !stored() {

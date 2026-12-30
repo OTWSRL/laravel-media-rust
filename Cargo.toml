@@ -81,8 +81,8 @@ img-parts = "0.4.2"
 serde_json = "1"
 spatie-laravel-permission = "=0.1.7"
 tempfile = "3"
-# Runs the one test that looks a name up, which waits for an answer.
-tokio = { version = "1", default-features = false, features = ["macros", "rt"] }
+# Runs the one test that looks a name up, which waits for an answer, and gives a thread a stack of its own size.
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
 # Makes the ZIP an office document is.
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
 

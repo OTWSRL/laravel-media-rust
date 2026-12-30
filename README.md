@@ -781,7 +781,8 @@ What several copies cost, as Spatie's library works:
   A deletion is a long chain of calls, and a program built without optimisation keeps the most of each on a
   thread's stack: `tests/waits/depth.sh` deletes the most files one request may name, two hundred, and runs the
   command over three hundred, against the site as cargo builds it for development, on each database, with the
-  stack a thread usually has and again with three quarters of it.
+  stack a thread usually has and again with three quarters of it. An upload, a save, a deletion, and a storage that is added,
+  tested and chosen each run on a thread with five eighths of it (`tests/depth.rs`, `tests/storage.rs`).
 - **Files that no record names.** Three things leave one in the store: a copy that is killed while Spatie's library
   stores a file, before the record is kept; a removal that the store refuses to the last try (`failed_jobs` names the
   file until that table is pruned); and a worker that is killed once it has written a size and before it has written

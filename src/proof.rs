@@ -305,19 +305,39 @@ async fn steps(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Result<Proven, Fa
 /// Tests `bucket` with `keys`: see the module's own words. It runs to its end whatever becomes
 /// of the request that asked, and of the copy when that is told to stop, so that the file it
 /// wrote is removed.
-pub(crate) async fn test(bucket: Bucket, keys: Keys) -> laravel::Result<Result<Proven, Failed>> {
+pub(crate) fn test(bucket: Bucket, keys: Keys) -> impl Future<Output = laravel::Result<Result<Proven, Failed>>> + Send {
     let test = async move {
         let rules = Rules::of_application();
 
         Ok(steps(&bucket, &keys, &rules).await)
     };
 
-    actor::to_the_end(test, |why| Ok(Err(Failed::NotBegun(why)))).await
+    actor::to_the_end(test, |why| Ok(Err(Failed::NotBegun(why))))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As of any change that runs to its end: `whoever_waits_for_a_change_to_end_holds_no_more_than_a_pointer_to_it`.
+    #[test]
+    fn whoever_waits_for_a_storages_test_holds_no_more_than_a_pointer_to_it() {
+        let bucket = Bucket {
+            service: "aws".to_owned(),
+            bucket: "files".to_owned(),
+            region: "eu-central-1".to_owned(),
+            endpoint: String::new(),
+            path_style: false,
+            folder: String::new(),
+            public_url: String::new(),
+        };
+        let keys = Keys::of("", "", &bucket);
+
+        let nothing = actor::to_the_end(std::future::ready(Ok(Err::<Proven, _>(Failed::NoBuckets))), |why| {
+            Ok(Err(Failed::NotBegun(why)))
+        });
+        assert_eq!(size_of_val(&test(bucket, keys)), size_of_val(&nothing));
+    }
 
     #[test]
     fn what_the_log_keeps_of_a_strangers_words_is_one_bounded_line() {
