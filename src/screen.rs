@@ -909,6 +909,9 @@ impl<U: AdminUser> Resource for Library<U> {
             };
             let unreachable = stored.is_some() && file.is_none();
             let mut shown = row(listed, file, unreachable, &rights);
+            if let Some(media) = stored {
+                shown = shown.sizes_to_come(shown::sizes_to_come(media));
+            }
             if let Some(zone) = &zone {
                 let author = authors.get(&listed.uploader_id).map_or("—", String::as_str);
                 let date = listed.created_at.map(|at| zone.shown(at)).unwrap_or_default();
@@ -1078,7 +1081,8 @@ impl<U: AdminUser> Resource for Library<U> {
             Ok(Ok(Row::new(item.id)
                 .cell(TITLE, &item.title)
                 .cell("name", &item.file_name)
-                .attachment(file)))
+                .attachment(file)
+                .sizes_to_come(shown::sizes_to_come(&media))))
         };
 
         actor::to_the_end(upload, |_| Err(NotStored::Surely.into())).await

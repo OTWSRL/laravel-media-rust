@@ -115,11 +115,22 @@ async fn an_upload_leaves_the_resizing_in_the_queue_and_a_worker_does_it(app: Ap
     // The library shows the picture meanwhile, with no smaller size to offer.
     let before = page(&app, &arts, "/admin/media").await;
     assert_eq!(before["rows"][0]["file"]["sizes"], serde_json::json!([]));
+    // The dialog that chooses a file is told which are on their way.
+    let (listed, again) = chosen_from(&app, &arts, id).await;
+    assert_eq!(
+        listed["sizes_to_come"],
+        serde_json::json!(["thumbnail", "medium", "large"])
+    );
+    assert_eq!(again["sizes"], serde_json::json!([]));
 
     work(&app).await;
 
     assert_eq!(rows("jobs").await, 0);
     assert_eq!(rows("failed_jobs").await, 0);
+    let (listed, again) = chosen_from(&app, &arts, id).await;
+    assert_eq!(listed["sizes_to_come"], serde_json::Value::Null);
+    assert_eq!(again["sizes"].as_array().map(Vec::len), Some(3));
+    assert_eq!(again, listed["file"]);
     let media = media_of(id).await.expect("the media");
     assert_eq!(media.generated_conversions.len(), 3);
     assert_eq!(stored_files().await.len(), 4);
@@ -138,6 +149,84 @@ async fn an_upload_leaves_the_resizing_in_the_queue_and_a_worker_does_it(app: Ap
     ] {
         let bytes = stored_bytes(&media.generated_conversions[size]).await;
         assert_eq!(files::measures(&bytes), measures, "{size}");
+    }
+
+    Ok(())
+}
+
+/// The file `id` as the dialog that chooses one reads it: its row in the list, and the file alone, as it
+/// is asked for again.
+async fn chosen_from(
+    app: &Application,
+    session: &laravel::testing::TestResponse,
+    id: i64,
+) -> (serde_json::Value, serde_json::Value) {
+    let read = async |query: &str| {
+        let answer = app
+            .get(format!("/admin/media/pick{query}"))
+            .with_cookies_from(session)
+            .await;
+        answer.assert_ok();
+
+        answer.json()
+    };
+    let listed = read("").await;
+    let row = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"].as_str() == Some(&id.to_string()))
+        .expect("the file's row")
+        .clone();
+
+    (row, read(&format!("?id={id}")).await["file"].clone())
+}
+
+/// A size is expected for an hour, and only of a picture that is large enough to have it.
+#[laravel::test(app = queued)]
+async fn a_size_is_said_to_be_on_its_way_for_an_hour_and_only_where_one_is_made(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let mut ids = Vec::new();
+    for (name, bytes, to_come) in [
+        ("tiny.png", files::png(100, 60), serde_json::Value::Null),
+        ("paper.pdf", files::pdf(), serde_json::Value::Null),
+        ("small.png", files::png(200, 100), serde_json::json!(["thumbnail"])),
+        (
+            "some.png",
+            files::png(640, 480),
+            serde_json::json!(["thumbnail", "medium"]),
+        ),
+    ] {
+        let answer = upload(&app, &arts, name, &bytes).await;
+        answer.assert_status(201);
+        let row = answer.json()["row"].clone();
+        assert_eq!(row["sizes_to_come"], to_come, "{name}, as its upload is answered");
+        let id: i64 = row["id"].as_str().unwrap().parse().unwrap();
+        let (listed, _) = chosen_from(&app, &arts, id).await;
+        assert_eq!(listed["sizes_to_come"], to_come, "{name}, in the list");
+        ids.push((id, name, to_come));
+    }
+
+    app.travel(59.minutes());
+    for (id, name, to_come) in &ids {
+        assert_eq!(
+            chosen_from(&app, &arts, *id).await.0["sizes_to_come"],
+            *to_come,
+            "{name}"
+        );
+    }
+    app.travel(2.minutes());
+    for (id, name, _) in &ids {
+        let (listed, _) = chosen_from(&app, &arts, *id).await;
+        assert_eq!(
+            listed["sizes_to_come"],
+            serde_json::Value::Null,
+            "{name}, an hour later"
+        );
     }
 
     Ok(())

@@ -286,7 +286,7 @@ fn is_old(media: &Media) -> bool {
 }
 
 /// How long ago a record was made, in seconds.
-fn age(media: &Media) -> i64 {
+pub(crate) fn age(media: &Media) -> i64 {
     laravel::now()
         .timestamp()
         .as_second()

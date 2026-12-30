@@ -58,7 +58,7 @@ impl Queries {
 /// they hold. A coming to one of the library's pages also asks the library where its pictures
 /// come from, which is the reading of the saved places: one more. Raising a number here is a
 /// decision, not a fix.
-const PAGES: [(&str, usize, usize); 10] = [
+const PAGES: [(&str, usize, usize); 11] = [
     // The counts behind the filters and the total: one. The page of items: one. Their media,
     // from Spatie's table: one.
     ("/admin/media", 5, 6),
@@ -72,6 +72,8 @@ const PAGES: [(&str, usize, usize); 10] = [
     // The chooser reads what the grid reads. Its rows are no page: nobody is asked for them.
     (CHOOSER, 5, 5),
     ("/admin/media/pick?s=file&paged=2", 6, 6),
+    // One file, as the chooser asks for it while its sizes are being made: the item and its media.
+    ("/admin/media/pick?id={item}", 4, 4),
     // The upload screen reads nothing of its own.
     ("/admin/media/new", 2, 3),
     // A file's own screen: the item, its media, its uploader's name.

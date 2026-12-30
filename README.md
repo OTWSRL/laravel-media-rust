@@ -572,6 +572,11 @@ A size is made only of a picture larger than it, and nothing is ever made larger
 gets a thumbnail of 150 × 100 and no other size. Until a size is made, and for a picture that has none, the picture
 itself is what the library shows and what the editor offers.
 
+"Add Media" offers the sizes of a picture that was just uploaded as soon as the worker has made them, while the dialog stands
+open: for an hour after the upload the library says which are still to come, and the dialog asks again for the one picture that
+is chosen, eight times in a minute at the most. Each time is two queries of the library's, beside the admin's two. A size that
+isn't there after an hour is waited for no more.
+
 Spatie's library makes the sizes **on the queue worker**. They are queued whatever `QUEUE_CONVERSIONS_BY_DEFAULT`
 says. Each keeps its picture's format (a PNG stays a PNG, with what shows through it), a JPEG is written at
 WordPress's quality of 82, and none is handed to an optimizer.
@@ -1266,6 +1271,7 @@ a save): the reading of the places an administrator saved, to name where their p
 | A file's own screen | 5 | 6 |
 | Any of these, by a link inside the admin, once a bucket is saved | the same | 3, and then the document |
 | The chooser in the editor | 5, and 6 with a search | the same |
+| A picture whose sizes are being made, asked for again by the chooser | 4 | the same |
 
 | Request | Queries |
 | --- | --- |

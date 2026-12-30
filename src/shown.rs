@@ -5,6 +5,7 @@ use otwdesign_admin::Attachment;
 use spatie_medialibrary::{Media, MediaLibrary};
 
 use crate::item::Item;
+use crate::leftovers::age;
 use crate::sizes::{self, SIZES};
 
 /// Whether the disk named `disk` is a folder of this machine that the application serves
@@ -116,6 +117,24 @@ pub(crate) async fn attachment(library: &MediaLibrary, item: &Facts<'_>, media: 
     }
 
     Ok(shown)
+}
+
+/// How long after an upload its smaller sizes are still expected of the worker, in seconds. One that
+/// is missing after that may have failed for good, or have no worker: nobody waits for it any more.
+const EXPECTED: i64 = 60 * 60;
+
+/// The names of the sizes that a worker was told to make of a picture and that are not there yet,
+/// while they can still be expected. Read from the picture's own row: no question more.
+pub(crate) fn sizes_to_come(media: &Media) -> Vec<&'static str> {
+    if age(media) >= EXPECTED {
+        return Vec::new();
+    }
+
+    SIZES
+        .iter()
+        .map(|size| size.name)
+        .filter(|name| sizes::measured(media, name).is_some() && !media.has_generated_conversion(name))
+        .collect()
 }
 
 /// The same, or nothing for a file that lies in a place which is no longer among the
