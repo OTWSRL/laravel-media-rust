@@ -208,6 +208,7 @@ async fn saved(
         .json(json!({ "values": values, "seen": drawn["seen"] }))
         .header("accept", "text/html")
         .header("x-inertia", "true")
+        .header("x-inertia-version", admin_version(app).await)
         .with_cookies_from(session)
         .await
 }
@@ -398,7 +399,7 @@ async fn of_two_who_save_one_box_at_once_the_second_is_told() -> laravel::Result
         println!("{took:?}; {first} {second}");
         assert!(first.contains("updated."), "{first}");
         assert!(
-            second.contains("was changed after this form was opened, so nothing was saved"),
+            second.contains("after you opened it, so yours isn't saved yet"),
             "{second}"
         );
         assert_eq!(kept(id).await?.as_deref(), Some("Ada's"));
@@ -465,6 +466,7 @@ async fn a_box_that_holds_files_costs_a_form_two_queries() -> laravel::Result<()
                 .json(json!({ "values": values, "seen": drawn["seen"] }))
                 .header("accept", "text/html")
                 .header("x-inertia", "true")
+                .header("x-inertia-version", admin_version(&app).await)
                 .with_cookies_from(&eves)
                 .await;
             sent.assert_redirect();
