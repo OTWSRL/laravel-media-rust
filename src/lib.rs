@@ -243,10 +243,10 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let settings = app.config().section::<MediaConfig>();
-        if when::Zone::named(&settings.timezone).is_none() {
+        if !settings.timezone.is_empty() && when::Zone::named(&settings.timezone).is_none() {
             return Err(laravel::Error::msg(format!(
                 "MEDIA_TIMEZONE is `{}`, which is no time zone's name. Name one from the time zone database, such \
-                 as `Europe/Rome`, or leave it unset for UTC.",
+                 as `Europe/Rome`, or leave it unset for the site's, which ADMIN_TIMEZONE names.",
                 settings.timezone
             )));
         }

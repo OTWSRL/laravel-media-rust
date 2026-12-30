@@ -100,6 +100,13 @@ that is kept inside `.library(..)` stops the application too: it has nothing of 
 is there the package can't tell what the library itself holds. Take the library from the container instead, once the
 application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and `tests/own.rs` hold each.
 
+## Upgrading from 0.1
+
+- **`MEDIA_TIMEZONE` is empty unless it is set, and then the site's zone counts,** the admin's `ADMIN_TIMEZONE`, which is UTC
+  unless it is set. A site that sets `MEDIA_TIMEZONE` goes on by it.
+- **A file of the library is a "media file" on its screens,** as in WordPress: "Add Media File", "Media file updated.". A test of
+  yours that goes by "Add File" or "File updated." finds those.
+
 ## The screens
 
 **Media** in the menu, at `{admin}/media`, for everyone who may upload:
@@ -1167,7 +1174,7 @@ app.admin().extend("media", Credits);
 | --- | --- | --- |
 | `MEDIA_MAX_PIXELS` | `40000000` | The most pixels a picture may have. |
 | `MEDIA_IMAGEMAGICK` | `false` | Whether the worker has ImageMagick 7, so that a GIF and a WebP get sizes too. |
-| `MEDIA_TIMEZONE` | `UTC` | The time zone the "All dates" filter counts months in, and dates are shown in. |
+| `MEDIA_TIMEZONE` | the site's | The time zone the "All dates" filter counts months in, and dates are shown in. Unset, it is the admin's, `ADMIN_TIMEZONE`, which is UTC unless it is set. A file stays in the month it was filed under when it was uploaded. |
 | `MEDIA_STORAGE_TRUSTED` | none | Services inside your own network that a bucket may be on, with commas between them: `http://minio:9000`. See "Where the files are kept". |
 | `MEDIA_STORAGE_INSIDE` | none | Networks of your own that lie in public address space, with commas between them: `203.0.113.0/24`. A bucket's address that leads into one is refused. Those in the admin's `ADMIN_NETWORKS_INSIDE` count as well. |
 

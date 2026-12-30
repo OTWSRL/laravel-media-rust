@@ -1807,7 +1807,7 @@ async fn a_coming_to_a_page_that_shows_a_buckets_files_is_a_document_and_a_page_
     assert_eq!(saved.header("location"), Some(edit.as_str()));
     let form = visit_itself(&app, &saved, &edit).await;
     assert_drawn(&form, &edit);
-    assert!(form.text().contains("File updated."), "{}", form.text());
+    assert!(form.text().contains("Media file updated."), "{}", form.text());
     // A file deleted on its own screen leads to the list, another page: a document, which has the
     // word of the deletion.
     let deleted = bulk(&app, &wess, "delete", &[last]).await;

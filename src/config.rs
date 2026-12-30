@@ -20,8 +20,9 @@ pub struct MediaConfig {
     #[env("MEDIA_IMAGEMAGICK", default = false)]
     pub imagemagick: bool,
     /// The time zone the "All dates" filter counts months in, by its name in the time zone
-    /// database, such as `Europe/Rome`.
-    #[env("MEDIA_TIMEZONE", default = "UTC")]
+    /// database, such as `Europe/Rome`. Empty, as it is unless it is set, it is the site's, which the
+    /// admin's `ADMIN_TIMEZONE` names.
+    #[env("MEDIA_TIMEZONE", default = "")]
     pub timezone: String,
     /// The services inside the operator's own network that a bucket may be on though they are
     /// not `https` or not on the public internet, each as a scheme, a host and a port, with

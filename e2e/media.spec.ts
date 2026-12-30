@@ -118,13 +118,13 @@ test('a picture is uploaded, resized, shown in the grid and the table, described
 
     // Its own screen: the picture, its text, and what the library knows of it.
     await row.getByRole('link', { name: `Edit Sea ${run}` }).click();
-    await expect(page.getByRole('heading', { name: 'Edit File', level: 1 })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Edit Media File', level: 1 })).toBeVisible();
     await expect(page.locator('.admin-attachment img')).toBeVisible();
     await expect(page.getByLabel('Dimensions')).toHaveValue('1200 by 900 pixels');
     await page.getByLabel('Alternative Text').fill('Two chairs by the sea');
     await page.getByLabel('Caption').fill('The <b>beach</b> in June');
-    await page.getByRole('button', { name: 'Update File' }).click();
-    await expect(page.getByText('File updated.')).toBeVisible();
+    await page.getByRole('button', { name: 'Update Media File' }).click();
+    await expect(page.getByText('Media file updated.')).toBeVisible();
     await page.reload();
     await expect(page.getByLabel('Alternative Text')).toHaveValue('Two chairs by the sea');
     await expect(page.getByLabel('Caption')).toHaveValue('The <b>beach</b> in June');
@@ -146,10 +146,10 @@ test('the box another package has on a file\'s page is saved with it, and its co
     await signIn(page, 'editor@example.test');
     await upload(page, [{ name: `Lake ${run}.png`, buffer: png(40, 30) }]);
     await page.locator('.admin-uploads li').getByRole('link', { name: 'Edit' }).click();
-    await expect(page.getByRole('heading', { name: 'Edit File', level: 1 })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Edit Media File', level: 1 })).toBeVisible();
 
     const credit = page.getByRole('group', { name: 'Credit', exact: true });
-    const update = page.getByRole('button', { name: 'Update File' });
+    const update = page.getByRole('button', { name: 'Update Media File' });
     await credit.getByLabel('Licence').selectOption('Creative Commons, with the name');
     await page.getByLabel('Caption').fill('A lake');
     await update.click();
@@ -159,7 +159,7 @@ test('the box another package has on a file\'s page is saved with it, and its co
     await expect(page.getByLabel('Caption')).toHaveValue('A lake');
     await credit.getByLabel('Made by').fill('Ann <i>of the lake</i>');
     await update.click();
-    await expect(page.getByText('File updated.')).toBeVisible();
+    await expect(page.getByText('Media file updated.')).toBeVisible();
     await page.reload();
     await expect(credit.getByLabel('Made by')).toHaveValue('Ann <i>of the lake</i>');
     await expect(page.getByLabel('Caption')).toHaveValue('A lake');

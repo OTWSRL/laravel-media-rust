@@ -3,6 +3,8 @@
 use laravel::time::tz::TimeZone;
 use laravel::time::{Timestamp, ZonedDateTime};
 
+use otwdesign_admin::time_zone;
+
 use crate::config::MediaConfig;
 
 /// The application's time zone.
@@ -15,12 +17,12 @@ impl Zone {
         TimeZone::get(name).ok().map(Self)
     }
 
-    /// The zone the application is set to. An unknown name stops the application when it
-    /// starts, so here it is only ever UTC that stands in.
+    /// The zone the application is set to: this package's own, or the site's where it has none. An unknown name stops the
+    /// application when it starts, so here it never stands for the site's.
     pub(crate) fn of_application() -> Self {
         let config = laravel::config::config();
 
-        Self::named(&config.section::<MediaConfig>().timezone).unwrap_or(Self(TimeZone::UTC))
+        Self::named(&config.section::<MediaConfig>().timezone).unwrap_or_else(|| Self(time_zone()))
     }
 
     fn local(&self, at: Timestamp) -> ZonedDateTime {

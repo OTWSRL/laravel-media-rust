@@ -728,7 +728,7 @@ impl<U: AdminUser> Resource for Library<U> {
     }
 
     fn noun(&self) -> (&str, &str) {
-        ("file", "files")
+        ("media file", "media files")
     }
 
     /// What lets a person into the library at all, as in WordPress. Which files they may then

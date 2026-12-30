@@ -3,9 +3,11 @@
 
 mod common;
 
+use common::files;
 use common::*;
 use laravel::model::create;
 use laravel::testing::prelude::*;
+use laravel::time::Timestamp;
 use otwdesign_media::Item;
 use serde_json::Value;
 
@@ -230,4 +232,47 @@ async fn the_list_is_shown_a_page_at_a_time_and_a_file_is_on_one_page_only(app: 
         .assert_redirect_to("/admin/media?paged=3");
 
     Ok(())
+}
+
+/// Files are filed and dated in the site's zone, the admin's, unless this package is set to one of its own.
+#[laravel::test]
+async fn a_file_is_filed_in_the_month_it_is_on_the_site() -> laravel::Result<()> {
+    for (own, month, on) in [
+        (None, 202_701, "2027/01/01 at 12:30 am"),
+        (Some(""), 202_701, "2027/01/01 at 12:30 am"),
+        (Some("America/New_York"), 202_612, "2026/12/31 at 6:30 pm"),
+    ] {
+        let app = bare().with_env("ADMIN_TIMEZONE", "Europe/Rome");
+        let app = match own {
+            Some(own) => app.with_env("MEDIA_TIMEZONE", own),
+            None => app,
+        };
+        let app = app.create();
+        app.scope(async || {
+            let _disk = laravel::storage::fake("public")?;
+            app.travel_to("2026-12-31T23:30:00Z".parse::<Timestamp>().unwrap());
+            account_as("Art", "author").await?;
+            let arts = enter(&app, "Art").await;
+            let id = uploaded(&app, &arts, "new-year.png", &files::png(4, 4)).await;
+            assert_eq!(item(id).await.unwrap().month, month, "{own:?}");
+            let form = page(&app, &arts, &format!("/admin/media/{id}/edit")).await;
+            assert_eq!(form["values"]["uploaded_on"], on, "{own:?}");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// A zone nobody knows stops the application where its owner sees it.
+#[laravel::test]
+async fn an_unknown_time_zone_stops_the_application_from_starting() {
+    let booted = bare().with_env("MEDIA_TIMEZONE", "Mars/Olympus").create().boot().await;
+    let said = booted.expect_err("no such zone").to_string();
+    assert!(
+        said.contains("MEDIA_TIMEZONE") && said.contains("Mars/Olympus"),
+        "{said}"
+    );
 }
