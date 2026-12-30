@@ -11,6 +11,7 @@ use laravel::db;
 use laravel::event::Event as Sent;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
+use otwdesign_admin::Library;
 use spatie_medialibrary::MediaEvent;
 
 /// What a statement of a test's own has in it, by which it is not counted.
@@ -180,6 +181,12 @@ async fn a_page_of_the_site_reads_many_files_in_two_queries(app: Application) ->
         let ran = queries.take();
         assert_eq!(ran.len(), budget, "{} ids ran:\n  {}", asked.len(), ran.join("\n  "));
         assert_eq!(files.len(), asked.len().min(ids.len()));
+
+        // Asked through the admin, by a package that knows no more than that there is a library.
+        let through = Library::for_visitors(&asked).await?;
+        let ran = queries.take();
+        assert_eq!(ran.len(), budget, "{} ids ran:\n  {}", asked.len(), ran.join("\n  "));
+        assert_eq!(through, files);
     }
     queries.take();
     assert!(otwdesign_media::attachment(ids[3]).await?.is_some());
@@ -193,6 +200,9 @@ async fn a_page_of_the_site_reads_many_files_in_two_queries(app: Application) ->
     assert_eq!(otwdesign_media::attachments(&ids).await?.len(), 15);
     let ran = queries.take();
     assert_eq!(ran.len(), 3, "ran:\n  {}", ran.join("\n  "));
+    // Those are known for the rest of the request, so asking again reads the files alone.
+    assert_eq!(Library::for_visitors(&ids).await?.len(), 15);
+    assert_eq!(queries.take().len(), 2);
 
     // What names no item at all has no media to ask for.
     assert!(otwdesign_media::attachments(&[0]).await?.is_empty());

@@ -743,6 +743,14 @@ impl<U: AdminUser> Resource for Library<U> {
         }))
     }
 
+    /// Every file is for everybody: each has its public address from the moment it is stored.
+    async fn for_visitors(&self, ids: &[String]) -> laravel::Result<Vec<(String, Attachment)>> {
+        let ids: Vec<i64> = ids.iter().filter_map(|id| key(id)).collect();
+        let files = attachments(&ids).await?;
+
+        Ok(files.into_iter().map(|(id, file)| (id.to_string(), file)).collect())
+    }
+
     fn pictures(&self) -> Option<(&str, &str)> {
         Some((KIND, Kind::Image.name()))
     }

@@ -225,6 +225,9 @@ async fn a_page_of_the_site_reads_the_files_of_a_list_in_one_go(app: Application
 
     let files = otwdesign_media::attachments(&[terms, gone, beach, terms, 0, -5]).await?;
     assert_eq!(files.keys().copied().collect::<Vec<_>>(), [beach, terms]);
+    // The admin's own function answers the same, for a package that doesn't know which library there is.
+    let asked = Library::for_visitors(&[terms, gone, beach, terms, 0, -5]).await?;
+    assert_eq!(asked, files);
     // Each is what the reading of one says.
     for id in [beach, terms] {
         assert_eq!(files.get(&id), otwdesign_media::attachment(id).await?.as_ref());

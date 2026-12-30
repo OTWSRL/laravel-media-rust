@@ -1101,6 +1101,12 @@ that names no file, because it was deleted, is not among the answer, and neither
 the moment: treat both as no picture. The ids are named in one statement, so ask for a page of them and not for
 thousands. `tests/queries.rs` holds the numbers.
 
+**Take the ids from your own published records, and never from the request.** Nobody's rights are asked here. A page that
+passed on an id from its address would hand out the address of every file, one number after the other.
+
+A package that doesn't want to name this one asks the admin instead, `otwdesign_admin::Library::for_visitors(&ids)`: the
+answer and the queries are the same, whichever library the application has, for up to 200 ids.
+
 Everything in it is text to escape where it is printed. `otwdesign_media::Item` is the row itself, a Laravel model
 over `media_items`; the file belongs to Spatie's library, under the owner kind `media_item` and the key the item
 keeps in `owner`: a number made for the upload, since the file is stored before the item has a key of its own.
