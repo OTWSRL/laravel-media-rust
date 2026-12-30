@@ -18,4 +18,4 @@
 !laravel-media-rust/site/Cargo.toml
 !laravel-media-rust/site/build.rs
 !laravel-media-rust/site/src/**
-!laravel-media-rust/site/database/migrations/**
+!laravel-media-rust/site/database/**
