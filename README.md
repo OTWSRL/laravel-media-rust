@@ -278,8 +278,9 @@ cargo run -- media:leftovers --delete   # the same list, and then they are remov
 ```
 
 It names each record in Spatie's table of a file of this library that no item belongs to and that is older than a day,
-which no upload on its way is. Without `--delete` it changes nothing. It can run beside the site, and once a day
-(`schedule.command("media:leftovers --delete").daily()`).
+which no upload on its way is. Without `--delete` it changes nothing. It can run beside the site. Run it by hand, after
+a copy was killed or the database went away, and not with `--delete` on a schedule: it removes files, and whoever reads
+its list first is the only one who looks at them.
 
 - *It removes a hundred at most by itself.* Where the table of items was emptied, or put back from an older backup, the
   library's own files look just like this. So where it finds more than a hundred, or the library has no item at all,
