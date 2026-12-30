@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::future::BoxFuture;
 use laravel::db::{self, Transaction};
 use laravel::prelude::Request;
-use otwdesign_admin::{Access, AdminUser, Made, NotKnown, made_within};
+use otwdesign_admin::{Access, AdminUser, Made, Unmade, tried_within};
 use tokio::sync::oneshot;
 
 use crate::capability::{DELETE_OTHERS_MEDIA, EDIT_OTHERS_MEDIA, UPLOAD_FILES};
@@ -217,58 +217,6 @@ pub(crate) fn said_twice(error: &laravel::Error) -> bool {
     })
 }
 
-/// How many times a change is tried before the database's refusal to go on is the answer.
-const ATTEMPTS: u32 = 5;
-
-/// What the database said when it ended a change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ended {
-    /// It ended the change to break a deadlock, or for a serialization failure: nothing was
-    /// waited for, and the change may be run again from the start.
-    ToBeRunAgain,
-    /// It waited for a row for as long as it waits, and gave up: MySQL's and MariaDB's 1205
-    /// (`innodb_lock_wait_timeout`), PostgreSQL's 55P03 (`lock_timeout`), SQLite's busy and
-    /// locked. Run again, the change would wait as long again, with a connection each time.
-    AfterItsWait,
-    /// It ran a statement for as long as it lets one run, and ended it: PostgreSQL's 57014
-    /// (`statement_timeout`), MariaDB's 1969 (`max_statement_time`), and MySQL's 3024
-    /// (`max_execution_time`, which ends a reading that waits to hold a row). The statement may
-    /// have waited for a row someone else holds, or the database was slow: it doesn't say
-    /// which. Run again, it would take as long again.
-    OutOfTime,
-}
-
-/// What the database said when it ended a change, when it said one of the things above.
-///
-/// Read from the database's own error by its numbers: MySQL's and MariaDB's 1213 and
-/// PostgreSQL's 40P01 for a deadlock, 40001 and MariaDB's 1020 for a serialization failure;
-/// 1205, 55P03 and SQLite's two for a wait that ended; 57014, 1969 and 3024 for a statement that
-/// took too long. The framework knows some of them when they are the error itself. A statement
-/// that Spatie's library sent comes back inside Spatie's own error, so the causes are looked
-/// through here. A change that has committed is never run again, whatever went wrong after it:
-/// it would be made twice.
-fn ended(error: &laravel::Error) -> Option<Ended> {
-    if error.downcast_ref::<db::AfterCommitError>().is_some() {
-        return None;
-    }
-    error.chain().find_map(|cause| {
-        let Some(db::DatabaseError::Database(said)) = cause.downcast_ref::<db::DatabaseError>() else {
-            return None;
-        };
-
-        match (said.kind, said.mysql_errno, said.code.as_deref()) {
-            (db::ErrorKind::Deadlock | db::ErrorKind::SerializationFailure, _, _) | (_, Some(1020), _) => {
-                Some(Ended::ToBeRunAgain)
-            }
-            (db::ErrorKind::Busy | db::ErrorKind::Locked, _, _) | (_, Some(1205), _) | (_, _, Some("55P03")) => {
-                Some(Ended::AfterItsWait)
-            }
-            (_, Some(1969 | 3024), _) | (_, _, Some("57014")) => Some(Ended::OutOfTime),
-            _ => None,
-        }
-    })
-}
-
 /// Why a change ended with nothing changed, at no fault of what was sent: the same change, sent
 /// again a moment later, may go through. The person is told so in the form their address
 /// answers a refusal, and is never shown the error page for it.
@@ -308,23 +256,21 @@ impl NotNow {
 /// Whether a change ended with nothing changed because the database would not go on with it at
 /// this moment, and why.
 pub(crate) fn not_now(error: &laravel::Error) -> Option<NotNow> {
-    if error.is::<NotKnown>() {
-        return Some(NotNow::Unknown);
-    }
-    // At its own limit, or at the end of what its request had ([`change_in_turn`]).
-    if error.status().as_u16() == 504 {
-        return Some(NotNow::OutOfTime);
-    }
-
-    ended(error).map(|ended| match ended {
-        Ended::ToBeRunAgain | Ended::AfterItsWait => NotNow::BeingChanged,
-        Ended::OutOfTime => NotNow::OutOfTime,
+    Some(match Unmade::of(error)? {
+        Unmade::NotKnown => NotNow::Unknown,
+        // At the database's limit for a statement, at the change's own, or at the end of what its request had.
+        Unmade::OutOfTime => NotNow::OutOfTime,
+        _ => NotNow::BeingChanged,
     })
 }
 
+/// How long a change may take, in seconds, the wait for the rows that others hold included.
+pub(crate) const TAKES: u16 = 8;
+
 /// Runs a change in a transaction of its own, and runs it again from the start when the
 /// database ends it to break a deadlock or for a serialization failure. Tried again, it reads
-/// everything that decides it again: the items, and who is asking.
+/// everything that decides it again: the items, and who is asking. How often, and for what else, is the admin's
+/// to say ([`tried_within`]). It finds what the database said inside Spatie's own error too.
 ///
 /// A wait for a row that the database itself ended is not run again, nor is a statement that
 /// ran out of the time the database gives one. The database waited as long as whoever runs it
@@ -339,58 +285,29 @@ pub(crate) fn not_now(error: &laravel::Error) -> Option<NotNow> {
 /// rows that MySQL and MariaDB hold beside the rows themselves. The same test makes such a
 /// deadlock with a second connection, and the change is run again.
 ///
-/// What the change does is kept on the heap, and the transaction is handed a pointer to it. A
-/// change is a long chain of calls, the framework wraps a transaction in several layers that
-/// each hold what they wrap, and a program built without optimisation puts every layer's copy
-/// on the stack: so wrapped, a deletion took three quarters of a thread's stack there.
-pub(crate) async fn change<T, F>(change: F) -> laravel::Result<T>
-where
-    F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
-{
-    for attempt in 1..ATTEMPTS {
-        let once = change.clone();
-        match db::transaction(async |transaction| Box::pin(once(transaction)).await).await {
-            Err(error) if ended(&error) == Some(Ended::ToBeRunAgain) => {
-                tracing::debug!(attempt, reason = %error, "Media: a change was ended by the database and is run again");
-            }
-            answer => return answer,
-        }
-    }
-
-    db::transaction(async |transaction| Box::pin(change(transaction)).await).await
-}
-
-/// How long a change may take, in seconds, the wait for the rows that others hold included.
-pub(crate) const TAKES: u16 = 8;
-
-/// The same for a change of what a person sent, `asked_by` them: it goes in turn with all that
-/// packages change for people, which the admin counts for everyone together, and it has `seconds`,
-/// which the database's server is told as well. So whatever holds the rows it needs, and for
+/// It is made for what a person sent, `asked_by` them: it goes in turn with all that
+/// packages change for people, which the admin counts for everyone together, and all its tries together have
+/// `seconds`, which the database's server is told as well. So whatever holds the rows it needs, and for
 /// however long, the pages keep connections of their own, and what waited is over by itself.
 ///
 /// `None` is an upload's: its place among the uploads is leave for a connection already, and a
 /// turn beside it would be a second one.
 ///
 /// A change that is made is no error, whatever fails after its commit: the admin reports that.
+///
+/// What the change does is kept on the heap, and the transaction is handed a pointer to it. A
+/// change is a long chain of calls, the framework wraps a transaction in several layers that
+/// each hold what they wrap, and a program built without optimisation puts every layer's copy
+/// on the stack: so wrapped, a deletion took three quarters of a thread's stack there.
 pub(crate) async fn change_in_turn<T, F>(asked_by: Option<&Actor>, seconds: u16, change: F) -> laravel::Result<Made<T>>
 where
     F: AsyncFnOnce(&mut Transaction<'_>) -> laravel::Result<T> + Clone,
 {
-    let mut attempt = 1;
-    loop {
-        let once = change.clone();
-        let once = async |transaction: &mut Transaction<'_>| Box::pin(once(transaction)).await;
-        let made = match asked_by {
-            Some(actor) => actor.access.made_within(seconds, once).await,
-            None => made_within(seconds, once).await,
-        };
-        match made {
-            Err(error) if attempt < ATTEMPTS && ended(&error) == Some(Ended::ToBeRunAgain) => {
-                tracing::debug!(attempt, reason = %error, "Media: a change was ended by the database and is run again");
-                attempt += 1;
-            }
-            answer => return answer,
-        }
+    let change = async |transaction: &mut Transaction<'_>| Box::pin(change(transaction)).await;
+
+    match asked_by {
+        Some(actor) => actor.access.tried_within(seconds, change).await,
+        None => tried_within(seconds, change).await,
     }
 }
 
@@ -498,12 +415,12 @@ mod tests {
         assert!(changes.0.lock().unwrap().is_empty(), "someone is still counted");
     }
 
-    /// What ends a change for good, with the error it ended with. That a deadlock is run again,
+    /// What is no matter of the moment is an error, and nobody is told to send it again. That a deadlock is run again,
     /// one met inside Spatie's library too, and that a wait the server ended is not, is asked of
     /// the three servers (`tests/waits/waits.py`): the framework lets nothing else make a
     /// server's own error.
     #[test]
-    fn a_change_is_not_run_again_for_what_is_its_answer() {
+    fn nobody_is_told_to_send_again_what_is_an_error() {
         for answer in [
             laravel::Error::from(spatie_medialibrary::Error::Invalid("a file".into())),
             laravel::Error::from(spatie_medialibrary::Error::NotFound(7)),
@@ -511,7 +428,6 @@ mod tests {
             laravel::Error::from(db::DatabaseError::PoolTimedOut),
             laravel::Error::msg("anything"),
         ] {
-            assert_eq!(ended(&answer), None, "{answer}");
             assert_eq!(not_now(&answer), None, "{answer}");
         }
     }
@@ -519,11 +435,10 @@ mod tests {
     /// A change that may have been made isn't told as one that wasn't, though both are a `504`.
     #[test]
     fn a_change_that_may_have_been_made_is_told_as_that() {
-        let not_known = laravel::Error::new(504, NotKnown);
+        let not_known = laravel::Error::new(504, otwdesign_admin::NotKnown);
         assert_eq!(not_now(&not_known), Some(NotNow::Unknown));
         let too_long = laravel::Error::new(504, std::io::Error::other("not through in time"));
         assert_eq!(not_now(&too_long), Some(NotNow::OutOfTime));
-        assert_eq!(ended(&too_long), None, "it isn't begun again");
 
         let nothing = "Nothing was saved";
         assert!(!NotNow::Unknown.said(nothing, "this file is").contains(nothing));

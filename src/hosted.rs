@@ -471,24 +471,39 @@ fn on_a_file_of_sqlites() -> Application {
         .create()
 }
 
-/// SQLite waits for its one writer as long as it was told to, and says that it is busy: a change
-/// that met it ended with nothing changed, is not run again, and is told to try again.
+/// SQLite lets one writer in at a time. A change that finds another one there waits for as long as it has, however short
+/// the connection waits by itself: it is made once the other is through, or ends with nothing changed and is told to try
+/// again.
 #[laravel::test(app = on_a_file_of_sqlites)]
-async fn sqlites_busy_is_a_wait_that_ended(_: Application) -> laravel::Result<()> {
-    let writer = db::begin().await?;
+async fn a_change_waits_for_sqlites_writer_for_as_long_as_it_has(_: Application) -> laravel::Result<()> {
     let tries = Mutex::new(0);
-    let busy = actor::change(async |_| {
+    let counts = async |_: &mut db::Transaction<'_>| {
         *tries.lock().unwrap() += 1;
 
         Ok(())
-    })
-    .await
-    .expect_err("a second writer was let in");
-
-    assert_eq!(actor::not_now(&busy), Some(NotNow::BeingChanged), "{busy}");
+    };
+    let writer = db::begin().await?;
+    let busy = actor::change_in_turn(None, 2, counts)
+        .await
+        .expect_err("a second writer was let in");
+    let why = actor::not_now(&busy);
+    assert!(
+        matches!(why, Some(NotNow::BeingChanged | NotNow::OutOfTime)),
+        "{why:?}: {busy}"
+    );
     assert_eq!(*tries.lock().unwrap(), 0, "the change was begun");
-    writer.rollback().await?;
-    actor::change(async |_| Ok(())).await?;
+
+    let began = std::time::Instant::now();
+    let ends = async {
+        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+
+        writer.rollback().await
+    };
+    let (ended, made) = tokio::join!(ends, actor::change_in_turn(None, actor::TAKES, counts));
+    ended?;
+    made?.said(|(), kept| assert_eq!(kept, None))?;
+    assert_eq!(*tries.lock().unwrap(), 1);
+    assert!(began.elapsed().as_secs() >= 6);
     // The folder is removed with this.
     FOLDER.lock().unwrap().take();
 

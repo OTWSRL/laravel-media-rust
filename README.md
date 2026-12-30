@@ -361,7 +361,7 @@ it protects is that copy's own connections; who can fill a person's two is that 
 **All people's changes go in turn with what other packages change, and none waits for longer than eight seconds.** What
 holds a file's row may be the application's own, such as an import, and may hold it for minutes. Five people who each
 saved such a file twice once took every connection the copy has, and no page was answered until the import let go. So a
-save and a deletion are made with the admin's `access.made_within`: of a pool of ten, seven of them at the most, together
+save and a deletion are made with the admin's `access.tried_within`: of a pool of ten, seven of them at the most, together
 with the saves of other packages, hold a connection, and the next waits for its turn without one. A change has eight
 seconds from the moment it has its turn, a deletion one more for every twenty of its files, and what is left of its
 request's thirty in any case. The database's server is told the same and ends what is left a second later. The person is
@@ -370,8 +370,8 @@ deletion. An upload is counted while its file is on its way to the store, with t
 most of a pool of ten (the admin's README, "Files" and the table beside `DB_MAX_CONNECTIONS`). `tests/waits/waits.py` has six people press
 Update twice each on files whose rows it holds, on the three servers: seven wait at the most, a stranger's sign-in page, an
 administrator's screens and a sign-out are answered meanwhile, and the twelve are told so while the rows are held still.
-The changes on the Media Settings screen are the exception. An administrator's two are counted at their door and in no
-turn, and have no time of their own but the database's.
+The changes on the Media Settings screen go the same way: an administrator's two are counted at their door, and each has
+its turn and eight seconds.
 
 `tests/waits/waits.py` asks it on the three servers: an author's deletion of two hundred files is kept on its way,
 and twelve saves of those files arrive from the same author. Eleven are refused at the door, one waits for a row, so
@@ -386,14 +386,16 @@ permanently" in a row, is told to send it again.
 Two changes of the same files wait for each other and meet in no deadlock. Where the database ends a change to
 break one all the same (another program of the application that holds the same rows in another order; the places
 between rows that MySQL and MariaDB hold beside the rows), or for a serialization failure, the library runs it
-again from the start, up to five times: `tests/waits/waits.py` makes such a deadlock with a second connection on
+again from the start, up to five times (`Access::tried_within` of the admin's), and all its tries together have the
+change's time: `tests/waits/waits.py` makes such a deadlock with a second connection on
 each of the three servers, for a save, and the save that was ended is answered as saved. An upload holds no row of
 the library's while it waits for one, so the two holds that ended an upload on MySQL and MariaDB end nothing now
 (the same test), and its file is never written a second time: only the short transaction of its item is run again.
 
 **A wait that the database itself ends is not run again.** The database waits for a row as long as
 whoever runs it lets it, and no longer than the change has: `innodb_lock_wait_timeout` on MySQL and MariaDB (fifty
-seconds as they come), `lock_timeout` on PostgreSQL, the busy timeout of SQLite. When it gives up (1205, 55P03, SQLite's busy), the change
+seconds as they come), `lock_timeout` on PostgreSQL. SQLite has one writer at a time, and a change that has not begun goes on
+waiting for it, however short the connection's own busy timeout. When the wait is given up (1205, 55P03, SQLite's busy), the change
 ends there, with nothing changed, and the person is told in the form their address answers a refusal: a save's
 form comes back with what was typed and "Nothing was saved: this file is being changed by someone else just now.
 Try again in a moment."; a deletion and a change of the storages say the same as their notice. The status is the
@@ -407,8 +409,8 @@ each limit to two seconds on each of the three servers and holds a file's row fr
 a deletion are each answered after one wait, with those words, and nothing is changed; `tests/waits/places.py`
 asks the same of each change of the storages. Two limits end in the error page, with nothing changed.
 PostgreSQL's `transaction_timeout` closes the connection, and the library can't tell that from a connection that was
-lost. And on SQLite with the sessions in the database, a writer that is held for longer than two busy timeouts (ten
-seconds as it comes) lets the library say its words and then has the framework's own saving of the session fail.
+lost. And on SQLite with the sessions in the database, a writer that is held for longer than the change's eight seconds and one
+busy timeout more (thirteen seconds as it comes) lets the library say its words and then has the framework's own saving of the session fail.
 (Run again as a deadlock is, a save and a deletion were answered
 with the error page after five waits: ten seconds on MariaDB with the limit at two, which is four minutes at that
 server's own fifty.)

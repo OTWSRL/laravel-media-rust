@@ -87,7 +87,7 @@ const AT_THE_SAME_MOMENT: &str = "Nothing was saved: another change to the stora
 const NO_LONGER_THERE: &str = "That storage is no longer there.";
 
 /// What a change of the storages is told that ended with nothing changed, at no fault of what
-/// was sent.
+/// was sent, or that may have been made and may not.
 fn not_now(why: NotNow) -> String {
     why.said("Nothing was changed", "the storages are")
 }
@@ -95,12 +95,15 @@ fn not_now(why: NotNow) -> String {
 /// The same, when that is why the database ended a change of `actor`'s, which the log then says.
 fn ended_by_the_database(actor: i64, error: &laravel::Error) -> Option<String> {
     let why = actor::not_now(error)?;
-    tracing::warn!(
-        actor = %actor,
-        reason = %error,
-        "Media: a change of the storages was ended by the database, which would not wait longer, and nothing was \
-         changed"
-    );
+    // One that may have been made has its own line, which says so.
+    if why != NotNow::Unknown {
+        tracing::warn!(
+            actor = %actor,
+            reason = %error,
+            "Media: a change of the storages was ended by the database, which would not wait longer, and nothing was \
+             changed"
+        );
+    }
 
     Some(not_now(why))
 }
@@ -823,7 +826,7 @@ impl<U: AdminUser> Resource for Storage<U> {
 
         let add = async move {
             let _turn = turn;
-            let saved = actor::change(async |_| {
+            let saved = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
                 let held = place::held().await?;
                 still_allowed::<U>(&arrived).await?;
                 // Asked again where it is written, behind the hold: two administrators may be
@@ -856,7 +859,21 @@ impl<U: AdminUser> Resource for Storage<U> {
 
                 Ok(Ok(place.id))
             })
-            .await;
+            .await
+            .and_then(|made| {
+                made.said(|saved, kept| {
+                    if let Ok(id) = saved {
+                        tracing::warn!(
+                            actor = %arrived.id,
+                            storage = %id,
+                            served_from = %proven.served_from,
+                            takes_new_files = use_now,
+                            kept,
+                            "Media: a storage was added"
+                        );
+                    }
+                })
+            });
             let id = match saved {
                 Ok(Ok(id)) => id,
                 Ok(Err(invalid)) => return Ok(Err(invalid)),
@@ -868,13 +885,6 @@ impl<U: AdminUser> Resource for Storage<U> {
                     None => return Err(error),
                 },
             };
-            tracing::warn!(
-                actor = %arrived.id,
-                storage = %id,
-                served_from = %proven.served_from,
-                takes_new_files = use_now,
-                "Media: a storage was added"
-            );
 
             Ok(Ok(id.to_string()))
         };
@@ -970,7 +980,7 @@ impl<U: AdminUser> Resource for Storage<U> {
 
         let save = async move {
             let _turn = turn;
-            let saved = actor::change(async |_| {
+            let saved = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
                 let held = place::held().await?;
                 still_allowed::<U>(&arrived).await?;
                 if !held.unread().is_empty() {
@@ -998,25 +1008,29 @@ impl<U: AdminUser> Resource for Storage<U> {
 
                 Ok(Some(Ok(())))
             })
-            .await;
-            let saved = match saved {
-                Ok(saved) => saved,
-                Err(error) => match ended_by_the_database(arrived.id, &error) {
-                    Some(said) => return Ok(Some(Err(Invalid::form(said)))),
-                    None => return Err(error),
-                },
-            };
-            if matches!(saved, Some(Ok(()))) {
-                tracing::warn!(
-                    actor = %arrived.id,
-                    storage = %id,
-                    served_from = %proven.served_from,
-                    served_from_before = %place.served_from,
-                    "Media: a storage's settings were saved"
-                );
-            }
+            .await
+            .and_then(|made| {
+                made.said(|saved, kept| {
+                    if matches!(saved, Some(Ok(()))) {
+                        tracing::warn!(
+                            actor = %arrived.id,
+                            storage = %id,
+                            served_from = %proven.served_from,
+                            served_from_before = %place.served_from,
+                            kept,
+                            "Media: a storage's settings were saved"
+                        );
+                    }
+                })
+            });
 
-            Ok(saved)
+            match saved {
+                Ok(saved) => Ok(saved),
+                Err(error) => match ended_by_the_database(arrived.id, &error) {
+                    Some(said) => Ok(Some(Err(Invalid::form(said)))),
+                    None => Err(error),
+                },
+            }
         };
 
         actor::to_the_end(save, |why| Ok(Some(Err(Invalid::form(not_now(why)))))).await
@@ -1170,7 +1184,7 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
 
     let choice = async move {
         let _turn = turn;
-        let changed = actor::change(async |_| {
+        let changed = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
             let held = place::held().await?;
             still_allowed::<U>(&arrived).await?;
             if !held.unread().is_empty() {
@@ -1213,31 +1227,33 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
 
             Ok(Ok((place, changed)))
         })
-        .await;
-        let (place, changed) = match changed {
-            Ok(Ok(done)) => done,
-            Ok(Err(why)) => return Ok(Err(why)),
-            Err(error) if actor::said_twice(&error) => return Ok(Err(AT_THE_SAME_MOMENT.to_owned())),
-            Err(error) => match ended_by_the_database(arrived.id, &error) {
-                Some(said) => return Ok(Err(said)),
-                None => return Err(error),
-            },
-        };
-        // Said when it was changed, and not when what was chosen took new files already.
-        if changed {
-            let (storage, served_from) = match place {
-                Some((id, served_from)) => (id.to_string(), served_from),
-                None => (ENVIRONMENT.to_owned(), "as the server is set up".to_owned()),
-            };
-            tracing::warn!(
-                actor = %arrived.id,
-                storage = %storage,
-                served_from = %served_from,
-                "Media: where new files are stored was changed"
-            );
-        }
+        .await
+        .and_then(|made| {
+            made.said(|chosen, kept| {
+                // Said when it was changed, and not when what was chosen took new files already.
+                let Ok((place, true)) = chosen else { return };
+                let (storage, served_from) = match place {
+                    Some((id, served_from)) => (id.to_string(), served_from.as_str()),
+                    None => (ENVIRONMENT.to_owned(), "as the server is set up"),
+                };
+                tracing::warn!(
+                    actor = %arrived.id,
+                    storage = %storage,
+                    served_from = %served_from,
+                    kept,
+                    "Media: where new files are stored was changed"
+                );
+            })
+        });
 
-        Ok(Ok(()))
+        match changed {
+            Ok(chosen) => Ok(chosen.map(|_| ())),
+            Err(error) if actor::said_twice(&error) => Ok(Err(AT_THE_SAME_MOMENT.to_owned())),
+            Err(error) => match ended_by_the_database(arrived.id, &error) {
+                Some(said) => Ok(Err(said)),
+                None => Err(error),
+            },
+        }
     };
 
     actor::to_the_end(choice, |why| Ok(Err(not_now(why)))).await
@@ -1252,7 +1268,7 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
 async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> laravel::Result<Notice> {
     let removal = async move {
         let _turn = turn;
-        let removed = actor::change(async |_| {
+        let removed = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
             let held = place::held().await?;
             still_allowed::<U>(&arrived).await?;
             if !held.unread().is_empty() {
@@ -1289,22 +1305,23 @@ async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> lara
 
             Ok(Ok(found))
         })
-        .await;
-        let removed = match removed {
-            Ok(removed) => removed,
-            Err(error) => match ended_by_the_database(arrived.id, &error) {
-                Some(said) => return Ok(Notice::error(said)),
-                None => return Err(error),
-            },
-        };
+        .await
+        .and_then(|made| {
+            made.said(|removed, kept| {
+                if let Ok(removed) = removed {
+                    tracing::warn!(actor = %arrived.id, storages = ?removed, kept, "Media: storages were removed");
+                }
+            })
+        });
 
-        Ok(match removed {
-            Ok(removed) => {
-                tracing::warn!(actor = %arrived.id, storages = ?removed, "Media: storages were removed");
-                Notice::success("Storage removed.")
-            }
-            Err(why) => Notice::error(why),
-        })
+        match removed {
+            Ok(Ok(_)) => Ok(Notice::success("Storage removed.")),
+            Ok(Err(why)) => Ok(Notice::error(why)),
+            Err(error) => match ended_by_the_database(arrived.id, &error) {
+                Some(said) => Ok(Notice::error(said)),
+                None => Err(error),
+            },
+        }
     };
 
     actor::to_the_end(removal, |why| Ok(Notice::error(not_now(why)))).await
