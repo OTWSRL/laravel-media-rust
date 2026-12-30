@@ -312,6 +312,8 @@ test('an administrator chooses where new files are kept, and a bucket is not add
     await expect(page.getByText('Tick the box to store new files on this server')).toBeVisible();
     await box.check();
     await page.getByRole('button', { name: 'Update storage' }).click();
+    // The words about the box go as the form is sent. This is said once it is saved.
+    await expect(page.getByText('Storage updated.')).toBeVisible();
     await expect(page.getByText('Tick the box to store new files on this server')).toHaveCount(0);
     await page.goto('/admin/media-settings');
     await expect(disk).toContainText('Stored here since');
