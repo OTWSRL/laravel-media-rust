@@ -1390,6 +1390,19 @@ def a_change_the_server_ends_to_break_a_deadlock_is_run_again():
     print(f"A deadlock made on purpose on {SERVER}: the server ended {ended}, and the change it ended was run again.")
 
 
+read_so_far = 0
+
+
+def logged():
+    """What the site has logged since this was last asked."""
+    global read_so_far
+    with open(os.path.join(FOLDER, "site.log"), encoding="utf-8") as log:
+        log.seek(read_so_far)
+        lines = log.readlines()
+        read_so_far = log.tell()
+    return lines
+
+
 def said_to(session):
     """What the change this session sent last was told: the form it was sent back to, or the
     notice of an action, as the next page of the admin shows them."""
@@ -1482,12 +1495,14 @@ def a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again(ki
         holds(scenario, "a save that meets no held row is saved",
               control.status in (302, 303) and BEING_CHANGED not in after and OUT_OF_TIME not in after, str(control.status))
         held = hold_row("media_items", held_file)
-        answers = {}
+        logged()
+        answers, given = {}, {}
 
         def sent(what, request):
             started = time.time()
             try:
-                status = request().status
+                given[what] = request()
+                status = given[what].status
             except OSError as error:
                 status = type(error).__name__
             answers[what] = (status, round(time.time() - started, 2))
@@ -1498,19 +1513,30 @@ def a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again(ki
             sent("save", lambda: call(
                 saver, "PUT", f"/admin/media/{held_file}/edit", [("values[title]", f"Waited {mark}")], timeout=90))
             sent("deletion", lambda: call(
-                deleter, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", other), ("ids[]", held_file)], timeout=90))
+                deleter, "POST", "/admin/media/bulk", [("action", "delete"), ("ids[]", other), ("ids[]", held_file)],
+                inertia=True, timeout=90))
         finally:
             held.release(keep=False)
-        for what, session in (("save", saver), ("deletion", deleter)):
+        # The save is sent back to its form. The deletion's page stays as it stands, with what is ticked, and says what it is
+        # answered with: a 409 for a row that another change holds, a 504 at the end of the time.
+        told_of = {"save": lambda: said_to(saver), "deletion": lambda: given["deletion"].json()["message"]}
+        refused = {"save": (302, 303), "deletion": (409 if words["deletion"] == BEING_CHANGED else 504,)}
+        for what in ("save", "deletion"):
             status, took = answers.get(what, (None, 0))
-            holds(scenario, f"the {what} is answered as a refusal of its own form, not with the error page",
-                  status in (302, 303), str(status))
+            holds(scenario, f"the {what} is answered as a refusal of its own, not with the error page",
+                  status in refused[what], str(status))
             # One wait of the limit: under two of them, with room for a busy machine.
             holds(scenario, f"the {what} waited once for the limit, and was not run again",
                   limits[what] - 0.5 <= took < 2 * limits[what] - 0.3, f"{took} s with a limit of {limits[what]} s")
-            told = said_to(session)
+            told = told_of[what]()
             holds(scenario, f"the {what} is told that \"{words[what]}\" and nothing else, and to try again",
                   words[what] in told and (BEING_CHANGED in told) != (OUT_OF_TIME in told) and "ry again" in told, told[:300])
+        # Once, and with whose it was and which files, whether the framework reports the answer or the package logs it.
+        lines = [line for line in logged() if "Media: a deletion" in line or "Nothing was deleted" in line]
+        check(scenario, "how often the log has the deletion", len(lines), 1)
+        named = [str(name) for name in (held_file, other, user("editor@example.test"))]
+        holds(scenario, "the log says whose deletion it was, and of which files",
+              any(all(name in line for name in named) for line in lines), str(lines)[:600])
         check(scenario, "the held file's title afterwards", item(held_file), title)
         check(scenario, "the other file of the deletion afterwards", item(other), f"Beside {mark}")
         check(scenario, "what waits at the server afterwards", waiting(), 0)

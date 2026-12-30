@@ -398,8 +398,11 @@ seconds as they come), `lock_timeout` on PostgreSQL. SQLite has one writer at a 
 waiting for it, however short the connection's own busy timeout. When the wait is given up (1205, 55P03, SQLite's busy), the change
 ends there, with nothing changed, and the person is told in the form their address answers a refusal: a save's
 form comes back with what was typed and "Nothing was saved: this file is being changed by someone else just now.
-Try again in a moment."; a deletion and a change of the storages say the same as their notice. The status is the
-one a refused form has, not `503`: the admin draws a status of its own as its error page and takes the form away.
+Try again in a moment."; a deletion says the same where the list stands, which keeps what is ticked, and a change of
+the storages says it as its notice. To a program that asks for a deletion as JSON the answer is a `409`, or a `504`
+where time ran out, with these words as its `message` and `nothing_changed`. Until 0.1 it was sent to the list with a `302`, as
+after a deletion that was made. The log has one line of it, with who asked, which files, and what ended it: a warning, or an
+error where time ran out.
 A database can also limit how long one statement takes, a wait included: `statement_timeout` on PostgreSQL (57014),
 `max_statement_time` on MariaDB (1969), and `max_execution_time` on MySQL (3024), which ends a reading and so a
 save at its first statement. The statement may have waited for someone, or the database was slow, and it doesn't

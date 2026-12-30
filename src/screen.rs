@@ -2,6 +2,7 @@
 //! screen, and deleting.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +15,7 @@ use laravel::prelude::Request;
 use laravel::time::Timestamp;
 use otwdesign_admin::{
     Action, AdminUser, Attachment, Boxes, BulkAction, Column, Field, Filter, Invalid, ListQuery, Listing, NotKnown,
-    Notice, Resource, Row, UploadPlace, Uploads, Values,
+    Notice, Resource, Row, Unmade, UploadPlace, Uploads, Values,
 };
 use spatie_medialibrary::{Media, MediaLibrary, MediaRecord, ModelRef};
 
@@ -478,8 +479,28 @@ fn deletion_takes(files: usize) -> u16 {
 }
 
 /// The same of a deletion.
-fn deletion_not_now(why: NotNow) -> Notice {
-    Notice::error(why.said("Nothing was deleted", "one of these files is"))
+fn deletion_not_now(why: NotNow) -> String {
+    why.said("Nothing was deleted", "one of these files is")
+}
+
+/// What a deletion of `ids` that `actor` asked for, and that `ended` with `error`, is answered with: the list stays as it
+/// stands, with all that is ticked. The log has one line of it, which says whose it was, of which files, and what ended it.
+/// The framework writes that line for a `504`, and nobody else does for a `409`.
+fn not_deleted(ended: Unmade, why: NotNow, actor: i64, ids: &impl Debug, error: &laravel::Error) -> laravel::Error {
+    let answer = ended.said(deletion_not_now(why));
+    if answer.status().is_server_error() {
+        return answer.context(format!(
+            "Media: a deletion of the files {ids:?} that {actor} asked for ended with: {error}"
+        ));
+    }
+    tracing::warn!(
+        %actor,
+        items = ?ids,
+        reason = %error,
+        "Media: a deletion could not wait longer for the database, and nothing was deleted"
+    );
+
+    answer
 }
 
 /// What a person is told when the site's database can't keep a character they sent.
@@ -1293,18 +1314,9 @@ impl<U: AdminUser> Resource for Library<U> {
                         // The database waited for a file's row as long as it waits, ran out of
                         // the time it gives a statement, or ended the deletion to break a
                         // deadlock each time it was tried: nothing was deleted, and the person
-                        // is told to try again.
-                        if let Some(why) = actor::not_now(&error) {
-                            if why != NotNow::Unknown {
-                                tracing::warn!(
-                                    actor = %arrived.id,
-                                    items = ?ids,
-                                    reason = %error,
-                                    "Media: a deletion could not wait longer for the database, and nothing was deleted"
-                                );
-                            }
-
-                            return Ok(deletion_not_now(why));
+                        // is told to try again, on the page as it stands, with all that is ticked.
+                        if let (Some(ended), Some(why)) = (Unmade::of(&error), actor::not_now(&error)) {
+                            return Err(not_deleted(ended, why, arrived.id, &ids, &error));
                         }
                         // A file's place can't be used at this moment: nothing was deleted, on
                         // any queue, and the person is told who can look.
@@ -1375,7 +1387,7 @@ impl<U: AdminUser> Resource for Library<U> {
             })
         };
 
-        actor::to_the_end(deletion, |why| Ok(deletion_not_now(why))).await
+        actor::to_the_end(deletion, |why| Ok(Notice::error(deletion_not_now(why)))).await
     }
 }
 
@@ -1576,6 +1588,28 @@ async fn delete<U: AdminUser>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deletion_that_came_to_nothing_is_reported_by_whose_it_was_and_of_which_files() {
+        let of = |ended, why| {
+            let answer = not_deleted(ended, why, 5, &[7, 9], &laravel::Error::msg("what ended it"));
+            let says: Vec<String> = answer.chain().map(ToString::to_string).collect();
+
+            (answer.status().as_u16(), says)
+        };
+        let line = "Media: a deletion of the files [7, 9] that 5 asked for ended with: what ended it";
+        for (ended, why) in [
+            (Unmade::OutOfTime, NotNow::OutOfTime),
+            (Unmade::NotKnown, NotNow::Unknown),
+        ] {
+            assert_eq!(of(ended, why), (504, vec![line.to_owned(), deletion_not_now(why)]));
+        }
+        // The framework reports none of these: they are logged here.
+        for ended in [Unmade::InTheWay, Unmade::WaitedInVain] {
+            let words = deletion_not_now(NotNow::BeingChanged);
+            assert_eq!(of(ended, NotNow::BeingChanged), (409, vec![words]));
+        }
+    }
 
     #[test]
     fn an_id_is_a_key_written_in_plain_digits() {
