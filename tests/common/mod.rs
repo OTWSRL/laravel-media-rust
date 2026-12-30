@@ -333,7 +333,8 @@ pub async fn set_up_on_a_database_of_its_own(
     Ok(app)
 }
 
-fn host_on(url: &str, media: otwdesign_media::MediaServiceProvider<Account>) -> ApplicationBuilder {
+/// The same host on the database at `url`, as it is: nothing makes its tables or puts it back.
+pub fn host_on(url: &str, media: otwdesign_media::MediaServiceProvider<Account>) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_env("DB_CONNECTION", database().0)

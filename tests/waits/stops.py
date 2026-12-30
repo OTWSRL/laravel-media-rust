@@ -28,10 +28,10 @@ The moments, and how each is held open:
 And on SQLite, whose one writer this test can hold: what each door is answered when the copy is
 stopping and the change can't be begun any more.
 
-Last, what a stop leaves that comes to its deadline, two seconds here: the README says it, and its
-own words are run. An upload cut between the two commits leaves its file and Spatie's record of it
-with no item; the README's query for each database names exactly that record, once it is an hour
-old, and the README's command removes it and its file. A large file cut on its way to the store,
+Last, what a stop leaves that comes to its deadline, two seconds here, as the README says it. An
+upload cut between the two commits leaves its file and Spatie's record of it with no item;
+`media:leftovers` names exactly that record, once it is a day old, and removes it and its file when
+it is told to. A large file cut on its way to the store,
 there or by a kill, can leave an unfinished upload in the bucket, and leaves nothing else.
 
 And what is left that no record names, or that a record names and isn't there. A copy killed once an
@@ -39,7 +39,7 @@ upload's file is written, with Spatie's transaction open, leaves the file alone;
 a size is written, and before it is written down, leaves that size beside the one the next try makes.
 Spatie's sweep of the record's folder removes each, and nothing else there. And where the database
 goes away while an item waits to be written, the file is taken back and Spatie's record of it stays:
-the README's query names it, and the README's command removes it.
+`media:leftovers` names it as well, and removes it.
 
 The store's key and secret come in MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET and the test
 accounts' password in WAITS_PASSWORD; none is printed.
@@ -47,6 +47,7 @@ accounts' password in WAITS_PASSWORD; none is printed.
 import asyncio
 import json
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -582,28 +583,24 @@ def a_change_that_cant_be_begun_any_more(copy, author, admin, place):
     w.check("a change that can't be begun any more", "the file's title", w.item(key), "Stays as it is")
 
 
-def the_readmes_query():
-    """The query the README gives for this test's database: the SQL whose first line names it."""
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "README.md"), encoding="utf-8") as readme:
-        blocks = [block.split("```")[0] for block in readme.read().split("```sql\n")[1:]]
-    name = {"postgres": "PostgreSQL", "mysql": "MySQL", "mariadb": "MariaDB", "sqlite": "SQLite"}[w.SERVER]
-    found = [block for block in blocks if name in block.splitlines()[0]]
-    if len(found) != 1:
-        raise RuntimeError(f"the README has {len(found)} queries for {name}")
-    return " ".join(line for line in found[0].splitlines()[1:]).strip().rstrip(";")
+def left_over(*arguments):
+    """The records that `media:leftovers` names, by their keys, in the order it names them."""
+    done = subprocess.run([w.SITE, "media:leftovers", *arguments], cwd=w.FOLDER, env=slow.environment(), capture_output=True,
+                          text=True, timeout=120)
+    if done.returncode != 0:
+        raise RuntimeError(f"media:leftovers ended with {done.returncode}: {done.stderr.strip()[-300:]}")
+    return re.findall(r"^(\d+)  \d+ days?  ", done.stdout, re.M)
 
 
-def an_hour_older(record):
-    """Has a record of Spatie's say that it was made two hours before it was."""
-    earlier = int(time.time()) - 7200
-    w.sql({"postgres": f"update media set data = jsonb_set(data::jsonb, '{{created_at}}', '{earlier}')::json where id = {record}"}.get(
-        w.SERVER, f"update media set data = json_set(data, '$.created_at', {earlier}) where id = {record}"))
+def two_days_older(record):
+    """Has a record of Spatie's say that it was made two days ago."""
+    w.sql(w.made(record, 2 * 24 * 3600))
 
 
 def what_a_stop_leaves_at_its_deadline(copy, store, author):
     scenario = "a stop at its deadline, between the two commits"
     healthy = w.uploaded(author, "Whole and old.pdf")
-    an_hour_older(w.media_of(healthy))
+    two_days_older(w.media_of(healthy))
     copy.program.terminate()
     copy.ended(30)
     copy.start(SERVER_SHUTDOWN_TIMEOUT="2")
@@ -629,15 +626,14 @@ def what_a_stop_leaves_at_its_deadline(copy, store, author):
     left = moved(before)
     w.check(scenario, "what it left", left, {"records": 1, "files": 1, "records without an item": 1})
     record = w.sql(f"select id from media where id > {newest}")
-    query = the_readmes_query()
-    w.check(scenario, "what the README's query names while the record is young", w.sql(query), "")
-    an_hour_older(record)
-    w.check(scenario, "what it names once the record is old", w.sql(query), record)
-    slow.site("media-library:clear", "media_item", "--ids", record, "--force")
-    slow.site("queue:work", "--sleep=0", "--queue=media,default,media-sizes", "--stop-when-empty")
-    w.check(scenario, "what is left once the README's command and a worker have run", moved(before), {})
-    w.check(scenario, "what the query names afterwards", w.sql(query), "")
-    print(f"  {scenario}: the copy went on for {took} s and left {left}; the README's query named record {record} alone")
+    w.check(scenario, "what media:leftovers names while the record is young", left_over(), [])
+    two_days_older(record)
+    w.check(scenario, "what it names once the record is old", left_over(), [record])
+    w.check(scenario, "what it names as it removes it", left_over("--delete"), [record])
+    worked()
+    w.check(scenario, "what is left once a worker has run", moved(before), {})
+    w.check(scenario, "what it names afterwards", left_over(), [])
+    print(f"  {scenario}: the copy went on for {took} s and left {left}; media:leftovers named record {record} alone")
 
     copy.start(SERVER_SHUTDOWN_TIMEOUT="2")
 
@@ -714,7 +710,7 @@ def what_a_kill_leaves_that_no_record_names(copy, store, author):
     copy.start()
     worked()
     w.check(scenario, "what it left, once a worker has run", moved(before), {"files": 1})
-    w.check(scenario, "what the README's query names", w.sql(the_readmes_query()), "")
+    w.check(scenario, "what media:leftovers names", left_over(), [])
     left = paths() - there
     for path in left:
         swept(path)
@@ -778,12 +774,12 @@ def what_is_left_when_the_database_goes_as_the_item_is_written(author):
     w.holds(scenario, "the upload was not answered as taken", bool(answers) and answers[0] >= 500, str(answers))
     w.check(scenario, "what it left", moved(before), {"records": 1, "records without an item": 1})
     record = w.sql(f"select id from media where id > {newest}")
-    an_hour_older(record)
-    w.check(scenario, "what the README's query names", w.sql(the_readmes_query()), record)
-    slow.site("media-library:clear", "media_item", "--ids", record, "--force")
+    two_days_older(record)
+    w.check(scenario, "what media:leftovers names", left_over(), [record])
+    w.check(scenario, "what it names as it removes it", left_over("--delete"), [record])
     worked()
-    w.check(scenario, "what is left once the README's command and a worker have run", moved(before), {})
-    print(f"  {scenario}: the upload was answered {answers[0]}; the record stayed without its file, and the README's command removed it")
+    w.check(scenario, "what is left once a worker has run", moved(before), {})
+    print(f"  {scenario}: the upload was answered {answers[0]}; the record stayed without its file, and media:leftovers removed it")
 
 
 def main():

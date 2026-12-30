@@ -31,6 +31,9 @@ What is asked:
   its limit on a statement's time, whose words don't say that someone else holds the file.
 - An upload that is refused when its file is written leaves no file in the store, and no size of
   it that a worker writes down while the upload is taken back.
+- `media:leftovers --delete` waits for a record it is about to remove. An item that arrives
+  meanwhile keeps it, and so does a record that says by then that it is young. One that is held for
+  too long is named, and the next is removed. Two runs at once remove a record once.
 - Spatie's own command for clearing media, run as a program, takes the library's items with
   their media.
 
@@ -1588,6 +1591,112 @@ def a_size_written_while_its_upload_is_taken_back_is_not_left_in_the_store():
     check(scenario, "what the store still holds of the picture", files_of(media), [])
 
 
+def made(record, seconds_ago):
+    """The statement that has a record of Spatie's say that it was made `seconds_ago`."""
+    then = int(time.time()) - seconds_ago
+    said = {"postgres": f"jsonb_set(data::jsonb, '{{created_at}}', '{then}')::json"}.get(
+        SERVER, f"json_set(data, '$.created_at', {then})")
+    return f"update media set data = {said} where id = {int(record)}"
+
+
+def leftovers_removed():
+    """`media:leftovers --delete`, run as a program of its own."""
+    environment = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    return subprocess.Popen([SITE, "media:leftovers", "--delete"], cwd=FOLDER, env=environment, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+
+def ended(run):
+    """How a run ended, and what it said."""
+    out, error = run.communicate(timeout=60)
+    return run.returncode, out + error
+
+
+def what_a_leftover_becomes_while_its_removal_waits():
+    """A record with no item is held by a second connection. `media:leftovers --delete` lists it and
+    waits for it. By the time it is let go, its item has arrived; or the record says that it is
+    young; or, for the control, nothing has happened. Then one is not let go in time, and another is
+    behind it. Last, two runs wait for one record."""
+    arts = sign_in("author@example.test")
+    two_days = 2 * 24 * 3600
+
+    def left(name):
+        """A record whose item isn't there, and the item as it was, in a table of its own."""
+        key = uploaded(arts, f"{name} {uuid.uuid4().hex[:6]}.pdf")
+        record = media_of(key)
+        sql("drop table if exists waits_put_away")
+        sql(f"create table waits_put_away as select * from media_items where id = {key}")
+        sql(f"delete from media_items where id = {key}")
+        sql(made(record, two_days))
+        return key, record
+
+    def there(record):
+        return sql(f"select count(*) from media where id = {record}"), len(files_of(record))
+
+    for what, by_then, says, kept in [
+            ("its item arrives", "insert into media_items select * from waits_put_away", "is not left over any more. It stays.", True),
+            ("it turns out to be young", "young", "is not left over any more. It stays.", True),
+            ("nothing happens", None, "1 removed.", False)]:
+        scenario = f"media:leftovers, and while it waits {what}"
+        key, record = left("Late")
+        held = hold_row("media", record)
+        before = waiting()
+        run = leftovers_removed()
+        try:
+            until_waiting(before + 1, scenario)
+            if by_then == "young":
+                held.say(made(record, 60))
+            elif by_then:
+                sql(by_then)
+        finally:
+            held.release()
+        code, said = ended(run)
+        holds(scenario, "it listed the record before it waited", f"{record}  2 days" in said, said[-300:])
+        holds(scenario, "what it said", says in said, said[-300:])
+        check(scenario, "how it ended", code, 0)
+        worker("--queue=media,default,media-sizes", "--stop-when-empty").wait(timeout=180)
+        check(scenario, "the record and its files afterwards", there(record), ("1", 1) if kept else ("0", 0))
+        check(scenario, "whether the item is there", item(key) is not None, (by_then or "").startswith("insert"))
+
+    scenario = "media:leftovers, and the record is held for longer than it waits"
+    (_, stuck), (_, other) = left("Stuck"), left("Other")
+    held = hold_row("media", stuck)
+    before = waiting()
+    run = leftovers_removed()
+    try:
+        until_waiting(before + 1, scenario)
+        code, said = ended(run)
+    finally:
+        held.release()
+    check(scenario, "how it ended", code, 1)
+    holds(scenario, "it names the one that it could not remove", f"{stuck} could not be removed" in said, said[-300:])
+    worker("--queue=media,default,media-sizes", "--stop-when-empty").wait(timeout=180)
+    check(scenario, "that record and its files, and the other's", there(stuck) + there(other), ("1", 1, "0", 0))
+    # Left to the last scenario, which empties the library.
+    sql(made(stuck, 60))
+
+    scenario = "media:leftovers, twice at once"
+    _, record = left("Once")
+    held = hold_row("media", record)
+    before = waiting()
+    runs = []
+    try:
+        for more in (1, 2):
+            runs.append(leftovers_removed())
+            until_waiting(before + more, scenario)
+    finally:
+        held.release()
+    answers = [ended(run) for run in runs]
+    check(scenario, "how both ended", [code for code, _ in answers], [0, 0])
+    check(scenario, "how many removed it", sum("1 removed." in said for _, said in answers), 1)
+    check(scenario, "how many found it removed", sum("was removed by someone else meanwhile" in said for _, said in answers), 1)
+    check(scenario, "removals that were queued", sql("select count(*) from jobs"), "1")
+    worker("--queue=media,default,media-sizes", "--stop-when-empty").wait(timeout=180)
+    check(scenario, "the record and its files afterwards", there(record), ("0", 0))
+    check(scenario, "work that failed", sql("select count(*) from failed_jobs"), "0")
+    sql("drop table waits_put_away")
+
+
 def files_in_the_store():
     """How many files the store holds, of every item."""
     return sum(len(names) for _, _, names in os.walk(os.path.join(FOLDER, "storage", "app", "public")))
@@ -1639,6 +1748,7 @@ def main():
     a_size_written_while_its_upload_is_taken_back_is_not_left_in_the_store()
     a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again("wait")
     a_wait_the_server_ends_is_answered_after_one_wait_with_words_to_try_again("statement")
+    what_a_leftover_becomes_while_its_removal_waits()
     spaties_own_command_takes_the_items_with_their_media()
 
     if wrong:

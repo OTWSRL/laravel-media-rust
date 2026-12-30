@@ -198,8 +198,8 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   moment is removed with the file (`tests/waits/waits.py`, on the three servers, with a worker held at that
   moment). Were the item there all the same, it would go with the record. Taking an upload back runs four
   queries, and what the queue writes. Where the database goes away at just that moment, the file is removed and
-  the record can't be: it stays, with no item, and names a file that is gone (`tests/waits/stops.py`). The query
-  below finds it, and the command beside the query removes it.
+  the record can't be: it stays, with no item, and names a file that is gone (`tests/waits/stops.py`).
+  `media:leftovers`, below, finds it and removes it.
 - *The database doesn't say whether it kept the item*, as when a connection is cut during a commit, or when the
   commit takes longer than the five seconds it is waited for. The item is then written once more, and that settles it:
   the table takes one item of an upload and no second, so the database has the second wait for the first, up to eight
@@ -210,7 +210,7 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   reads "The database did not say whether this file was stored. Look in the library before you send it again.", or,
   with the sessions in that same database while it is away, the framework's own error: it can't store the session
   either. Where the library doesn't list the file then, it lies in the store at an address that nobody was
-  told, and the query below finds its record.
+  told, and `media:leftovers` finds its record.
 - *Spatie's library itself fails once the file is written.* Its transaction is one that is idle while the file
   is on its way, and a database can end such a session by a limit of its own: PostgreSQL's
   `idle_in_transaction_session_timeout`, MariaDB's `idle_transaction_timeout`, a pooler's, a failover. The file is
@@ -251,33 +251,8 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   Spatie's commit, an upload can leave the file and nothing that names it ("Files that no record names", below). Cut
   between Spatie's commit and the item's, it leaves the file, at its public address, and Spatie's record of it, and
   no item; a worker makes a picture's sizes all the same. **No screen lists it, nothing removes it by itself, and the
-  log has no line about it.** Spatie's table names it, under the owner kind `media_item` and a key no item has. This
-  query finds every such record that is older than an hour, which no upload on its way is:
-
-  ```sql
-  -- PostgreSQL
-  select id from media where owner_kind = 'media_item'
-  and (data->>'created_at')::bigint < extract(epoch from now()) - 3600
-  and not exists (select 1 from media_items where media_items.owner::text = media.owner_id);
-  ```
-
-  ```sql
-  -- MySQL and MariaDB
-  select id from media where owner_kind = 'media_item'
-  and json_extract(data, '$.created_at') < unix_timestamp() - 3600
-  and not exists (select 1 from media_items where media_items.owner = cast(media.owner_id as signed));
-  ```
-
-  ```sql
-  -- SQLite
-  select id from media where owner_kind = 'media_item'
-  and json_extract(data, '$.created_at') < unixepoch() - 3600
-  and not exists (select 1 from media_items where media_items.owner = cast(media.owner_id as integer));
-  ```
-
-  Spatie's own command then removes a record and, by the worker, its file: `media-library:clear media_item --ids
-  <the record's key> --force`, with commas between several keys. `tests/waits/stops.py` cuts an upload so, reads the
-  query from here, and runs both, on each of the four databases.
+  log has no line about it.** `media:leftovers` finds it once it is a day old (`tests/waits/stops.py` cuts an
+  upload so and runs the command, on each of the four databases).
 - *A large file is cut on its way to a bucket*, by a kill or at the stop's deadline. A file of more than 8 MB is sent
   in parts, and what the store has of them can stay there as an unfinished upload, which no listing of files shows
   and a storage service charges for. Nothing in this package removes it: **that is the bucket's own to do, and the
@@ -294,6 +269,37 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
 
   (Both commands, and MinIO's own removal with its day set to twenty seconds, were run against MinIO; Amazon's rule was
   not run.)
+
+**`media:leftovers` lists the records of uploads that were never finished, and removes them.**
+
+```sh
+cargo run -- media:leftovers            # each one's key, its age, its size, and where its file lies
+cargo run -- media:leftovers --delete   # the same list, and then they are removed; the worker takes their files away
+```
+
+It names each record in Spatie's table of a file of this library that no item belongs to and that is older than a day,
+which no upload on its way is. Without `--delete` it changes nothing. It can run beside the site, and once a day
+(`schedule.command("media:leftovers --delete").daily()`).
+
+- *It removes a hundred at most by itself.* Where the table of items was emptied, or put back from an older backup, the
+  library's own files look just like this. So where it finds more than a hundred, or the library has no item at all,
+  it removes none, says how many there are, and ends with 1. Whoever has looked gives the number:
+  `media:leftovers --delete --at-most 5000`. It can't tell when a hundred or fewer are missing: after such a backup was
+  put back, read the list before it runs with `--delete` again.
+- *It asks again before it removes*: for the item and for the age, in a transaction that holds the record. An item that
+  arrives meanwhile keeps its record, and two runs at once remove a record once (`tests/waits/waits.py`, on the three
+  servers). One that can't be removed is named and keeps none of the others, and the run ends with 1.
+- *It leaves alone what isn't this library's.* If a model of the application's own is called `media_item` as well, its
+  files stay where they are in a collection of another name, or where the owner's key is below 2^30: the keys that
+  this library makes for its files are random numbers of 62 bits.
+- *It finds no file that no record names*: one whose copy was killed while the file was being stored, one the store
+  would not let go of to the last try, and a size whose worker was killed. Spatie's `media-library:clean` finds those,
+  once the library's files have a folder of their own, and only with the site and its workers stopped ("Files that no
+  record names", below). An unfinished upload of a large file is the bucket's own to remove.
+
+No page and no upload runs a statement for it, and it asks the store nothing. It reads a thousand records at a time, in
+two statements: 100,000 files took a second or less, and less than 45 MB of memory (a release build on an M2 Max, on
+each of the four databases).
 
 **It is a look, and it holds nothing.** The person's own row is read and not locked, so no request of theirs, and
 nobody else's, waits for a change of theirs: while one person's file of nine megabytes was nine seconds on its way

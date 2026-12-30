@@ -620,6 +620,58 @@ impl std::fmt::Display for StorageCantBeUsed {
 
 impl std::error::Error for StorageCantBeUsed {}
 
+/// The places that files of `media`, which are to be deleted, lie in and that are no longer among the
+/// library's: nothing reaches those files, now or later. The records are deleted, and that their files are
+/// left is said.
+///
+/// Each other place has to be one that files can be removed from. It is asked before anything is kept, by the
+/// keys' reading and the address as it is written, with no name looked up and no request to any store. A
+/// bucket whose keys can't be read at this moment, or whose address is not one the rules take, ends the
+/// deletion here, and the rows are as they were: gone from the library, its file would stay at its address with
+/// nothing that could ever remove it.
+///
+/// # Errors
+///
+/// Fails with [`StorageCantBeUsed`] for such a bucket.
+pub(crate) async fn out_of_reach(media: &[Media]) -> laravel::Result<Vec<i64>> {
+    let stored: BTreeSet<i64> = media
+        .iter()
+        .flat_map(|media| [place::place_of(&media.disk), place::place_of(&media.conversions_disk)])
+        .flatten()
+        .collect();
+    let mut left = Vec::new();
+    if !stored.is_empty() {
+        let places = place::places().await?;
+        let rules = crate::reach::Rules::of_application();
+        for key in stored {
+            match places.removal_from(key, &rules) {
+                Removal::Possible => {}
+                Removal::Gone => left.push(key),
+                Removal::NotNow(why) => return Err(StorageCantBeUsed(key, why).into()),
+            }
+        }
+    }
+
+    Ok(left)
+}
+
+/// Has `queued` say, once the transaction is kept, whether all that waited for that was done: Spatie's
+/// library queues the removal of deleted files then. What waits for a commit is done in the order it was
+/// asked for, and nothing of it after what failed, so this is asked for last.
+pub(crate) async fn notes_the_queueing(
+    transaction: &mut Transaction<'_>,
+    queued: &Arc<AtomicBool>,
+) -> laravel::Result<()> {
+    let queued = Arc::clone(queued);
+    transaction
+        .after_commit(async move || {
+            queued.store(true, Ordering::Release);
+
+            Ok(())
+        })
+        .await
+}
+
 /// What a person is told when the library's storage can't be used at this moment, after `what
 /// happened`: the reason, when the Media Settings screen is theirs to see, and otherwise only
 /// that an administrator has to look. The reason goes to the log in either case.
@@ -1172,16 +1224,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 let done = actor::change_in_turn(Some(&arrived), seconds, async |transaction: &mut Transaction<'_>| {
                     let each_by_itself = holds_what_it_looks_at(transaction.driver());
                     let deleted = delete::<U>(&arrived, &theirs, each_by_itself).await?;
-                    // What waits for the commit is done in the order it was asked for, and nothing
-                    // of it after what failed. This is the last of it.
-                    let queued = Arc::clone(&queued);
-                    transaction
-                        .after_commit(async move || {
-                            queued.store(true, Ordering::Release);
-
-                            Ok(())
-                        })
-                        .await?;
+                    notes_the_queueing(transaction, &queued).await?;
 
                     Ok(deleted)
                 })
@@ -1467,33 +1510,9 @@ async fn delete<U: AdminUser>(
     if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
         laravel::abort!(403);
     }
-    // Each file's place has to be one its files can be removed from: asked before anything is
-    // kept, by the keys' reading and the address as it is written, with no name looked up and
-    // no request to any store. A bucket whose keys can't be read at this moment, or whose
-    // address is not one the rules take, ends the deletion here, and the rows are as they were: gone from
-    // the library, its file would stay at its address with nothing that could ever remove it.
-    // A place the table no longer holds can be reached by nothing, now or later: its files'
-    // items are deleted, and that their files are left is said.
-    //
     // It is asked here and not earlier in the transaction: the places are a plain reading,
     // and the first plain reading has to come after the rows are held (see `hold_media`).
-    let stored: BTreeSet<i64> = media
-        .iter()
-        .flat_map(|media| [place::place_of(&media.disk), place::place_of(&media.conversions_disk)])
-        .flatten()
-        .collect();
-    let mut left = Vec::new();
-    if !stored.is_empty() {
-        let places = place::places().await?;
-        let rules = crate::reach::Rules::of_application();
-        for key in stored {
-            match places.removal_from(key, &rules) {
-                Removal::Possible => {}
-                Removal::Gone => left.push(key),
-                Removal::NotNow(why) => return Err(StorageCantBeUsed(key, why).into()),
-            }
-        }
-    }
+    let left = out_of_reach(&media).await?;
     // Spatie's library forgets each file's media and queues the removal of its files, in this
     // transaction: a worker deletes the file and its sizes once the row is gone for good.
     let library = laravel::resolve::<MediaLibrary>().await?;

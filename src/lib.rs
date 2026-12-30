@@ -24,6 +24,7 @@ mod intake;
 mod item;
 mod jobs;
 mod kinds;
+mod leftovers;
 mod name;
 mod own;
 mod picture;
@@ -232,6 +233,7 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
 
                 Some((status, laravel::http::Json(said)).into_response())
             });
+        app.commands().add::<leftovers::Leftovers>();
         // An item goes with its media, whoever deletes the media: see `gone`.
         app.events().listen_at_dispatch(gone::the_item_goes_too);
     }
