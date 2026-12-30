@@ -15,6 +15,7 @@
 //! what was uploaded, the rules for what may be, and the screens.
 
 mod actor;
+mod belongings;
 pub mod capability;
 mod config;
 mod gone;
@@ -220,6 +221,8 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         capability::register(admin);
         admin.resource(Library::<U>::new(largest)).icon("media").order(10);
         admin.library(screen::SLUG);
+        // Who gets the files of a user who is deleted.
+        admin.belongings(belongings::Uploaded);
         admin.resource(settings::Storage::<U>::new()).under(screen::SLUG);
         // How many changes each person has on their way in this copy: see `actor::OnTheirWay`.
         app.singleton(|_| async { Ok(actor::OnTheirWay::default()) });

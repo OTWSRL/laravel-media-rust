@@ -41,6 +41,11 @@ impl Rights {
     pub(crate) const fn may_delete(&self, uploader: i64) -> bool {
         self.uploads && (uploader == self.me || self.deletes_others)
     }
+
+    /// Whose files alone the person may delete: their own. `None` for somebody who may delete everybody's.
+    pub(crate) fn only_of(&self) -> Option<i64> {
+        (!self.deletes_others).then_some(self.me)
+    }
 }
 
 /// The key `id` stands for in the application's user model.

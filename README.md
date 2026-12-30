@@ -419,11 +419,16 @@ busy timeout more (thirteen seconds as it comes) lets the library say its words 
 with the error page after five waits: ten seconds on MariaDB with the limit at two, which is four minutes at that
 server's own fifty.)
 
-**A deleted user's files stay in the library.** An item keeps the key of the user who uploaded it. When that user
-is deleted, their files are still there, shown without a name, for whoever may edit and delete other people's
+**A deleted user's files go to whoever they are given to, or stay in the library.** An item keeps the key of the user
+who uploaded it. The page that asks once more before a user is deleted says how many files are theirs, and somebody else
+can be given them there, with the posts and whatever else the installed packages keep: they are that person's uploads from
+then on, to edit and to delete. A file that is still on its way when its sender is deleted is refused at its end, as from
+anybody who is gone; one that is stored in the very moment of the deletion can stay behind with nobody.
+
+Files that are given to nobody are still there, shown without a name, for whoever may edit and delete other people's
 files. Where an application's users table gives a deleted user's key to the next new user (a SQLite table made
-without `AUTOINCREMENT` does), the new user is taken for the uploader of those files. Delete a user's files, or
-keep their key from being given out again.
+without `AUTOINCREMENT` does), the new user is taken for the uploader of those files. Give a user's files to somebody,
+delete them, or keep their key from being given out again.
 
 ## What the library takes
 

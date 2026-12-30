@@ -1482,6 +1482,9 @@ struct Ticked {
 #[derive(Debug, Clone)]
 struct Selection {
     files: Vec<Ticked>,
+    /// Whose they have to be when they are deleted, where the person may delete nobody else's: a file can be given to somebody
+    /// else in between.
+    only_of: Option<i64>,
     media: Vec<i64>,
 }
 
@@ -1510,11 +1513,15 @@ async fn deletable(arrived: &Actor, ids: &[i64]) -> laravel::Result<Selection> {
         media_keys(&ticked.iter().map(|ticked| ticked.owner).collect::<Vec<_>>()).await?
     };
 
-    Ok(Selection { files: ticked, media })
+    Ok(Selection {
+        files: ticked,
+        only_of: rights.only_of(),
+        media,
+    })
 }
 
 /// Why a deletion ended with nothing changed: one of its files was no longer there when its
-/// row was to be removed. Someone else deleted it since it was read.
+/// row was to be removed, or no longer theirs. Someone else deleted it since it was read, or gave it away.
 #[derive(Debug)]
 struct SomeoneElseDeleted;
 
@@ -1547,14 +1554,18 @@ async fn delete<U: AdminUser>(
     // The items' rows go first: gone, they are held from here on, and this waits here for
     // whoever holds one. Only rows that were read are named, in the order of their keys, so
     // two deletions of the same files wait for each other and meet in no deadlock.
+    let theirs = |these: Condition| match selection.only_of {
+        Some(me) => Item::query().filter(these & Item::uploader_id.eq(me)),
+        None => Item::query().filter(these),
+    };
     let gone = if each_by_itself {
         let mut gone = 0;
         for id in &found {
-            gone += Item::query().filter(Item::id.eq(*id)).delete().await?;
+            gone += theirs(Item::id.eq(*id)).delete().await?;
         }
         gone
     } else {
-        Item::query().filter(Item::id.is_in(found.clone())).delete().await?
+        theirs(Item::id.is_in(found.clone())).delete().await?
     };
     if usize::try_from(gone).ok() != Some(found.len()) {
         // An error ends the transaction, and the rows that did go are back.
@@ -1563,7 +1574,7 @@ async fn delete<U: AdminUser>(
     // Spatie's rows for them are held too, before anything is read without a hold: see `hold_media`.
     let owners: Vec<i64> = ticked.iter().map(|ticked| ticked.owner).collect();
     let media = hold_media(&owners, &selection.media, each_by_itself).await?;
-    // Who is asking, read again now that the rows are held. Who uploaded a file never changes.
+    // Who is asking, read again now that the rows are held.
     let rights = actor::now::<U>(arrived).await?;
     if ticked.iter().any(|ticked| !rights.may_delete(ticked.uploader_id)) {
         laravel::abort!(403);
