@@ -14,13 +14,13 @@
 mod common;
 
 use std::fmt::{Debug, Write};
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex, Once};
 
 use common::files;
 use common::*;
 use laravel::event::Event as Sent;
 use laravel::testing::prelude::*;
-use spatie_medialibrary::MediaEvent;
+use spatie_medialibrary::{DefaultPathGenerator, MediaEvent, MediaLibrary, ModelRef};
 use spatie_permission::HasRoles;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -269,4 +269,179 @@ async fn a_file_left_with_a_record_and_no_item_is_removed_by_spaties_own_command
     assert_eq!((rows("jobs").await, rows("failed_jobs").await), (0, 0));
 
     Ok(())
+}
+
+/// The files a sweep of Spatie's is run over are given a folder of the library's own.
+fn in_a_folder_of_the_librarys_own() -> Application {
+    let paths = DefaultPathGenerator {
+        prefix: "library".into(),
+    };
+
+    host(otwdesign_media::service_provider::<Account>().path_generator(paths)).create()
+}
+
+/// A file that Spatie's library stored and recorded for an upload that never came to its item.
+async fn left_with_a_record() -> laravel::Result<spatie_medialibrary::Media> {
+    let library = laravel::resolve::<MediaLibrary>().await?;
+    let owner = ModelRef::new(otwdesign_media::OWNER, 4_611_686_018_000_000_002_i64);
+
+    Ok(library
+        .add_media_from_bytes(&owner, "left.pdf", files::pdf())
+        .to_media_collection("file", None)
+        .await?)
+}
+
+/// Puts a file straight into the store, with nothing that names it.
+async fn put(path: &str) -> laravel::Result<String> {
+    laravel::storage::disk("public")?.put(path, files::pdf()).await?;
+
+    Ok(path.to_owned())
+}
+
+/// What is in the store now and wasn't among `before`, and what was and isn't.
+async fn moved_since(before: &[String]) -> (Vec<String>, Vec<String>) {
+    let now = stored_files().await;
+    let missing = |from: &[String], of: &[String]| from.iter().filter(|file| !of.contains(file)).cloned().collect();
+
+    (missing(&now, before), missing(before, &now))
+}
+
+/// Files that no record names go by Spatie's own sweep, in a folder that holds the library's
+/// files and nothing else: the picture's own file and its sizes stay, a file whose record has no
+/// item stays, and what lies outside the folder isn't looked at. With `--dry-run` nothing goes.
+#[laravel::test(app = in_a_folder_of_the_librarys_own)]
+async fn spaties_sweep_removes_what_no_record_names_from_a_folder_of_the_librarys_own(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    uploaded(&app, &arts, "a photo.png", &files::png(400, 300)).await;
+    left_with_a_record().await?;
+    let named = stored_files().await;
+    assert_eq!(named.len(), 4, "{named:?}");
+    assert!(named.iter().all(|file| file.starts_with("library/")), "{named:?}");
+    // What an upload leaves that is cut before its record is kept, and a worker that is cut
+    // before it wrote a size down; and, outside the folder, a file from before it was set and a
+    // file of somebody else's.
+    let cut = put("library/99/0c5b/cut.pdf").await?;
+    let size = put("library/1/conversions/0c5b/a-photo-medium.png").await?;
+    for outside in ["7/0c5b/from-before.pdf", "librarys-neighbour/theirs.pdf", "theirs.pdf"] {
+        put(outside).await?;
+    }
+    let before = stored_files().await;
+
+    app.command("media-library:clean public --exclusive-prefix=library --dry-run --force")
+        .await
+        .assert_successful();
+    assert_eq!(moved_since(&before).await, (vec![], vec![]));
+    app.command("media-library:clean public --exclusive-prefix=library --force")
+        .await
+        .assert_successful();
+
+    let (came, mut went) = moved_since(&before).await;
+    went.sort();
+    assert_eq!((came, went), (vec![], vec![size, cut]));
+
+    Ok(())
+}
+
+/// As the library comes its files have no such folder. The sweep takes no empty prefix and no
+/// name for the top of the disk, and goes over one record's folder at a time.
+#[laravel::test(app = create)]
+async fn as_the_library_comes_spaties_sweep_goes_over_one_records_folder_at_a_time(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Art", "author").await?;
+    let arts = enter(&app, "Art").await;
+    let id = uploaded(&app, &arts, "a photo.png", &files::png(400, 300)).await;
+    let media = media_of(id).await.expect("the media");
+    let (here, elsewhere) = (
+        put(&format!("{}/0c5b/cut.pdf", media.id)).await?,
+        put("99/0c5b/cut.pdf").await?,
+    );
+    let before = stored_files().await;
+    assert_eq!(before.len(), 5, "{before:?}");
+
+    for refused in ["", ".", "/", "./"] {
+        app.command(&format!(
+            "media-library:clean public --exclusive-prefix={refused} --force"
+        ))
+        .await
+        .assert_failed();
+    }
+    app.command("media-library:clean public --exclusive-prefix=* --force")
+        .await;
+    assert_eq!(moved_since(&before).await, (vec![], vec![]));
+    app.command(&format!(
+        "media-library:clean public --exclusive-prefix={} --force",
+        media.id
+    ))
+    .await
+    .assert_successful();
+    assert_eq!(moved_since(&before).await, (vec![], vec![here]));
+    assert!(stored_files().await.contains(&elsewhere));
+
+    Ok(())
+}
+
+/// Spatie's sweep doesn't ask how old a file is. An upload whose file is written and whose record
+/// isn't kept yet loses its file to it, and is answered as done: the README says to stop the site
+/// first. It takes two connections, so SQLite in memory has no such moment.
+#[laravel::test]
+async fn spaties_sweep_removes_the_file_of_an_upload_on_its_way() -> laravel::Result<()> {
+    if driver() == "sqlite" {
+        eprintln!("One connection here: this test runs on PostgreSQL, MySQL and MariaDB.");
+        return Ok(());
+    }
+    let (written, may_go_on) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (says, waits) = (Arc::clone(&written), Arc::clone(&may_go_on));
+    let app = set_up_on_a_database_of_its_own("media_swept", |host| {
+        host.with_services(move |app| {
+            app.events().listen_at_dispatch(move |event: Sent<MediaEvent>| {
+                let (says, waits) = (Arc::clone(&says), Arc::clone(&waits));
+                async move {
+                    if event.name == "media.added" {
+                        says.notify_one();
+                        waits.notified().await;
+                    }
+
+                    Ok(())
+                }
+            });
+        })
+    })
+    .await?;
+    app.scope(async || {
+        let _disk = laravel::storage::fake("public")?;
+        account_as("Art", "author").await?;
+        let arts = enter(&app, "Art").await;
+        let sweep = async {
+            written.notified().await;
+            let [file] = &stored_files().await[..] else {
+                panic!("the file isn't written: nothing was tested");
+            };
+            let folder = file.split('/').next().expect("a folder");
+            app.command(&format!(
+                "media-library:clean public --exclusive-prefix={folder} --force"
+            ))
+            .await
+            .assert_successful();
+            assert_eq!(stored_files().await, Vec::<String>::new());
+            may_go_on.notify_one();
+        };
+        let pdf = files::pdf();
+        let (answer, ()) = tokio::join!(upload(&app, &arts, "on-its-way.pdf", &pdf), sweep);
+
+        assert_eq!(answer.status().as_u16(), 201, "{}", answer.text());
+        assert_eq!((rows("media_items").await, rows("media").await), (1, 1));
+        assert_eq!(stored_files().await, Vec::<String>::new());
+
+        Ok(())
+    })
+    .await
 }

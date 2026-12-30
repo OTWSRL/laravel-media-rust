@@ -284,6 +284,14 @@ pub fn host(media: otwdesign_media::MediaServiceProvider<Account>) -> Applicatio
 /// The same host on a database of its own of the server's, `name`, which nothing puts back afterwards. A test elsewhere has
 /// one connection, so what two changes do to each other at the database is seen here and nowhere else.
 pub async fn on_a_database_of_its_own(name: &str) -> laravel::Result<Application> {
+    set_up_on_a_database_of_its_own(name, |host| host).await
+}
+
+/// The same, with what a test adds to the host.
+pub async fn set_up_on_a_database_of_its_own(
+    name: &str,
+    add: impl FnOnce(ApplicationBuilder) -> ApplicationBuilder,
+) -> laravel::Result<Application> {
     let (connection, url) = database();
     let there = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -312,10 +320,10 @@ pub async fn on_a_database_of_its_own(name: &str) -> laravel::Result<Application
     });
     made.await?;
     let (server, _) = url.rsplit_once('/').expect("the address names a database");
-    let app = host_on(
+    let app = add(host_on(
         &format!("{server}/{name}"),
         otwdesign_media::service_provider::<Account>(),
-    )
+    ))
     .create();
     app.scope(async || {
         app.command("migrate --force").await.assert_exit_code(0);

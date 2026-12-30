@@ -562,7 +562,9 @@ def away(gone):
     if w.SERVER == "postgres":
         statements = [f"alter database {w.DATABASE} with allow_connections {'false' if gone else 'true'}"]
         if gone:
-            statements.append(f"select count(pg_terminate_backend(pid)) from pg_stat_activity where datname = '{w.DATABASE}'")
+            # But for what a test holds with that client: the site's connections go while it is held.
+            statements.append("select count(pg_terminate_backend(pid)) from pg_stat_activity "
+                              f"where datname = '{w.DATABASE}' and application_name <> 'psql'")
         client = ["psql", "-U", "postgres", "-At", "-q", "-v", "ON_ERROR_STOP=1", "-d", "postgres"]
     else:
         # The site comes over the network, as root from anywhere; the test's client from inside.

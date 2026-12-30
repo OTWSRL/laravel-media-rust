@@ -197,7 +197,9 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   is held by its key before it is read, as a deletion holds it, so that a size a worker writes down at that
   moment is removed with the file (`tests/waits/waits.py`, on the three servers, with a worker held at that
   moment). Were the item there all the same, it would go with the record. Taking an upload back runs four
-  queries, and what the queue writes.
+  queries, and what the queue writes. Where the database goes away at just that moment, the file is removed and
+  the record can't be: it stays, with no item, and names a file that is gone (`tests/waits/stops.py`). The query
+  below finds it, and the command beside the query removes it.
 - *The database doesn't say whether it kept the item*, as when a connection is cut during a commit, or when the
   commit takes longer than the five seconds it is waited for. The item is then written once more, and that settles it:
   the table takes one item of an upload and no second, so the database has the second wait for the first, up to eight
@@ -208,7 +210,7 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   reads "The database did not say whether this file was stored. Look in the library before you send it again.", or,
   with the sessions in that same database while it is away, the framework's own error: it can't store the session
   either. Where the library doesn't list the file then, it lies in the store at an address that nobody was
-  told.
+  told, and the query below finds its record.
 - *Spatie's library itself fails once the file is written.* Its transaction is one that is idle while the file
   is on its way, and a database can end such a session by a limit of its own: PostgreSQL's
   `idle_in_transaction_session_timeout`, MariaDB's `idle_transaction_timeout`, a pooler's, a failover. The file is
@@ -245,11 +247,12 @@ was one transaction around Spatie's, and on MySQL and MariaDB such a change was 
   and a connection test say that the site was being stopped or restarted just then, and to try again.
   `tests/waits/stops.py` holds each of them at such a moment, with its sender gone, sends the copy SIGTERM, and
   counts the store, both tables and the log's lines when it has ended, on each of the four databases.
-- *Its copy is killed, or the stop comes to its deadline.* What is on its way then is cut where it is. Cut between
-  Spatie's commit and the item's, an upload leaves the file, at its public address, and Spatie's record of it, and
-  no item. **No screen lists it, nothing removes it by itself, and the log has no line about it.** Spatie's table
-  names it, under the owner kind `media_item` and a key no item has. This query finds every such record that is
-  older than an hour, which no upload on its way is:
+- *Its copy is killed, or the stop comes to its deadline.* What is on its way then is cut where it is. Cut before
+  Spatie's commit, an upload can leave the file and nothing that names it ("Files that no record names", below). Cut
+  between Spatie's commit and the item's, it leaves the file, at its public address, and Spatie's record of it, and
+  no item; a worker makes a picture's sizes all the same. **No screen lists it, nothing removes it by itself, and the
+  log has no line about it.** Spatie's table names it, under the owner kind `media_item` and a key no item has. This
+  query finds every such record that is older than an hour, which no upload on its way is:
 
   ```sql
   -- PostgreSQL
@@ -767,11 +770,41 @@ What several copies cost, as Spatie's library works:
   thread's stack: `tests/waits/depth.sh` deletes the most files one request may name, two hundred, and runs the
   command over three hundred, against the site as cargo builds it for development, on each database, with the
   stack a thread usually has and again with three quarters of it.
-- A copy that dies while Spatie's library writes a file leaves a file nothing points to. Spatie's
-  `media-library:clean` finds such files; it asks for every writer to be stopped while it runs. A copy that dies
-  between Spatie's record of a file and the library's own item leaves the file with Spatie's record and no item, and
-  one that dies while a large file is on its way can leave an unfinished upload in the bucket ("What becomes of a file
-  whose upload is not kept"). Told to stop, a copy finishes both first, within the stop's own time.
+- **Files that no record names.** Three things leave one in the store: a copy that is killed while Spatie's library
+  stores a file, before the record is kept; a removal that the store refuses to the last try (`failed_jobs` names the
+  file until that table is pruned); and a worker that is killed once it has written a size and before it has written
+  that down. The last is a file of a picture that is there and well: the next try makes the size again, at a path of
+  its own, and nothing names the first one. Spatie's `media-library:clean <disk> --exclusive-prefix <folder>` finds
+  such files and removes them. Three things to know before it is run:
+  - *It needs a folder that holds the library's files and nothing else, and as the library comes there is none.*
+    Each file lies in a folder named for its record's key, at the top of the disk or of the bucket's own folder, and
+    the command refuses an empty prefix: it would have to be run for one key at a time. Whoever wants to run it gives
+    the library's files a folder, with a path generator of Spatie's own, and best before the first upload:
+
+    ```rust
+    use spatie_medialibrary::DefaultPathGenerator;
+
+    providers.add(
+        otwdesign_media::service_provider::<User>()
+            .path_generator(DefaultPathGenerator { prefix: "library".into() }),
+    );
+    ```
+
+    `media-library:clean public --exclusive-prefix library --force` then goes over all of them. The disk is named as
+    Spatie's table names it: `public`, `s3`, or `media-storage-3` for a bucket that was added on the Media Settings
+    screen, with its key. A file that was stored before that line stays where it is and is shown from there, and the
+    command doesn't look at it.
+  - *It doesn't ask how old a file is.* **Run while a file is being uploaded, it removes that file, and the upload is
+    answered as done all the same**: the library then has an item with no file. So stop the site and its workers
+    first, and run it with `--dry-run`, which lists what would be removed and removes nothing.
+  - *It reads every record of the table and asks the store for every file below the folder.* For 100,000 files the
+    records alone took between 0.3 and 1.6 seconds and up to 83 MB of memory (a release build on an M2 Max, SQLite
+    and the three servers), and a storage service names a thousand files an answer.
+
+  `tests/kept.rs` runs it over a folder with all of these in it, and beside an upload; `tests/waits/stops.py` kills a
+  copy and a worker at those two moments. What a killed copy leaves with Spatie's record of it, and the unfinished
+  upload of a large file, are no such files: see "What becomes of a file whose upload is not kept". Told to stop, a
+  copy finishes what it is doing first, within the stop's own time.
 
 ## Where the files are kept
 

@@ -3321,6 +3321,42 @@ async fn a_workers_removal_is_sent_to_no_place_whose_address_leads_inside(app: A
     Ok(())
 }
 
+/// Spatie's sweep is told a bucket that was added on the screen by the name Spatie's table has for
+/// it. It goes over the folder it is given, inside the bucket's own: the file whose record is gone
+/// is removed, and the file of an item is not.
+#[laravel::test(app = with_the_store)]
+async fn spaties_sweep_goes_over_an_added_bucket_by_its_name_in_the_table(app: Application) -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let folder = folder();
+    let place = bucket_added(&app, &adas, FIRST, &folder).await;
+    let kept = uploaded(&app, &adas, "kept.pdf", &files::pdf()).await;
+    let kept = media_of(kept).await.expect("the media");
+    let left = uploaded(&app, &adas, "left.pdf", &files::pdf()).await;
+    let left = media_of(left).await.expect("the media");
+    db::table("media").filter(db::col("id").eq(left.id)).delete().await?;
+    assert_eq!(kept.disk, format!("media-storage-{place}"));
+    assert_eq!(in_the_bucket(FIRST, &folder).await.len(), 2);
+
+    for media in [&kept, &left] {
+        app.command(&format!(
+            "media-library:clean media-storage-{place} --exclusive-prefix={} --force",
+            media.id
+        ))
+        .await
+        .assert_successful();
+    }
+
+    assert_eq!(in_the_bucket(FIRST, &folder).await, [kept.original_path]);
+    empty(FIRST, &folder).await;
+
+    Ok(())
+}
+
 /// A storage service of this test's own, which does what it is asked, and beside it the count
 /// of transactions the application has open: kept by the statements it sends, and read by the
 /// service when a request has arrived.

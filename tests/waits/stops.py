@@ -34,6 +34,13 @@ with no item; the README's query for each database names exactly that record, on
 old, and the README's command removes it and its file. A large file cut on its way to the store,
 there or by a kill, can leave an unfinished upload in the bucket, and leaves nothing else.
 
+And what is left that no record names, or that a record names and isn't there. A copy killed once an
+upload's file is written, with Spatie's transaction open, leaves the file alone; a worker killed once
+a size is written, and before it is written down, leaves that size beside the one the next try makes.
+Spatie's sweep of the record's folder removes each, and nothing else there. And where the database
+goes away while an item waits to be written, the file is taken back and Spatie's record of it stays:
+the README's query names it, and the README's command removes it.
+
 The store's key and secret come in MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET and the test
 accounts' password in WAITS_PASSWORD; none is printed.
 """
@@ -64,37 +71,45 @@ CHOSEN = "Media: where new files are stored was changed"
 
 class HeldStore(slow.SlowStore):
     """The proxy in front of the store, handing everything on as it comes. Told to hold a kind of
-    request, it keeps the next one of that kind back, whole, until it is let go."""
+    request, it keeps the next one of that kind back, whole, until it is let go: the request, or,
+    with `answer`, what the store says to it."""
 
     def __init__(self):
-        self.kind, self.passes = None, 0
+        self.kind, self.passes, self.answer = None, 0, False
         self.asked, self.let_go = threading.Event(), threading.Event()
         super().__init__()
 
-    def hold(self, kind, passes=0):
+    def hold(self, kind, passes=0, answer=False):
         """Holds the next request of this kind, or the one after the first `passes` of them."""
         self.asked.clear()
         self.let_go.clear()
-        self.kind, self.passes = kind.encode(), passes
+        self.kind, self.passes, self.answer = kind.encode(), passes, answer
 
     def release(self):
         self.kind = None
         self.let_go.set()
 
-    async def pump(self, reader, writer, to_the_store, _):
+    async def held_back(self):
+        self.asked.set()
+        while not self.let_go.is_set():
+            await asyncio.sleep(0.02)
+
+    async def pump(self, reader, writer, to_the_store, said):
         try:
             while True:
                 data = await reader.read(65536)
                 if not data:
                     break
+                if not to_the_store and self.answer and said.get("held") and b" 100 " not in data[:16]:
+                    await self.held_back()
                 if to_the_store:
                     if self.kind and data.split(b" ", 1)[0] == self.kind:
                         if self.passes:
                             self.passes -= 1
+                        elif self.answer:
+                            said["held"] = True
                         else:
-                            self.asked.set()
-                            while not self.let_go.is_set():
-                                await asyncio.sleep(0.02)
+                            await self.held_back()
                     if self.passed + len(data) > slow.MOST:
                         break
                     self.passed += len(data)
@@ -186,14 +201,14 @@ def triggered(*statements):
         file.executescript(";\n".join(statements) + ";")
 
 
-def slowly(seconds, table, then="", when=""):
+def slowly(seconds, table, then="", when="", each="insert"):
     """On SQLite, makes each new row of `table` take about `seconds`: a trigger that counts. Then
-    `then` happens, such as the row being refused."""
+    `then` happens, such as the row being refused. `each` names another change than a new row."""
     counts = max(1, int(PACE["a second"] * seconds))
     triggered("drop view if exists waits_count", "drop trigger if exists waits_slowly",
               f"create view waits_count as with recursive n(x) as (select 1 union all select x + 1 from n where x < {counts}) "
               "select count(*) as counted from n",
-              f"create trigger waits_slowly before insert on {table} {when} begin select counted from waits_count; {then} end")
+              f"create trigger waits_slowly before {each} on {table} {when} begin select counted from waits_count; {then} end")
 
 
 def as_it_was():
@@ -658,6 +673,119 @@ def what_a_large_file_leaves_that_is_cut_on_its_way(copy, store, author):
         copy.start(SERVER_SHUTDOWN_TIMEOUT="2")
 
 
+def paths():
+    """The files in the store, by their paths under the disk or this run's folder of the bucket."""
+    if SQLITE:
+        top = os.path.join(w.FOLDER, "storage", "app", "public")
+        return {os.path.relpath(os.path.join(at, name), top) for at, _, names in os.walk(top) for name in names}
+    listed = subprocess.run(["docker", "exec", "media-tests-minio-1", "sh", "-c",
+                             'export MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000"; '
+                             'mc ls --recursive "store/media-tests/$1/"', "sh", slow.FOLDER_OF_THE_BUCKET],
+                            capture_output=True, text=True, timeout=60, check=True)
+    return {line.split()[-1] for line in listed.stdout.splitlines() if line.strip()}
+
+
+def worked():
+    slow.site("queue:work", "--sleep=0", "--queue=media,default,media-sizes", "--stop-when-empty")
+
+
+def swept(path):
+    """Spatie's sweep over the one folder at the top of the disk that a file lies in: its record's own."""
+    folder = path.split("/")[0]
+    slow.site("media-library:clean", "public" if SQLITE else "s3", f"--exclusive-prefix={folder}", "--force")
+
+
+def what_a_kill_leaves_that_no_record_names(copy, store, author):
+    scenario = "a kill, the file written and its record not kept"
+    before, there = books(), paths()
+    if SQLITE:
+        slowly(8, "media", each="update")
+    else:
+        store.hold("PUT", answer=True)
+    try:
+        connection = w.sent_and_hung_up(author, f"Killed {uuid.uuid4().hex[:6]}.pdf", w.PDF)
+        w.holds(scenario, "the file was written", until(lambda: moved(before) == {"files": 1}), str(moved(before)))
+        copy.killed()
+        connection.close()
+    finally:
+        store.release()
+    if SQLITE:
+        as_it_was()
+    copy.start()
+    worked()
+    w.check(scenario, "what it left, once a worker has run", moved(before), {"files": 1})
+    w.check(scenario, "what the README's query names", w.sql(the_readmes_query()), "")
+    left = paths() - there
+    for path in left:
+        swept(path)
+    w.check(scenario, "what is left after the sweep", (moved(before), paths() - there), ({}, set()))
+    print(f"  {scenario}: it left the file alone, and Spatie's sweep of that record's folder removed it")
+
+    scenario = "a kill of a worker, a size written and not yet written down"
+    key = w.uploaded(author, f"Sizes {uuid.uuid4().hex[:6]}.png", w.png(900, 700))
+    record = w.media_of(key)
+    whole, there = books(), paths()
+    held = None
+    if SQLITE:
+        slowly(8, "media", each="update")
+    else:
+        held = w.hold_row("media", record)
+    try:
+        with open(copy.log, "a") as log:
+            worker = subprocess.Popen([w.SITE, "queue:work", "--sleep=0", "--queue=media,default,media-sizes", "--stop-when-empty"],
+                                      cwd=w.FOLDER, env=slow.environment(), stdout=log, stderr=subprocess.STDOUT)
+        w.holds(scenario, "a size was written", until(lambda: moved(whole) == {"files": 1}), str(moved(whole)))
+        worker.kill()
+        worker.wait(timeout=30)
+        left = paths() - there
+    finally:
+        if held:
+            held.release()
+    if SQLITE:
+        as_it_was()
+    # What the killed worker had taken is given out again, as it is once its time is over.
+    w.sql("update jobs set reserved_at = null")
+    worked()
+    w.check(scenario, "sizes that still wait", w.sql("select count(*) from jobs"), "0")
+    w.check(scenario, "what a worker then adds, the two sizes and the one that was left", moved(whole), {"files": 3})
+    for path in left:
+        swept(path)
+    w.check(scenario, "what is left of it after the sweep", (moved(whole), len(left), left & paths()), ({"files": 2}, 1, set()))
+    print(f"  {scenario}: it left that size beside the one the next worker made, and Spatie's sweep removed it alone")
+
+
+def what_is_left_when_the_database_goes_as_the_item_is_written(author):
+    """The item's row waits for a table that a second connection holds, and the database ends every
+    connection of the site's and lets none in. The item isn't there for sure, so the file is taken
+    back; its record can't be."""
+    scenario = "the database goes away as the item is written"
+    before, answers = books(), []
+    newest = int(w.sql("select max(id) from media"))
+    held = w.hold_writes_to("media_items")
+    try:
+        waiting = w.waiting()
+        sending = threading.Thread(target=lambda: answers.append(
+            w.upload(author, f"Away {uuid.uuid4().hex[:6]}.pdf", w.PDF, timeout=120).status), daemon=True)
+        sending.start()
+        w.until_waiting(waiting + 1, scenario)
+        slow.away(True)
+        sending.join(timeout=120)
+    finally:
+        slow.away(False)
+        held.release()
+    for _ in range(6):
+        w.call(w.client(), "GET", "/admin/login", timeout=30)
+    w.holds(scenario, "the upload was not answered as taken", bool(answers) and answers[0] >= 500, str(answers))
+    w.check(scenario, "what it left", moved(before), {"records": 1, "records without an item": 1})
+    record = w.sql(f"select id from media where id > {newest}")
+    an_hour_older(record)
+    w.check(scenario, "what the README's query names", w.sql(the_readmes_query()), record)
+    slow.site("media-library:clear", "media_item", "--ids", record, "--force")
+    worked()
+    w.check(scenario, "what is left once the README's command and a worker have run", moved(before), {})
+    print(f"  {scenario}: the upload was answered {answers[0]}; the record stayed without its file, and the README's command removed it")
+
+
 def main():
     store = HeldStore()
     slow.site("key:generate")
@@ -682,6 +810,8 @@ def main():
         what_a_stop_leaves_at_its_deadline(copy, store, author)
         if not SQLITE:
             what_a_large_file_leaves_that_is_cut_on_its_way(copy, store, author)
+            what_is_left_when_the_database_goes_as_the_item_is_written(author)
+        what_a_kill_leaves_that_no_record_names(copy, store, author)
     finally:
         store.release()
         if copy.program.poll() is None:
