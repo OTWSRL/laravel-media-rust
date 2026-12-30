@@ -100,6 +100,7 @@ async fn somebodys_files_are_counted_and_given(app: Application) -> laravel::Res
 #[laravel::test]
 async fn a_file_that_was_given_away_meanwhile_is_not_deleted() -> laravel::Result<()> {
     if driver() == "sqlite" {
+        eprintln!("One writer at a time on SQLite: this test runs on PostgreSQL, MySQL and MariaDB.");
         return Ok(());
     }
     let app = on_a_database_of_its_own("media_whose").await?;
