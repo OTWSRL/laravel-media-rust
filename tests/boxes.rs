@@ -139,6 +139,46 @@ impl Extension for Words {
     }
 }
 
+/// Two files of the library that belong to a file of it, in a box that a package has on its page.
+#[derive(Clone, Default)]
+struct Beside(Arc<Mutex<Values>>);
+
+impl Beside {
+    fn holds(&self, poster: &str, paper: &str) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Values::from([
+            ("poster".to_owned(), poster.to_owned()),
+            ("paper".to_owned(), paper.to_owned()),
+        ]);
+    }
+}
+
+impl Extension for Beside {
+    fn id(&self) -> &str {
+        "beside"
+    }
+
+    fn title(&self) -> Option<&str> {
+        Some("Belongs to it")
+    }
+
+    async fn fields(&self, _: &Request, _: Option<&str>) -> laravel::Result<Vec<Field>> {
+        Ok(vec![
+            Field::attachment("poster", "Poster").pictures(),
+            Field::attachment("paper", "Paper"),
+        ])
+    }
+
+    async fn load(&self, _: &str) -> laravel::Result<Values> {
+        Ok(self.0.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+
+    async fn save(&self, _: &str, values: &Values, _: &Person) -> laravel::Result<Result<(), Invalid>> {
+        self.holds(&values["poster"], &values["paper"]);
+
+        Ok(Ok(()))
+    }
+}
+
 fn with(builder: ApplicationBuilder, words: &Words) -> ApplicationBuilder {
     let words = words.clone();
 
@@ -367,4 +407,113 @@ async fn of_two_who_save_one_box_at_once_the_second_is_told() -> laravel::Result
         Ok(())
     })
     .await
+}
+
+/// The files that a box on any form holds are read in one go, and each is what the reading of one file says.
+#[laravel::test]
+async fn a_box_that_holds_files_costs_a_form_two_queries() -> laravel::Result<()> {
+    let beside = Beside::default();
+    let registered = beside.clone();
+    let app = bare()
+        .with_services(move |app| {
+            app.admin().extend("media", registered);
+        })
+        .create();
+    app.scope(async || {
+        let _disk = laravel::storage::fake("public")?;
+        people().await?;
+        let eves = enter(&app, "Eve").await;
+        let film = uploaded(&app, &eves, "film.pdf", &files::pdf()).await;
+        let poster = uploaded(&app, &eves, "poster.png", &files::png(320, 200)).await;
+        let paper = uploaded(&app, &eves, "terms.pdf", &files::pdf()).await;
+        let address = format!("/admin/media/{film}/edit");
+        let runs = Runs::listen();
+        let mut costs = Vec::new();
+        for (poster, paper) in [
+            (String::new(), String::new()),
+            (poster.to_string(), String::new()),
+            (poster.to_string(), paper.to_string()),
+        ] {
+            beside.holds(&poster, &paper);
+            runs.take();
+            page(&app, &eves, &address).await;
+            costs.push(runs.take());
+        }
+        assert_eq!([costs[1] - costs[0], costs[2] - costs[0]], [2, 2]);
+
+        // A choice is judged, and what the box shows is what is stored.
+        let held = async || {
+            let drawn = page(&app, &eves, &address).await;
+            let fields = drawn["fields"].as_array().cloned().unwrap_or_default();
+            let shown = fields
+                .into_iter()
+                .find(|field| field["key"] == "box-beside")
+                .expect("the box");
+
+            (drawn, shown)
+        };
+        let (drawn, shown) = held().await;
+        assert_eq!(shown["fields"][0]["attachment"]["title"], "poster");
+        assert_eq!(shown["fields"][0]["attachment"]["width"], 320);
+        assert_eq!(shown["fields"][1]["attachment"]["name"], "terms.pdf");
+        for wrong in [paper.to_string(), "999999".to_owned(), "+1".to_owned(), "x".to_owned()] {
+            let mut values = drawn["values"].clone();
+            let typed = json!({ "poster": wrong, "paper": paper.to_string() });
+            values["box-beside"] = json!(typed.to_string());
+            let sent = app
+                .put(&address)
+                .json(json!({ "values": values, "seen": drawn["seen"] }))
+                .header("accept", "text/html")
+                .header("x-inertia", "true")
+                .with_cookies_from(&eves)
+                .await;
+            sent.assert_redirect();
+            assert_eq!(
+                page(&app, &sent, &address).await["errors"],
+                json!({ "box-beside-poster": "Choose a picture for Poster from the library." }),
+                "{wrong}"
+            );
+        }
+
+        // One that can't be reached is there by its name, and isn't taken for gone. One that was deleted is.
+        kept_on(poster, "media-storage-999").await?;
+        bulk(&app, &eves, "delete", &[paper]).await.assert_redirect();
+        let (_, shown) = held().await;
+        let far = &shown["fields"][0]["attachment"];
+        assert_eq!(
+            (&far["url"], &far["name"], &far["picture"]),
+            (&json!(""), &json!("poster.png"), &json!(true))
+        );
+        assert_eq!(shown["fields"][1].get("attachment"), None);
+        assert_eq!(shown["first"], json!({ "poster": poster.to_string(), "paper": "" }));
+
+        Ok(())
+    })
+    .await
+}
+
+/// Counts the statements that read or write rows.
+#[derive(Clone, Default)]
+struct Runs(Arc<Mutex<usize>>);
+
+impl Runs {
+    fn listen() -> Self {
+        let runs = Self::default();
+        let counted = runs.clone();
+        db::listen(move |query| {
+            let sql = query.sql.trim_start().to_lowercase();
+            if ["select", "insert", "update", "delete"]
+                .iter()
+                .any(|verb| sql.starts_with(verb))
+            {
+                *counted.0.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            }
+        });
+
+        runs
+    }
+
+    fn take(&self) -> usize {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }

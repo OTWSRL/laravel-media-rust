@@ -209,9 +209,16 @@ async fn media_of(library: &MediaLibrary, owners: &[i64]) -> laravel::Result<BTr
 /// The files behind the items `ids`, each by its item's key: see
 /// [`attachments`](crate::attachments).
 pub(crate) async fn attachments(ids: &[i64]) -> laravel::Result<BTreeMap<i64, Attachment>> {
+    let files = files_of(ids).await?.into_iter();
+
+    Ok(files.filter_map(|(item, file)| Some((item.id, file?))).collect())
+}
+
+/// The items `ids` that there are, each with its file, or without one that can't be reached: two queries for all.
+async fn files_of(ids: &[i64]) -> laravel::Result<Vec<(Listed, Option<Attachment>)>> {
     let ids: BTreeSet<i64> = ids.iter().copied().collect();
     if ids.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(Vec::new());
     }
     let items: Vec<Listed> = db::table(TABLE)
         .filter(Item::id.is_in(ids))
@@ -221,13 +228,13 @@ pub(crate) async fn attachments(ids: &[i64]) -> laravel::Result<BTreeMap<i64, At
     let library = laravel::resolve::<MediaLibrary>().await?;
     let owners: Vec<i64> = items.iter().map(|item| item.owner).collect();
     let media = media_of(&library, &owners).await?;
-    let mut files = BTreeMap::new();
-    for item in &items {
-        if let Some(media) = media.get(&item.owner)
-            && let Some(file) = shown::attachment_if_reachable(&library, &item.facts(), media).await?
-        {
-            files.insert(item.id, file);
-        }
+    let mut files = Vec::with_capacity(items.len());
+    for item in items {
+        let file = match media.get(&item.owner) {
+            Some(media) => shown::attachment_if_reachable(&library, &item.facts(), media).await?,
+            None => None,
+        };
+        files.push((item, file));
     }
 
     Ok(files)
@@ -741,6 +748,20 @@ impl<U: AdminUser> Resource for Library<U> {
                 .clone()
                 .unwrap_or_else(|| shown::at(String::new(), &Facts::of(&opened.item)))
         }))
+    }
+
+    /// The same for several items at once. One whose file can't be reached is among them, with no address.
+    async fn attachments(&self, _: &Request, ids: &[String]) -> laravel::Result<Vec<(String, Attachment)>> {
+        let ids: Vec<i64> = ids.iter().filter_map(|id| key(id)).collect();
+        let files = files_of(&ids).await?.into_iter();
+
+        Ok(files
+            .map(|(item, file)| {
+                let file = file.unwrap_or_else(|| shown::at(String::new(), &item.facts()));
+
+                (item.id.to_string(), file)
+            })
+            .collect())
     }
 
     /// Every file is for everybody: each has its public address from the moment it is stored.
