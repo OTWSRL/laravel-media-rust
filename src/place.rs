@@ -139,12 +139,13 @@ impl Bucket {
         if self.path_style {
             return Ok(service);
         }
-        if service.trusted {
+        if service.is_trusted() {
             return Err(Refused::BucketInFront);
         }
-        let scheme = service.origin.split("://").next().unwrap_or("https");
+        let origin = service.origin();
+        let scheme = origin.split("://").next().unwrap_or("https");
 
-        reach::service(&format!("{scheme}://{}.{}", self.bucket, service.host), rules)
+        reach::service(&format!("{scheme}://{}.{}", self.bucket, service.host()), rules)
     }
 }
 
@@ -689,10 +690,7 @@ pub(crate) async fn usable(id: i64) -> laravel::Result<Result<(), Unusable>> {
         Err(why) => return Ok(Err(Unusable::Address(why))),
     };
 
-    Ok(reach::addresses(&address, &rules)
-        .await
-        .map(|_| ())
-        .map_err(Unusable::Address))
+    Ok(address.leads_outside().await.map_err(Unusable::Address))
 }
 
 /// The application's own answer about disks, when it has one: asked for every disk that is not
@@ -859,17 +857,17 @@ mod tests {
 
     #[test]
     fn the_address_connected_to_has_the_bucket_in_front_unless_it_is_in_the_path() {
-        let rules = Rules::default();
+        let rules = Rules::read("", "").unwrap();
         let mut bucket = bucket();
-        assert_eq!(bucket.connects_to(&rules).unwrap().host, "files.storage.example.com");
+        assert_eq!(bucket.connects_to(&rules).unwrap().host(), "files.storage.example.com");
         bucket.path_style = true;
-        assert_eq!(bucket.connects_to(&rules).unwrap().host, "storage.example.com");
+        assert_eq!(bucket.connects_to(&rules).unwrap().host(), "storage.example.com");
         bucket.service = AMAZON.to_owned();
         bucket.region = "eu-west-1".to_owned();
-        assert_eq!(bucket.connects_to(&rules).unwrap().host, "s3.eu-west-1.amazonaws.com");
+        assert_eq!(bucket.connects_to(&rules).unwrap().host(), "s3.eu-west-1.amazonaws.com");
         bucket.path_style = false;
         assert_eq!(
-            bucket.connects_to(&rules).unwrap().host,
+            bucket.connects_to(&rules).unwrap().host(),
             "files.s3.eu-west-1.amazonaws.com"
         );
     }
@@ -884,8 +882,8 @@ mod tests {
         bucket.path_style = true;
         let address = bucket.connects_to(&rules).unwrap();
 
-        assert!(address.trusted);
-        assert_eq!(address.origin, "http://minio:9000");
+        assert!(address.is_trusted());
+        assert_eq!(address.origin(), "http://minio:9000");
         assert_eq!(address.written(), "http://minio:9000");
     }
 

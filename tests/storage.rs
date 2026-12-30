@@ -548,7 +548,7 @@ async fn an_address_that_leads_inside_or_is_not_plain_https_is_refused_and_nothi
     ] {
         assert!(
             log.iter().any(|line| line.starts_with("WARN ")
-                && line.contains(&format!("host={host} "))
+                && line.contains(&format!("host={host:?} "))
                 && line.contains(which)),
             "{host}: no line says `{which}`"
         );
@@ -3256,6 +3256,56 @@ async fn led_inside(id: i64, bucket: &str) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Without a public address of its own a bucket has one host for both, and one look answers for the other.
+#[laravel::test(app = with_the_store)]
+async fn the_service_and_the_public_address_are_each_asked_where_they_lead_before_anything_is_sent(
+    app: Application,
+) -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    keep_the_log();
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    let (key, secret) = key_and_secret().expect("the store's key");
+    let (inside, fine) = ("https://storage.localhost".to_owned(), store());
+    for (service, public, said) in [
+        (
+            &inside,
+            format!("{fine}/{FIRST}"),
+            "did not start. The service's address:",
+        ),
+        (&fine, inside.clone(), "did not start. The public address:"),
+    ] {
+        let folder = folder();
+        let mut form = bucket_form(FIRST, &folder, &key, &secret);
+        form[3].1 = service.clone();
+        form[6].1 = public;
+        let before = logged_here().len();
+        let refused = add(&app, &adas, &form).await;
+        let told = told(&app, &refused, "/admin/media-settings/new").await;
+        assert!(told.contains(said), "{service}: {told}");
+
+        let since = logged_here().split_off(before);
+        assert!(it_was_said_why(&since), "{since:#?}");
+        let sent = since
+            .iter()
+            .find(|line| !line.contains(" otwdesign_") && line.contains(&folder));
+        assert_eq!(sent, None, "{service}");
+    }
+    assert_eq!(rows("media_storage").await, 0);
+
+    Ok(())
+}
+
+/// Whether the log says of the place of [`led_inside`] why it wasn't asked.
+fn it_was_said_why(log: &[String]) -> bool {
+    log.iter().any(|line| {
+        line.contains("an address was not asked: its name leads to this server's own machine or network")
+            && line.contains("storage.localhost")
+    })
+}
+
 /// Whether a line of the storage client's own, or of what it connects with, names `host`: it
 /// does when the client was handed a request for that host.
 fn the_storage_client_was_sent_to(host: &str, since: usize) -> Vec<String> {
@@ -3303,10 +3353,11 @@ async fn a_removal_inside_a_request_is_sent_to_no_place_whose_address_leads_insi
     assert!(
         log.iter().any(|line| line.starts_with("ERROR ")
             && line.contains("could not be removed from its storage")
-            && line.contains("is not connected to: Address(Inside)")
+            && line.contains("is not connected to: Address(NotOutside)")
             && line.contains(&format!("disk=media-storage-{place} "))),
         "{log:#?}"
     );
+    assert!(it_was_said_why(&log), "{log:#?}");
     assert_eq!(
         the_storage_client_was_sent_to("storage.localhost", before),
         Vec::<String>::new()
@@ -3342,10 +3393,11 @@ async fn a_workers_removal_is_sent_to_no_place_whose_address_leads_inside(app: A
     assert!(
         log.iter().any(|line| line.contains("The job failed")
             && line.contains(&format!(
-                "the storage `media-storage-{place}` is not connected to: Address(Inside)"
+                "the storage `media-storage-{place}` is not connected to: Address(NotOutside)"
             ))),
         "{log:#?}"
     );
+    assert!(it_was_said_why(&log), "{log:#?}");
     assert_eq!(rows("jobs").await + rows("failed_jobs").await, 1, "the removal is kept");
     assert_eq!(
         the_storage_client_was_sent_to("storage.localhost", before),

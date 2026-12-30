@@ -10,24 +10,18 @@
 //! Whoever runs the application may name exceptions in the environment, which no administrator
 //! can: `MEDIA_STORAGE_TRUSTED` lists the services inside their own network that a bucket may
 //! be on, and `MEDIA_STORAGE_INSIDE` lists networks of their own that lie in public space.
+//!
+//! These are the admin's rules for every address that somebody types ([`otwdesign_admin::outside`]). What is
+//! added here is what a storage's address may look like.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::str::FromStr;
-use std::time::Duration;
-
-use ipnet::IpNet;
+use laravel::http::client::Client;
+use otwdesign_admin::outside::{self, Outside, Own};
 
 use crate::config::MediaConfig;
 
 /// The longest address taken, in bytes: one that is typed, and one that is put together of a
 /// public address and a folder.
 pub(crate) const LONGEST: usize = 500;
-
-/// How long a name's addresses are waited for.
-const LOOKUP: Duration = Duration::from_secs(3);
-
-/// How many of a name's addresses are looked at. A name with more is refused.
-const MOST_ADDRESSES: usize = 32;
 
 /// Why an address is not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,11 +40,9 @@ pub(crate) enum Refused {
     Path,
     /// Its path holds something other than letters, digits, `.`, `_`, `~` and `-`.
     PathCharacters,
-    /// Its name stands for no address, or none was told in time.
-    NoAddress,
-    /// Its name stands for an address of this machine or of a network that isn't the public
+    /// Its name stands for no address, or for one of this machine or of a network that isn't the public
     /// internet.
-    Inside,
+    NotOutside,
     /// The service is one whoever runs the application named as their own, and the bucket is to
     /// be put in front of its host's name: that would be another host than the one they named.
     BucketInFront,
@@ -60,7 +52,7 @@ impl Refused {
     /// What a person is told. It names the rule and never the address a name stood for:
     /// which names lead where inside is nobody's to learn from this screen. So a name that
     /// leads inside and a name that stands for nothing are told the same, to the letter, and
-    /// which of the two it was is in the log ([`addresses`]).
+    /// which of the two it was is in the log.
     pub(crate) const fn said(self) -> &'static str {
         match self {
             Self::Unreadable => {
@@ -78,7 +70,7 @@ impl Refused {
                 "After the host's name it may hold letters, digits, dots, hyphens, underscores and ~ between single \
                  slashes, and nothing else."
             }
-            Self::NoAddress | Self::Inside => {
+            Self::NotOutside => {
                 "It can't be used: its name could not be looked up, or it does not lead to the internet. Check the \
                  spelling. A service inside the site's own network is used only when whoever runs the site has \
                  allowed it in the site's settings (MEDIA_STORAGE_TRUSTED)."
@@ -91,51 +83,30 @@ impl Refused {
     }
 }
 
-/// What whoever runs the application allows and forbids beyond the rules.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Rules {
-    /// Services that may be used though they are not `https` or not on the public internet,
-    /// each as a scheme, a host and a port: `http://minio:9000`.
-    trusted: Vec<String>,
-    /// Networks that are not the public internet though their addresses are in public space.
-    inside: Vec<IpNet>,
+impl From<outside::Refused> for Refused {
+    fn from(why: outside::Refused) -> Self {
+        match why {
+            outside::Refused::NotHttps => Self::NotHttps,
+            outside::Refused::NotAName => Self::NotAName,
+            outside::Refused::Port => Self::Port,
+            outside::Refused::NotOutside(_) => Self::NotOutside,
+            _ => Self::Unreadable,
+        }
+    }
 }
 
-impl Rules {
-    /// The rules as the two settings say them, or which entry can't be read.
-    pub(crate) fn read(trusted: &str, inside: &str) -> Result<Self, String> {
-        let mut rules = Self::default();
-        for entry in trusted.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
-            let read = url::Url::parse(entry).ok().filter(|read| {
-                matches!(read.scheme(), "http" | "https")
-                    && matches!(read.host(), Some(url::Host::Domain(_) | url::Host::Ipv4(_)))
-                    && read.username().is_empty()
-                    && read.password().is_none()
-                    && matches!(read.path(), "" | "/")
-                    && read.query().is_none()
-                    && read.fragment().is_none()
-            });
-            let Some(read) = read else {
-                return Err(format!(
-                    "MEDIA_STORAGE_TRUSTED names `{entry}`, which is not a service's address. Name each as a scheme, \
-                     a host and a port, such as `http://minio:9000`, with commas between them."
-                ));
-            };
-            rules.trusted.push(read.origin().ascii_serialization());
-        }
-        for entry in inside.split(',').map(str::trim).filter(|entry| !entry.is_empty()) {
-            let network = IpNet::from_str(entry)
-                .or_else(|_| IpAddr::from_str(entry).map(IpNet::from))
-                .map_err(|_| {
-                    format!(
-                        "MEDIA_STORAGE_INSIDE names `{entry}`, which is neither an address nor a network. Name each \
-                         like `203.0.113.0/24`, with commas between them."
-                    )
-                })?;
-            rules.inside.push(network);
-        }
+/// What whoever runs the application allows and forbids beyond the rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Rules(Outside);
 
-        Ok(rules)
+impl Rules {
+    /// The rules as the two settings say them, or which entry can't be read: the services that may be used
+    /// though they are not `https` or not on the public internet, each as a scheme, a host and a
+    /// port, and the networks that are not the public internet though their addresses are in public space.
+    pub(crate) fn read(trusted: &str, inside: &str) -> Result<Self, String> {
+        let own = Own::origins("MEDIA_STORAGE_TRUSTED", trusted)?.networks("MEDIA_STORAGE_INSIDE", inside)?;
+
+        Ok(Self(Outside::https().or(own)))
     }
 
     /// The rules of the running application. They were read once already, when it started: an
@@ -144,45 +115,58 @@ impl Rules {
         let config = laravel::config::config();
         let settings = config.section::<MediaConfig>();
 
-        Self::read(&settings.storage_trusted, &settings.storage_inside).unwrap_or_default()
-    }
-
-    fn trusts(&self, origin: &str) -> bool {
-        self.trusted.iter().any(|trusted| trusted == origin)
+        Self::read(&settings.storage_trusted, &settings.storage_inside).unwrap_or(Self(Outside::https()))
     }
 }
 
 /// An address as it was read: once, by the `url` crate, as a browser and the storage client
 /// read one. What is used afterwards is put together from these parts, never from what was typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Address {
-    /// The scheme, the host and the port, when it isn't the scheme's own: `https://cdn.example.com`.
-    pub(crate) origin: String,
-    pub(crate) host: String,
-    pub(crate) port: u16,
-    /// What follows the host, without a slash at its end: empty, or `/files/site`.
-    pub(crate) path: String,
-    /// Whether whoever runs the application named this service as one of their own.
-    pub(crate) trusted: bool,
-}
+pub(crate) struct Address(outside::Address);
 
 impl Address {
+    /// The scheme, the host and the port, when it isn't the scheme's own: `https://cdn.example.com`.
+    pub(crate) fn origin(&self) -> String {
+        self.0.origin()
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        self.0.host()
+    }
+
+    /// Whether whoever runs the application named this service as one of their own.
+    pub(crate) const fn is_trusted(&self) -> bool {
+        self.0.is_own()
+    }
+
+    /// What follows the host, without a slash at its end: empty, or `/files/site`.
+    fn path(&self) -> &str {
+        self.0.path().trim_end_matches('/')
+    }
+
     /// The address written out again from its parts.
     pub(crate) fn written(&self) -> String {
-        format!("{}{}", self.origin, self.path)
+        format!("{}{}", self.origin(), self.path())
     }
-}
 
-/// Whether `label` is one part of a host's name: letters, digits and hyphens, with a letter or
-/// a digit at each end.
-fn is_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    /// The client to ask it with, which connects to nothing but addresses it judged and follows no redirect.
+    pub(crate) fn client(&self) -> Client {
+        self.0.client()
+    }
+
+    /// Whether every address its name stands for at this moment is the public internet's. A service whoever
+    /// runs the application named as their own is not asked: the connection looks its name up itself.
+    ///
+    /// The answer is for the moment it was given. A name can stand for another address a moment
+    /// later, so whatever connects by its own look at the name is not held by this one: see the
+    /// README's "Where the files are kept".
+    pub(crate) async fn leads_outside(&self) -> Result<(), Refused> {
+        if !self.is_trusted() {
+            self.0.addresses().await?;
+        }
+
+        Ok(())
+    }
 }
 
 /// Whether `step` is one step of a path that needs no escaping anywhere it is written.
@@ -218,152 +202,23 @@ pub(crate) fn read(typed: &str, rules: &Rules) -> Result<Address, Refused> {
     if !read.username().is_empty() || read.password().is_some() || read.query().is_some() || read.fragment().is_some() {
         return Err(Refused::MoreThanAnAddress);
     }
-    let origin = read.origin().ascii_serialization();
-    let trusted = rules.trusts(&origin);
-    let host = match read.host() {
-        Some(url::Host::Domain(name)) => name.to_owned(),
-        // A host written as a number is taken only where whoever runs the application named it.
-        Some(url::Host::Ipv4(address)) if trusted => address.to_string(),
-        Some(_) => return Err(Refused::NotAName),
-        None => return Err(Refused::Unreadable),
-    };
-    if !trusted {
-        if !secure {
-            return Err(Refused::NotHttps);
-        }
-        if read.port().is_some() {
-            return Err(Refused::Port);
-        }
-        // A name of the public internet: at least two parts, and the last is no number.
-        let labels: Vec<&str> = host.split('.').collect();
-        let named = host.len() <= 253
-            && labels.len() >= 2
-            && labels.iter().all(|label| is_label(label))
-            && labels
-                .last()
-                .is_some_and(|last| last.bytes().any(|byte| byte.is_ascii_lowercase()));
-        if !named {
-            return Err(Refused::NotAName);
-        }
-    }
-    let path = read.path().trim_end_matches('/');
+    let address = Address(rules.0.read(typed)?);
+    let path = address.path();
     if !path.is_empty() && !path[1..].split('/').all(is_step) {
         return Err(Refused::PathCharacters);
-    }
-
-    Ok(Address {
-        origin,
-        host,
-        port: read.port_or_known_default().ok_or(Refused::Unreadable)?,
-        path: path.to_owned(),
-        trusted,
-    })
-}
-
-/// Reads `typed` as the address of a service: a host and nothing after it.
-pub(crate) fn service(typed: &str, rules: &Rules) -> Result<Address, Refused> {
-    let address = read(typed, rules)?;
-    if !address.path.is_empty() {
-        return Err(Refused::Path);
     }
 
     Ok(address)
 }
 
-/// Whether `address` is one of the public internet's, by what is known to be public.
-///
-/// For IPv4 that is every address but the ranges set aside for something else: this network,
-/// private networks, shared address space, loopback, link-local (where clouds hand a machine
-/// its credentials), the protocol and documentation ranges, the relay of 6to4, benchmarking,
-/// multicast and what is reserved. For IPv6 it is the one range given out for the internet,
-/// `2000::/3`, without what was set aside inside it: so an IPv4 address written as an IPv6 one,
-/// a unique local address, and a translated one are not public whatever they hold.
-fn is_public(address: IpAddr, inside: &[IpNet]) -> bool {
-    let public = match address {
-        IpAddr::V4(address) => public_v4(address),
-        IpAddr::V6(address) => public_v6(address),
-    };
-
-    public && !inside.iter().any(|network| network.contains(&address))
-}
-
-fn public_v4(address: Ipv4Addr) -> bool {
-    let [a, b, c, d] = address.octets();
-    let set_aside = a == 0
-        || a == 10
-        || (a == 100 && (64..128).contains(&b))
-        || a == 127
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..32).contains(&b))
-        || (a == 192 && b == 0 && c == 0)
-        || (a == 192 && b == 0 && c == 2)
-        || (a == 192 && b == 88 && c == 99)
-        || (a == 192 && b == 168)
-        || (a == 198 && (18..20).contains(&b))
-        || (a == 198 && b == 51 && c == 100)
-        || (a == 203 && b == 0 && c == 113)
-        || a >= 224
-        // An address in public space that a cloud answers a machine's own questions at.
-        || (a, b, c, d) == (168, 63, 129, 16);
-
-    !set_aside
-}
-
-fn public_v6(address: Ipv6Addr) -> bool {
-    let [first, second, ..] = address.segments();
-    let given_out = first & 0xe000 == 0x2000;
-    let set_aside = (first == 0x2001 && second < 0x0200)
-        || (first == 0x2001 && second == 0x0db8)
-        || first == 0x2002
-        || (first == 0x3fff && second < 0x1000);
-
-    given_out && !set_aside
-}
-
-/// The addresses `address` stands for at this moment, when every one of them is the public
-/// internet's. A service whoever runs the application named as their own is not asked: it
-/// answers with no addresses, and the connection looks its name up itself.
-///
-/// The answer is for the moment it was given. A name can stand for another address a moment
-/// later, so whatever connects by its own look at the name is not held by this one: see the
-/// README's "Where the files are kept".
-pub(crate) async fn addresses(address: &Address, rules: &Rules) -> Result<Vec<SocketAddr>, Refused> {
-    if address.trusted {
-        return Ok(Vec::new());
-    }
-    let looked_up = tokio::time::timeout(LOOKUP, tokio::net::lookup_host((address.host.as_str(), address.port))).await;
-    let judged = match looked_up {
-        Ok(Ok(found)) => judged(found.take(MOST_ADDRESSES + 1).collect(), rules),
-        _ => Err(Refused::NoAddress),
-    };
-    // Which of the two it was is for whoever runs the site, and for nobody at the screen. The
-    // host is one the rules took: letters, digits, hyphens and dots.
-    match judged {
-        Err(Refused::Inside) => tracing::warn!(
-            host = %address.host,
-            "Media: a storage's address was refused: its name leads to this server's own machine or network"
-        ),
-        Err(Refused::NoAddress) => tracing::warn!(
-            host = %address.host,
-            "Media: a storage's address was refused: its name could not be looked up, or stands for too many addresses"
-        ),
-        _ => {}
+/// Reads `typed` as the address of a service: a host and nothing after it.
+pub(crate) fn service(typed: &str, rules: &Rules) -> Result<Address, Refused> {
+    let address = read(typed, rules)?;
+    if !address.path().is_empty() {
+        return Err(Refused::Path);
     }
 
-    judged
-}
-
-/// What a name's addresses say of it: every one of them has to be public. A name that stands
-/// for one public address and one inside is refused, since nobody chooses which is connected to.
-fn judged(found: Vec<SocketAddr>, rules: &Rules) -> Result<Vec<SocketAddr>, Refused> {
-    if found.is_empty() || found.len() > MOST_ADDRESSES {
-        return Err(Refused::NoAddress);
-    }
-    if found.iter().any(|found| !is_public(found.ip(), &rules.inside)) {
-        return Err(Refused::Inside);
-    }
-
-    Ok(found)
+    Ok(address)
 }
 
 #[cfg(test)]
@@ -371,7 +226,7 @@ mod tests {
     use super::*;
 
     fn none() -> Rules {
-        Rules::default()
+        Rules::read("", "").unwrap()
     }
 
     fn with_minio() -> Rules {
@@ -400,9 +255,9 @@ mod tests {
             ),
         ] {
             let read = read(typed, &none()).unwrap_or_else(|why| panic!("{typed}: {why:?}"));
-            assert_eq!((read.origin.as_str(), read.path.as_str()), (origin, path), "{typed}");
-            assert_eq!(read.port, 443, "{typed}");
-            assert!(!read.trusted, "{typed}");
+            assert_eq!((read.origin().as_str(), read.path()), (origin, path), "{typed}");
+            assert_eq!(read.0.port(), 443, "{typed}");
+            assert!(!read.is_trusted(), "{typed}");
             assert_eq!(read.written(), format!("{origin}{path}"), "{typed}");
         }
     }
@@ -469,8 +324,8 @@ mod tests {
     fn a_name_in_another_script_is_read_as_its_ascii_form() {
         let read = read("https://bücher.example", &none()).unwrap();
 
-        assert_eq!(read.host, "xn--bcher-kva.example");
-        assert_eq!(read.origin, "https://xn--bcher-kva.example");
+        assert_eq!(read.host(), "xn--bcher-kva.example");
+        assert_eq!(read.origin(), "https://xn--bcher-kva.example");
     }
 
     #[test]
@@ -492,7 +347,7 @@ mod tests {
             "http://127.0.0.1:9971/media-tests/t1",
         ] {
             let read = read(typed, &rules).unwrap_or_else(|why| panic!("{typed}: {why:?}"));
-            assert!(read.trusted, "{typed}");
+            assert!(read.is_trusted(), "{typed}");
         }
         // Another port, another scheme or another host is another service.
         for (typed, why) in [
@@ -548,7 +403,7 @@ mod tests {
             "2001:4860:4860::8888",
         ];
         for address in public {
-            assert!(is_public(address.parse().unwrap(), &[]), "{address}");
+            assert!(outside::is_public(address.parse().unwrap()), "{address}");
         }
         let inside = [
             "0.0.0.0",
@@ -604,73 +459,33 @@ mod tests {
             "e000::1",
         ];
         for address in inside {
-            assert!(!is_public(address.parse().unwrap(), &[]), "{address}");
+            assert!(!outside::is_public(address.parse().unwrap()), "{address}");
         }
+    }
+
+    #[laravel::test]
+    async fn a_name_that_leads_to_this_machine_is_refused_when_it_is_looked_up() -> laravel::Result<()> {
+        laravel::Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create()
+            .scope(async || {
+                // Every name under `localhost` is this machine's, or one that a system doesn't know.
+                let address = read("https://files.localhost", &none()).unwrap();
+                assert_eq!(address.leads_outside().await, Err(Refused::NotOutside));
+                // A service of the operator's own is not looked up at all.
+                let trusted = Rules::read("https://no-such-name.invalid", "").unwrap();
+                let address = read("https://no-such-name.invalid", &trusted).unwrap();
+                assert_eq!(address.leads_outside().await, Ok(()));
+
+                Ok(())
+            })
+            .await
     }
 
     #[test]
-    fn a_name_is_judged_by_every_address_it_stands_for() {
-        let at = |addresses: &[&str]| -> Vec<SocketAddr> {
-            addresses
-                .iter()
-                .map(|address| SocketAddr::new(address.parse().unwrap(), 443))
-                .collect()
-        };
+    fn a_network_the_environment_names_counts_beside_the_rules() {
+        let inside = "52.95.0.0/16, 2a00:1450::/32, 9.9.9.9";
 
-        assert_eq!(
-            judged(at(&["52.95.110.1", "2606:4700:4700::1111"]), &none()).map(|found| found.len()),
-            Ok(2)
-        );
-        assert_eq!(judged(Vec::new(), &none()), Err(Refused::NoAddress));
-        for inward in [
-            &["127.0.0.1"][..],
-            &["169.254.169.254"],
-            &["10.0.0.5"],
-            &["::1"],
-            &["fd00:ec2::254"],
-            &["::ffff:169.254.169.254"],
-            // One public address beside one inside is no public name.
-            &["52.95.110.1", "10.0.0.5"],
-            &["10.0.0.5", "52.95.110.1"],
-            &["2606:4700:4700::1111", "::1"],
-        ] {
-            assert_eq!(judged(at(inward), &none()), Err(Refused::Inside), "{inward:?}");
-        }
-        let many: Vec<SocketAddr> = (0..=MOST_ADDRESSES)
-            .map(|last| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(52, 95, 110, last as u8)), 443))
-            .collect();
-        assert_eq!(judged(many, &none()), Err(Refused::NoAddress));
-    }
-
-    #[tokio::test]
-    async fn a_name_that_leads_to_this_machine_is_refused_when_it_is_looked_up() {
-        // `localhost` itself is refused before it is looked up, as a name of one word. Here
-        // the look itself is asked, of a name written as the rules write one.
-        let address = Address {
-            origin: "https://localhost".to_owned(),
-            host: "localhost".to_owned(),
-            port: 443,
-            path: String::new(),
-            trusted: false,
-        };
-
-        assert_eq!(addresses(&address, &none()).await, Err(Refused::Inside));
-        // A service of the operator's own is not looked up at all.
-        let trusted = Address {
-            trusted: true,
-            ..address
-        };
-        assert_eq!(addresses(&trusted, &none()).await, Ok(Vec::new()));
-    }
-
-    #[test]
-    fn a_network_the_environment_names_is_inside_though_it_is_in_public_space() {
-        let rules = Rules::read("", "52.95.0.0/16, 2a00:1450::/32, 9.9.9.9").unwrap();
-
-        for address in ["52.95.110.1", "2a00:1450:4001:81b::200e", "9.9.9.9"] {
-            assert!(is_public(address.parse().unwrap(), &[]), "{address}");
-            assert!(!is_public(address.parse().unwrap(), &rules.inside), "{address}");
-        }
-        assert!(is_public("9.9.9.10".parse().unwrap(), &rules.inside));
+        assert_ne!(Rules::read("", inside), Rules::read("", ""));
     }
 }

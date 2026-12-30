@@ -993,7 +993,8 @@ behind it, the address a cloud hands a machine its credentials at. So:
 - **Every address the name stands for has to be the public internet's**, judged by what is known to be public:
   not this machine, a private or shared network, a link-local address (where clouds answer a machine's own
   questions), a documentation or relay range, or an IPv4 address written as an IPv6 one. `MEDIA_STORAGE_INSIDE`
-  adds networks of your own that lie in public space.
+  adds networks of your own that lie in public space, and the admin's `ADMIN_NETWORKS_INSIDE` names them for every
+  package at once.
 - It is looked up **when a bucket is tested and saved, before each upload, before a deleted file is removed by the
   request itself, and in each job of a worker** (`tests/storage.rs` moves a saved place's name inside and finds a
   removal refused by the request and by the worker, with nothing sent). The test's read of the public address
@@ -1162,7 +1163,7 @@ app.admin().extend("media", Credits);
 | `MEDIA_IMAGEMAGICK` | `false` | Whether the worker has ImageMagick 7, so that a GIF and a WebP get sizes too. |
 | `MEDIA_TIMEZONE` | `UTC` | The time zone the "All dates" filter counts months in, and dates are shown in. |
 | `MEDIA_STORAGE_TRUSTED` | none | Services inside your own network that a bucket may be on, with commas between them: `http://minio:9000`. See "Where the files are kept". |
-| `MEDIA_STORAGE_INSIDE` | none | Networks of your own that lie in public address space, with commas between them: `203.0.113.0/24`. A bucket's address that leads into one is refused. |
+| `MEDIA_STORAGE_INSIDE` | none | Networks of your own that lie in public address space, with commas between them: `203.0.113.0/24`. A bucket's address that leads into one is refused. Those in the admin's `ADMIN_NETWORKS_INSIDE` count as well. |
 
 Spatie's own, which this package reads through Spatie's library:
 

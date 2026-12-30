@@ -18,7 +18,6 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use laravel::http::client;
 use laravel::time::ToSpan;
 
 use crate::actor::{self, NotNow};
@@ -122,26 +121,14 @@ fn for_the_log(error: &dyn std::fmt::Display) -> String {
 }
 
 /// Reads the test file at `address` as a browser would: with no key, from an address that was
-/// looked up and judged a moment ago and no other, following no redirect, and reading no more
+/// looked up and judged as it is connected to, following no redirect, and reading no more
 /// than the file is long.
-async fn read_publicly(address: &reach::Address, file: &str, rules: &Rules) -> Result<Vec<u8>, String> {
-    let addresses = reach::addresses(address, rules)
-        .await
-        .map_err(|why| format!("{why:?}"))?;
-    let host = address.host.clone();
-    let request = client::get(format!("{}/{file}", address.written()))
+async fn read_publicly(address: &reach::Address, file: &str) -> Result<Vec<u8>, String> {
+    let request = address
+        .client()
+        .get(format!("{}/{file}", address.written()))
         .timeout(ATTEMPT_SECONDS.seconds())
-        .total_timeout(ATTEMPT_SECONDS.seconds())
-        .configure_transport(move |transport| {
-            let transport = transport.redirect(client::reqwest::redirect::Policy::none()).no_proxy();
-            // The connection goes to the addresses that were judged. A service whoever runs
-            // the application named as their own was not looked up, and is found by its name.
-            if addresses.is_empty() {
-                transport
-            } else {
-                transport.resolve_to_addrs(&host, &addresses)
-            }
-        });
+        .total_timeout(ATTEMPT_SECONDS.seconds());
     let answer = request.stream().await.map_err(|error| for_the_log(&error))?;
     if answer.status().as_u16() != 200 {
         return Err(format!("status {}", answer.status().as_u16()));
@@ -216,7 +203,6 @@ async fn step<T, E>(request: impl Future<Output = Result<T, E>>) -> Result<Resul
 async fn written_and_read(
     served: &Served,
     file: &str,
-    rules: &Rules,
     may_be_there: &std::sync::atomic::AtomicBool,
 ) -> Result<(), Failed> {
     let disk = &served.disk;
@@ -241,7 +227,7 @@ async fn written_and_read(
             return Err(Failed::Read);
         }
     }
-    match read_publicly(&served.public, file, rules).await {
+    match read_publicly(&served.public, file).await {
         Ok(read) if read == written.as_bytes() => Ok(()),
         Ok(_) => {
             tracing::warn!(
@@ -263,12 +249,10 @@ async fn steps(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Result<Proven, Fa
     let may_be_there = std::sync::atomic::AtomicBool::new(false);
     let found = tokio::time::timeout(STEPS, async {
         let service = bucket.connects_to(rules).map_err(Failed::Service)?;
-        reach::addresses(&service, rules).await.map_err(Failed::Service)?;
-        reach::addresses(&served.public, rules)
-            .await
-            .map_err(Failed::PublicAddress)?;
+        service.leads_outside().await.map_err(Failed::Service)?;
+        served.public.leads_outside().await.map_err(Failed::PublicAddress)?;
 
-        written_and_read(&served, &file, rules, &may_be_there).await
+        written_and_read(&served, &file, &may_be_there).await
     })
     .await
     .unwrap_or(Err(Failed::TooLong));
@@ -354,7 +338,7 @@ mod tests {
     fn every_failure_is_said_in_words_of_its_own() {
         let all = [
             Failed::NoBuckets,
-            Failed::Service(Refused::Inside),
+            Failed::Service(Refused::NotOutside),
             Failed::PublicAddress(Refused::NotHttps),
             Failed::TooLongTogether,
             Failed::Write,

@@ -34,9 +34,6 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # Takes a JPEG, PNG or WebP apart into its segments and writes it again, without decoding the
 # picture: how the place a photo was taken is removed from it.
 img-parts = "0.4.2"
-# Reads a network such as `10.0.0.0/8` from a setting. The reader the framework reads its
-# trusted proxies with, so it adds nothing to a build.
-ipnet = "2"
 # Awaits the lines of an answer one by one, to stop reading at a bound. Already built for
 # Spatie's media library and the framework.
 futures-util = { version = "0.3", default-features = false }
@@ -53,8 +50,8 @@ spatie-laravel-medialibrary = "=0.1.14"
 # looked at, so that only a few hold a picture in memory at once; a mark that goes with a
 # task, by which the library's own deletion is known to the listener in `gone`; and handing the
 # answer of a change back to the request that asked for it, which may be gone by then. The places an
-# administrator chooses look a name up and bound their waits with it (`net`, `time`).
-tokio = { version = "1", default-features = false, features = ["sync", "rt", "net", "time"] }
+# administrator chooses bound their waits with it (`time`).
+tokio = { version = "1", default-features = false, features = ["sync", "rt", "time"] }
 tracing = "0.1"
 # Reads an address an administrator typed once, as a browser and the storage client read one.
 # The reader the admin reads its picture sources with.

@@ -282,7 +282,7 @@ fn described(values: &Values, rules: &Rules) -> Result<Bucket, Invalid> {
             ));
         }
         (typed, _) => reach::service(typed, rules)
-            .map(|address| address.origin)
+            .map(|address| address.origin())
             .map_err(|why| Invalid::field(ENDPOINT, why.said()))?,
     };
     let Some(folder) = folder(value(values, FOLDER)) else {
