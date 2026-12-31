@@ -4862,9 +4862,9 @@ dependencies = [
 
 [[package]]
 name = "spatie-laravel-medialibrary"
-version = "0.1.14"
+version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cac424be0bcb5c938c0655600922090851e7905227da70dd109fd2e72f023992"
+checksum = "d63ed9405d01bd01411aaecd76cfb8b7481d67f1fd1e0b0b6f305154ec8f8889"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -4900,9 +4900,9 @@ dependencies = [
 
 [[package]]
 name = "spatie-laravel-permission"
-version = "0.1.7"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f49a6a5fc4e3be2a0a0e98d1d7ec41a32fce983e4f8d3b4fa8a9751b8a75771f"
+checksum = "43f6c380c7ff6eeee81efd2a241736cb7a31180fbbacf4df654e121a6062a456"
 dependencies = [
  "laravel-rust",
  "serde",

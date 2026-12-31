@@ -45,7 +45,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Stores every file, makes every smaller size and keeps the `media` table. Held to the exact
 # release this package was tested with: its patch releases change its API.
-spatie-laravel-medialibrary = "=0.1.14"
+spatie-laravel-medialibrary = "=0.1.15"
 # The framework's own runtime, named here for three things: counting the uploads that are being
 # looked at, so that only a few hold a picture in memory at once; a mark that goes with a
 # task, by which the library's own deletion is known to the listener in `gone`; and handing the
@@ -76,7 +76,7 @@ futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 img-parts = "0.4.2"
 serde_json = "1"
-spatie-laravel-permission = "=0.1.7"
+spatie-laravel-permission = "=0.1.9"
 tempfile = "3"
 # Runs the one test that looks a name up, which waits for an answer, and gives a thread a stack of its own size.
 tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }

@@ -26,7 +26,7 @@ bucket:
 laravel-rust = { version = "0.7", default-features = false, features = ["inertia", "minijinja", "s3"] }
 otwdesign-laravel-admin = "0.2"
 otwdesign-laravel-media = "0.1"
-spatie-laravel-medialibrary = "=0.1.14"
+spatie-laravel-medialibrary = "=0.1.15"
 ```
 
 The admin and this package are built on Laravel Rust 0.7, and **the lock file has to hold that one version of the

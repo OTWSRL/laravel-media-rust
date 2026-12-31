@@ -27,8 +27,8 @@ laravel = { package = "laravel-rust", version = "0.7", default-features = false,
 otwdesign-laravel-admin = { path = "../../laravel-admin-rust" }
 otwdesign-laravel-media = { path = ".." }
 serde = { version = "1", features = ["derive"] }
-spatie-laravel-medialibrary = "=0.1.14"
-spatie-laravel-permission = "=0.1.7"
+spatie-laravel-medialibrary = "=0.1.15"
+spatie-laravel-permission = "=0.1.9"
 tracing = "0.1"
 
 [dev-dependencies]
