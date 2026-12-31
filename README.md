@@ -109,6 +109,13 @@ application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and
   unless it is set. A site that sets `MEDIA_TIMEZONE` goes on by it.
 - **A file of the library is a "media file" on its screens,** as in WordPress: "Add Media File", "Media file updated.". A test of
   yours that goes by "Add File" or "File updated." finds those.
+- **A deletion that came to nothing leaves the library as it stands,** with what is ticked. A program that sends one is answered `409`
+  where another change was in the way, or `504` where time ran out, and no longer sent to the list with a `302` as after one that
+  was made.
+- **`media:leftovers` lists the records of uploads that were never finished,** and removes them with `--delete`. Read its list
+  first: "What becomes of a file whose upload is not kept".
+- **For packages: visitors get a file of the library through the admin,** with `Library::for_visitors`.
+- No table changes, and no setting is new.
 
 ## The screens
 
