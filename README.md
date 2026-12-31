@@ -72,6 +72,10 @@ So a size waits for every removal and for the application's own work. Where that
 sizes for too long, give the sizes a worker of their own beside the first: `queue:work --queue=media-sizes`. It is
 then that worker which needs the memory measured under "Sizes", and the first needs little.
 
+While you develop, `laravel dev` starts a worker too, and a new application's looks into `default` alone: no size is
+made, and a deleted file stays at its address. Put the three names behind `queue:work` at the end of the line
+`"dev:queue"` in the application's `package.json`: `queue:work --queue=media,default,media-sizes`.
+
 ### One media library for the application
 
 An application has one `MediaLibrary`, and this package builds it: from Spatie's settings, then with whatever the
