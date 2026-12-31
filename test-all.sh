@@ -43,7 +43,7 @@
 #   stops or removes one. On them it makes and drops only its own databases (`media_tests`,
 #   `media_waits`, `media_stack` and the copies of the first that the framework makes for tests running at
 #   once, and the databases of three bytes a character named `media_tests_mb3_...`) and writes
-#   only into its own folders of the two buckets.
+#   only into its own folders of the store's buckets.
 # - One run at a time: a second run would drop the first one's databases under it. The script
 #   keeps a lock (a link in tests/ that names its process: tests/lock.sh) from before it drops
 #   anything until it ends, and refuses to start while another run of this checkout that is
@@ -307,6 +307,15 @@ for server in $servers minio; do
         exit 1
     fi
 done
+# The store's buckets are made when it is started. One that has been running since before there were tests of private files
+# has none for them.
+if ! docker exec media-tests-minio-1 sh -c '
+    export MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000"
+    mc ls store/media-closed store/media-listed >/dev/null 2>&1'; then
+    echo "The store has no buckets for private files: it was started with an earlier tests/servers.sh." >&2
+    echo "Start the servers anew: ./tests/servers.sh down, then ./tests/servers.sh up." >&2
+    exit 1
+fi
 
 # Drops a database of this script's own and no other: one of the two it makes, or a copy of the
 # tests' database by the exact names the framework gives its copies.
@@ -359,6 +368,7 @@ tidy_up() {
                     mc rm --quiet --recursive --force "store/media-stack/$1/" >/dev/null 2>&1 || true
                     mc rm --quiet --recursive --force "store/media-stack/$1-settings/" >/dev/null 2>&1 || true
                     mc rm --quiet --recursive --force "store/media-tests/$1-settings/" >/dev/null 2>&1 || true
+                    mc rm --quiet --recursive --force "store/media-closed/$1-private/" >/dev/null 2>&1 || true
                 ' sh "$run" || true
                 ;;
         esac

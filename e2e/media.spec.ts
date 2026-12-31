@@ -386,6 +386,16 @@ test('an administrator chooses where new files are kept, and a bucket is not add
         await expect(page.getByText('It has to name its host by a name')).toBeVisible();
         await expect(page.getByLabel('Secret access key')).toHaveValue('');
         expect(await page.content()).not.toContain('a-secret-nobody-has');
+        // Files that are private have no public address, and the box says who can open them.
+        await expect(page.getByText('Whoever has that address can open the file')).toBeVisible();
+        await page.getByLabel('Files are private').check();
+        await page.getByLabel('Address', { exact: true }).fill('https://storage.example.com');
+        await page.getByLabel('Public address').fill('https://cdn.example.com');
+        await page.getByLabel('Access key ID').fill('AKIAEXAMPLEKEY');
+        await page.getByLabel('Secret access key').fill('a-secret-nobody-has');
+        await page.getByRole('button', { name: 'Add Storage' }).click();
+        await expect(page.getByText('nothing can stand in front of it')).toBeVisible();
+        await expect(page.getByLabel('Files are private')).toBeChecked();
         await page.goto('/admin/media-settings');
         await expect(page.locator('tbody tr')).toHaveCount(2);
     }

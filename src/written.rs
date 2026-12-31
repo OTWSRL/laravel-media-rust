@@ -30,6 +30,7 @@ use futures_util::future::BoxFuture;
 use laravel::db;
 use spatie_medialibrary::{Error, Media, MediaLibrary, MediaRecord, ModelRef, PathGenerator};
 
+use crate::closed;
 use crate::item::Item;
 use crate::jobs::{self, RemoveFile};
 use crate::{actor, place, screen};
@@ -87,8 +88,11 @@ impl PathGenerator for NotesThePath {
         self.0.conversions_directory(media)
     }
 
+    /// Spatie's library asks for it right before it writes each of a file's responsive images, and sends no event that
+    /// could stop it. So where none may be written it is given no folder: it refuses a path that begins with a slash,
+    /// before it writes anything, and its refusal says the path, and so why.
     fn responsive_directory(&self, media: &Media) -> String {
-        self.0.responsive_directory(media)
+        closed::why_no_size_is_made(media).map_or_else(|| self.0.responsive_directory(media), |why| format!("/{why}"))
     }
 }
 

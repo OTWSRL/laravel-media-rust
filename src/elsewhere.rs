@@ -116,25 +116,37 @@ pub(crate) struct Named<'a> {
     pub(crate) path: &'a str,
     /// Whether it is the file itself, and not a smaller size of it.
     pub(crate) original: bool,
+    /// What the library asks for it by: a size's name, and nothing for the file itself. Spatie's responsive images are
+    /// asked for by none.
+    pub(crate) size: Option<&'a str>,
 }
 
 /// Every file `media` names, the file itself first: that one, the sizes that were made of it, and Spatie's
 /// responsive images. None of them twice.
 pub(crate) fn named(media: &Media) -> Vec<Named<'_>> {
-    let sizes = media.generated_conversions.values();
-    let responsive = media.responsive_images.values().flatten().map(|image| &image.path);
+    let sizes = media
+        .generated_conversions
+        .iter()
+        .map(|(size, path)| (Some(size.as_str()), path));
+    let responsive = media
+        .responsive_images
+        .values()
+        .flatten()
+        .map(|image| (None, &image.path));
     let mut files = vec![Named {
         disk: &media.disk,
         path: &media.original_path,
         original: true,
+        size: Some(""),
     }];
-    for path in sizes.chain(responsive) {
+    for (size, path) in sizes.chain(responsive) {
         let disk = media.conversions_disk.as_str();
         if !files.iter().any(|named| named.disk == disk && named.path == path) {
             files.push(Named {
                 disk,
                 path,
                 original: false,
+                size,
             });
         }
     }

@@ -18,6 +18,7 @@ mod actor;
 mod belongings;
 pub mod capability;
 mod claim;
+mod closed;
 mod config;
 mod copying;
 mod elsewhere;
@@ -44,6 +45,7 @@ mod screen;
 mod settings;
 mod shown;
 mod sizes;
+mod standing;
 mod start;
 mod texts;
 mod when;
@@ -226,6 +228,10 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
     fn register(&self, app: &mut Registrar) {
         // The largest file is Spatie's setting, as Spatie's own provider read it.
         let largest = app.config().section::<spatie_medialibrary::Config>().max_file_size;
+        // In no group of the application's routes: whoever opens a file is asked nothing, and no session is read or begun.
+        app.routing().routes(|route| {
+            route.get(standing::ROUTE, standing::answers);
+        });
         let admin = app.admin();
         capability::register(admin);
         admin.resource(Library::<U>::new(largest)).icon("media").order(10);
@@ -249,6 +255,8 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         app.commands().add::<mover::MoveFiles>();
         // An item goes with its media, whoever deletes the media: see `gone`.
         app.events().listen_at_dispatch(gone::the_item_goes_too);
+        // No size of a private file goes to a disk that everybody may read: see `closed`.
+        app.events().listen_at_dispatch(closed::no_size_in_the_open);
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
@@ -264,6 +272,7 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
         // entry that can't be read stops the application and is never read as "nothing".
         reach::Rules::read(&settings.storage_trusted, &settings.storage_inside).map_err(laravel::Error::msg)?;
         start::refuses_sqlite_with_a_bucket().await?;
+        start::refuses_private_disks_that_sign_nothing(&settings.private_disks).await?;
         let library = app.resolve::<MediaLibrary>().await?;
         if !sizes::registered(&library) {
             return Err(laravel::Error::msg(
@@ -272,11 +281,15 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
                  through `otwdesign_media::service_provider().library(..)` instead.",
             ));
         }
+        start::refuses_sizes_apart_from_private_files(&library.config, &settings.private_disks).await?;
         // The admin's pages show the library's pictures. When those are served from another
         // site (a bucket, a content delivery network), the admin is told which, with the path
         // the files lie under: a bucket addressed by a path shares its host with others'.
         let mut disks = vec![library.config.disk.clone()];
         disks.extend(library.config.conversions_disk.clone());
+        // Older files may lie in any of the private ones.
+        let named = |disk: &&String| app.config().filesystems.disks.contains_key(*disk);
+        disks.extend(settings.private_disks.iter().filter(named).cloned());
         let admin = app.resolve::<Admin>().await?;
         let mut told = BTreeSet::new();
         for disk in disks {

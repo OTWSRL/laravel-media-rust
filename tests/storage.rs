@@ -9,301 +9,21 @@
 
 mod common;
 
-use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use common::files;
 use common::log::{keep_the_log, logged, logged_here};
+use common::queries::Queries;
+use common::store::*;
 use common::*;
 use laravel::db;
-use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{Action, Column, ListQuery, Listing, RegistersAdmin, Resource, Values};
 use serde_json::Value;
 use spatie_medialibrary::{MediaLibrary, ModelRef};
-
-/// The two buckets of the test store, which anyone may read by address.
-const FIRST: &str = "media-tests";
-const SECOND: &str = "media-stack";
-
-/// Where the store is: the test servers' own, unless a builder's own is named.
-fn store() -> String {
-    std::env::var("MEDIA_TEST_STORE_ADDRESS")
-        .ok()
-        .filter(|address| !address.is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:9961".to_owned())
-}
-
-fn key_and_secret() -> Option<(String, String)> {
-    let read = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let found = read("MEDIA_TEST_STORE_KEY").zip(read("MEDIA_TEST_STORE_SECRET"));
-    assert!(
-        found.is_some() || read("MEDIA_TEST_STORE_REQUIRED").is_none(),
-        "the store's key and secret were asked for and are not set"
-    );
-
-    found
-}
-
-fn stored() -> bool {
-    let there = key_and_secret().is_some();
-    if !there {
-        eprintln!("No store: set MEDIA_TEST_STORE_KEY and MEDIA_TEST_STORE_SECRET, or run ./test-all.sh.");
-    }
-    // With its rows in SQLite the library keeps no file in a bucket: there these tests do
-    // nothing, and the tests of that refusal run in their place.
-    if there && driver() == "sqlite" {
-        eprintln!("No bucket on SQLite: this test runs on PostgreSQL, MySQL and MariaDB.");
-        return false;
-    }
-
-    there
-}
-
-/// A folder of a bucket for one test, so that tests side by side each see only their own files.
-fn folder() -> String {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let moment = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-
-    format!(
-        "s{}-{}-{moment}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    )
-}
-
-/// The host, whose operator named the test store as a service of their own.
-fn with_the_store() -> Application {
-    bare().with_env("MEDIA_STORAGE_TRUSTED", store()).create()
-}
-
-/// The same, with a worker's queue in the database.
-fn with_the_store_and_a_queue() -> Application {
-    with_a_queue().create()
-}
-
-fn with_a_queue() -> ApplicationBuilder {
-    bare()
-        .with_env("MEDIA_STORAGE_TRUSTED", store())
-        .with_env("QUEUE_CONNECTION", "database")
-}
-
-/// What a form for a bucket of the test store sends.
-fn bucket_form(bucket: &str, folder: &str, key: &str, secret: &str) -> Vec<(&'static str, String)> {
-    vec![
-        ("service", "other".to_owned()),
-        ("bucket", bucket.to_owned()),
-        ("region", String::new()),
-        ("endpoint", store()),
-        ("path_style", "1".to_owned()),
-        ("folder", folder.to_owned()),
-        ("public_url", String::new()),
-        ("key_id", key.to_owned()),
-        ("secret", secret.to_owned()),
-        ("use_now", "1".to_owned()),
-    ]
-}
-
-/// A form's fields as the admin's page sends them. A password box's value goes as JSON text,
-/// as the page sends it.
-fn sent(pairs: &[(&str, String)]) -> Vec<(String, String)> {
-    pairs
-        .iter()
-        .map(|(key, value)| {
-            let value = if matches!(*key, "key_id" | "secret") && !value.is_empty() {
-                serde_json::to_string(value).expect("a text")
-            } else {
-                value.clone()
-            };
-
-            (format!("values[{key}]"), value)
-        })
-        .collect()
-}
-
-async fn add(app: &Application, session: &TestResponse, pairs: &[(&str, String)]) -> TestResponse {
-    app.post("/admin/media-settings")
-        .with_cookies_from(session)
-        .form(sent(pairs))
-        .await
-}
-
-async fn change(app: &Application, session: &TestResponse, id: i64, pairs: &[(&str, String)]) -> TestResponse {
-    app.put(format!("/admin/media-settings/{id}/edit"))
-        .with_cookies_from(session)
-        .form(sent(pairs))
-        .await
-}
-
-async fn act(app: &Application, session: &TestResponse, action: &str, ids: &[&str]) -> TestResponse {
-    let mut form = vec![("action".to_owned(), action.to_owned())];
-    form.extend(ids.iter().map(|id| ("ids[]".to_owned(), (*id).to_owned())));
-
-    app.post("/admin/media-settings/bulk")
-        .with_cookies_from(session)
-        .form(form)
-        .await
-}
-
-/// "Store new files on this server's disk", ticked and saved on the disk's own screen.
-async fn choose_the_disk(app: &Application, session: &TestResponse) -> TestResponse {
-    app.put("/admin/media-settings/disk/edit")
-        .with_cookies_from(session)
-        .form(sent(&[("confirm", "1".to_owned())]))
-        .await
-}
-
-/// What the page at `path` says after `after`, as text: what a refused form was told, what an
-/// action said, what a list's rows show and what a form's fields explain.
-async fn told(app: &Application, after: &TestResponse, path: &str) -> String {
-    let props = page(app, after, path).await;
-    let mut said = format!("{} {}", props["errors"], props["admin"]["notice"]);
-    for row in props["rows"].as_array().into_iter().flatten() {
-        let _ = write!(said, " {}", row["cells"]);
-    }
-    for field in props["fields"].as_array().into_iter().flatten() {
-        let _ = write!(said, " {}", field["help"]);
-    }
-
-    said
-}
-
-/// The saved places, as the table has them.
-#[derive(Debug, Clone, db::FromRow)]
-struct Kept {
-    id: i64,
-    kind: String,
-    bucket: String,
-    folder: String,
-    public_url: String,
-    served_from: String,
-    keys: String,
-    current: Option<bool>,
-}
-
-async fn kept() -> Vec<Kept> {
-    db::table("media_storage")
-        .select((
-            "id",
-            "kind",
-            "bucket",
-            "folder",
-            "public_url",
-            "served_from",
-            "keys",
-            "current",
-        ))
-        .order_by("id")
-        .get()
-        .await
-        .expect("the saved places")
-}
-
-/// Adds a bucket of the test store that takes new files, and answers with its key.
-async fn bucket_added(app: &Application, session: &TestResponse, bucket: &str, folder: &str) -> i64 {
-    let (key, secret) = key_and_secret().expect("the store's key");
-    let before: Vec<i64> = kept().await.iter().map(|place| place.id).collect();
-    let added = add(app, session, &bucket_form(bucket, folder, &key, &secret)).await;
-    added.assert_redirect();
-    let new: Vec<Kept> = kept()
-        .await
-        .into_iter()
-        .filter(|place| !before.contains(&place.id))
-        .collect();
-    assert_eq!(
-        new.len(),
-        1,
-        "no storage was added: {}",
-        told(app, &added, "/admin/media-settings/new").await
-    );
-
-    new[0].id
-}
-
-/// What a visitor with no key gets at an address: the status and the file.
-async fn fetched(address: &str) -> (u16, Vec<u8>) {
-    let answer = laravel::http::client::get(address).await.expect("the store's answer");
-
-    (answer.status().as_u16(), answer.bytes().to_vec())
-}
-
-/// Every file under `folder` of `bucket`, read with the store's own key.
-async fn in_the_bucket(bucket: &str, folder: &str) -> Vec<String> {
-    use futures_util::StreamExt;
-    use laravel::config::filesystems::S3Disk;
-
-    let (key, secret) = key_and_secret().expect("the store's key");
-    let disk = laravel::storage::build(
-        S3Disk::new(bucket, "us-east-1")
-            .endpoint(store())
-            .path_style()
-            .prefix(folder)
-            .credentials(key, secret),
-    )
-    .expect("the bucket's disk");
-    let mut found: Vec<String> = disk
-        .all_files("")
-        .map(|file| file.expect("a file's path"))
-        .collect()
-        .await;
-    found.sort();
-
-    found
-}
-
-/// Removes what a test left in its folder of a bucket.
-async fn empty(bucket: &str, folder: &str) {
-    use laravel::config::filesystems::S3Disk;
-
-    let (key, secret) = key_and_secret().expect("the store's key");
-    let disk = laravel::storage::build(
-        S3Disk::new(bucket, "us-east-1")
-            .endpoint(store())
-            .path_style()
-            .prefix(folder)
-            .credentials(key, secret),
-    )
-    .expect("the bucket's disk");
-    for path in in_the_bucket(bucket, folder).await {
-        disk.delete(&path).await.expect("a file of this test's own");
-    }
-}
-
-/// Every query run since the last `take`.
-#[derive(Clone, Default)]
-struct Queries(Arc<Mutex<Vec<String>>>);
-
-impl Queries {
-    fn listen() -> Self {
-        let queries = Self::default();
-        let seen = queries.clone();
-        db::listen(move |query| {
-            seen.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(query.sql.clone());
-        });
-
-        queries
-    }
-
-    fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
-            .into_iter()
-            .filter(|sql| {
-                let sql = sql.trim_start().to_lowercase();
-                ["select", "insert", "update", "delete"]
-                    .iter()
-                    .any(|verb| sql.starts_with(verb))
-            })
-            .collect()
-    }
-}
 
 /// How many of `ran` read the saved places.
 fn of_the_places(ran: &[String]) -> usize {
@@ -588,7 +308,7 @@ async fn a_bucket_is_saved_only_when_the_test_of_exactly_what_is_saved_passes(ap
     // It says what is needed, in words that fit whatever the cause: everyone has to be able to
     // read the files at the address they are served from.
     assert!(
-        said.contains("readable by everyone at that address") && said.contains("can't be used in this version"),
+        said.contains("readable by everyone at that address") && said.contains("tick \\\"Files are private\\\""),
         "{said}"
     );
     // One key without the other.
@@ -2436,6 +2156,10 @@ enum Plays {
     WorksSlowly,
     /// A storage service that does what it is asked, at once.
     Works,
+    /// The same with whoever has a key. To a reading without one it answers with a fault of its own.
+    FaultsWithoutAKey,
+    /// The same, which sends a reading without a key on to a page that anybody may read.
+    SendsOnWithoutAKey,
 }
 
 /// One request a stand-in was sent: its method, its path and the host it was sent to, and how
@@ -2538,6 +2262,7 @@ fn listens_beside(plays: Plays, open: Arc<std::sync::atomic::AtomicI32>) -> List
                     }
                 }
                 let path = target.split('?').next().unwrap_or("/").to_owned();
+                let signed = target.contains("X-Amz-Signature=") || header("authorization").is_some();
                 all.lock().unwrap_or_else(PoisonError::into_inner).push(Asked {
                     method: method.clone(),
                     path: path.clone(),
@@ -2550,7 +2275,16 @@ fn listens_beside(plays: Plays, open: Arc<std::sync::atomic::AtomicI32>) -> List
                     (Plays::Refuses, _) => {
                         let _ = stream.write_all(empty("500 Internal Server Error").as_bytes());
                     }
-                    (Plays::WorksSlowly | Plays::Works, method) => {
+                    (Plays::FaultsWithoutAKey, "GET") if !signed => {
+                        let _ = stream.write_all(empty("503 Service Unavailable").as_bytes());
+                    }
+                    (Plays::SendsOnWithoutAKey, "GET") if !signed => {
+                        let _ = stream.write_all(empty("302 Found\r\nlocation: /sign-in").as_bytes());
+                    }
+                    (
+                        Plays::WorksSlowly | Plays::Works | Plays::FaultsWithoutAKey | Plays::SendsOnWithoutAKey,
+                        method,
+                    ) => {
                         if plays == Plays::WorksSlowly {
                             std::thread::sleep(std::time::Duration::from_millis(4500));
                         }
@@ -2981,6 +2715,56 @@ async fn a_test_that_is_cut_says_that_it_took_too_long_and_still_removes_its_fil
     assert!(asked.contains(&"DELETE".to_owned()), "{asked:?}");
     assert_eq!(stalls.holds(), Vec::<String>::new(), "the test's file was left");
     assert_eq!(rows("media_storage").await, 0);
+
+    Ok(())
+}
+
+static FAULTS: std::sync::OnceLock<Listens> = std::sync::OnceLock::new();
+static SENDS_ON: std::sync::OnceLock<Listens> = std::sync::OnceLock::new();
+
+fn with_services_that_neither_give_nor_refuse() -> Application {
+    let faults = FAULTS.get_or_init(|| listens(Plays::FaultsWithoutAKey));
+    let sends_on = SENDS_ON.get_or_init(|| listens(Plays::SendsOnWithoutAKey));
+
+    bare()
+        .with_env(
+            "MEDIA_STORAGE_TRUSTED",
+            format!("http://127.0.0.1:{}, http://127.0.0.1:{}", faults.port, sends_on.port),
+        )
+        .create()
+}
+
+/// A bucket is taken for a closed one when its service says no to whoever has no key. A fault, or a way to somewhere else,
+/// is no such word: the bucket may be open a moment later.
+#[laravel::test(app = with_services_that_neither_give_nor_refuse)]
+async fn a_service_that_neither_gives_nor_refuses_a_file_is_not_taken_for_a_closed_one(
+    app: Application,
+) -> laravel::Result<()> {
+    if no_bucket_here() {
+        return Ok(());
+    }
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let adas = enter(&app, "Ada").await;
+    for service in [&FAULTS, &SENDS_ON] {
+        let service = service.get().expect("the stand-in");
+        let mut form = bucket_form("says-nothing", "h", "AKIAEXAMPLEKEY", "a-secret-nobody-has");
+        form[3].1 = format!("http://127.0.0.1:{}", service.port);
+        form[6].1 = String::new();
+        form.push(("private", "1".to_owned()));
+
+        let refused = add(&app, &adas, &form).await;
+
+        let said = told(&app, &refused, "/admin/media-settings/new").await;
+        assert!(
+            said.contains("could not be found out whether the bucket is closed"),
+            "{said}"
+        );
+        assert_eq!(rows("media_storage").await, 0);
+        assert!(service.holds.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
+        let asked = service.asked.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert!(asked.iter().all(|request| request.path != "/sign-in"), "{asked:?}");
+    }
 
     Ok(())
 }

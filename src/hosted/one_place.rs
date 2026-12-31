@@ -289,6 +289,7 @@ fn described() -> Bucket {
         path_style: true,
         folder: "saved".to_owned(),
         public_url: String::new(),
+        private: false,
     }
 }
 

@@ -4,6 +4,8 @@
 pub mod files;
 pub mod letters;
 pub mod log;
+pub mod queries;
+pub mod store;
 pub mod two_storages;
 
 use futures_util::StreamExt;
@@ -609,9 +611,14 @@ pub async fn media_of(id: i64) -> Option<Media> {
 /// Has the media of the item `id` say that its file is kept on `disk`, as something else could
 /// write it.
 pub async fn kept_on(id: i64, disk: &str) -> laravel::Result<()> {
+    kept_apart(id, disk, disk).await
+}
+
+/// The same, with the smaller sizes on `sizes_disk`.
+pub async fn kept_apart(id: i64, disk: &str, sizes_disk: &str) -> laravel::Result<()> {
     let mut media = media_of(id).await.expect("the item's media");
     media.disk = disk.to_owned();
-    media.conversions_disk = disk.to_owned();
+    media.conversions_disk = sizes_disk.to_owned();
     laravel::db::table("media")
         .filter(laravel::db::col("id").eq(media.id))
         .update(laravel::db::values! { data: media })

@@ -2,7 +2,7 @@
 # Starts, or removes, what the tests run on besides SQLite and a folder: PostgreSQL, MySQL,
 # MariaDB and MinIO, the Compose project `media-tests` of tests/databases.yml.
 #
-#   ./tests/servers.sh up               start them and make the store's two buckets
+#   ./tests/servers.sh up               start them and make the store's buckets
 #   ./tests/servers.sh up <server>...   start those alone, by their names in the file, and the store
 #   ./tests/servers.sh down             remove them, with everything they hold
 #
@@ -47,6 +47,14 @@ case "${1:-}" in
                 mc anonymous set-json /tmp/read-by-address.json "store/$1" >/dev/null
             ' sh "$bucket"
         done
+        # And two for private files: one that is closed to everyone, as such a bucket has to be, and one whose files
+        # nobody may read and everybody may list.
+        docker exec "$PROJECT-minio-1" sh -c '
+            export MC_HOST_store="http://$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD@127.0.0.1:9000"
+            mc mb --quiet --ignore-existing store/media-closed store/media-listed >/dev/null || exit 1
+            printf "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":[\"*\"]},\"Action\":[\"s3:ListBucket\"],\"Resource\":[\"arn:aws:s3:::media-listed\"]}]}" > /tmp/list.json
+            mc anonymous set-json /tmp/list.json store/media-listed >/dev/null
+        '
         echo "Up, on 127.0.0.1: ${*:-PostgreSQL 54961, MySQL 33961 and 33964 (8.0.19), MariaDB 33962 and 33963 (10.6)}${1:+,} and MinIO 9961."
         ;;
     down)

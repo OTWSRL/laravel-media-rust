@@ -25,6 +25,8 @@ use laravel::time::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
 use spatie_medialibrary::{DiskProvider, Error, Media, MediaLibrary, ResolvedDisk};
 
+use crate::MediaConfig;
+use crate::closed;
 use crate::elsewhere::{self, Elsewhere};
 use crate::reach::{self, Refused, Rules};
 use crate::said::Hidden;
@@ -73,6 +75,8 @@ pub(crate) struct Place {
     pub(crate) folder: String,
     pub(crate) public_url: String,
     pub(crate) served_from: String,
+    /// Whether nobody opens its files without a signed address: see [`crate::standing`].
+    pub(crate) private: bool,
     /// The access key and its secret, encrypted. Never shown, never logged.
     #[serde(skip)]
     pub(crate) keys: String,
@@ -100,6 +104,7 @@ pub(crate) struct Bucket {
     pub(crate) path_style: bool,
     pub(crate) folder: String,
     pub(crate) public_url: String,
+    pub(crate) private: bool,
 }
 
 impl Bucket {
@@ -226,6 +231,7 @@ impl Place {
             path_style: self.path_style,
             folder: self.folder.clone(),
             public_url: self.public_url.clone(),
+            private: self.private,
         }
     }
 
@@ -288,6 +294,46 @@ pub(crate) async fn served_from(disk: &Disk) -> laravel::Result<String> {
     Ok(address.strip_suffix('x').unwrap_or(&address).to_owned())
 }
 
+/// Where the files of a private `disk` are opened: the address of the folder they lie in at the
+/// host that a signed address names, taken from one. That is always the bucket's own, whatever
+/// public address the disk has. The disk has keys in its settings, so that nothing is asked over
+/// the network for it.
+pub(crate) async fn signed_from(disk: &Disk) -> laravel::Result<String> {
+    let address = disk.temporary_url("x", 1.minutes()).await?;
+    let folder = address.split('?').next().unwrap_or_default();
+
+    Ok(folder.strip_suffix('x').unwrap_or(folder).to_owned())
+}
+
+/// The same for a disk of the application's settings, which may have no keys there but the ones
+/// of the machine it runs on: it is asked with keys that open nothing.
+pub(crate) async fn signed_from_as_configured(disk: &DiskConfig) -> laravel::Result<String> {
+    let disk = match disk.clone() {
+        DiskConfig::S3(disk) => DiskConfig::S3(disk.credentials("unreadable", "unreadable")),
+        other => other,
+    };
+
+    signed_from(&laravel::storage::build(disk)?).await
+}
+
+/// Whether nobody opens the files on the disk that records name `name` without a signed address:
+/// said in the row of a place of the screen's, and in `MEDIA_PRIVATE_DISKS` of any other disk.
+pub(crate) async fn is_private(name: &str) -> laravel::Result<bool> {
+    Ok(match pinned_key(name) {
+        Some(key) => places().await?.find(key).is_some_and(|place| place.private),
+        None => is_private_as_configured(name),
+    })
+}
+
+/// The same for a disk that is no place of the screen's.
+pub(crate) fn is_private_as_configured(name: &str) -> bool {
+    laravel::config::config()
+        .section::<MediaConfig>()
+        .private_disks
+        .iter()
+        .any(|private| private == name)
+}
+
 /// Whether the application was built to keep files in a bucket at all: with the framework's
 /// `s3` feature.
 pub(crate) fn takes_buckets() -> bool {
@@ -320,6 +366,16 @@ pub(crate) enum Removal {
     NotNow(Unusable),
 }
 
+/// Whether files recorded in a place have an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shows {
+    Files,
+    /// Not until somebody puts it right: its keys can't be read, and its files are private, or its row can't.
+    NotNow,
+    /// There is no such place, or it is one that no page writes an address of.
+    Never,
+}
+
 /// Every place, as the database holds them now, with the disks built of them so far.
 #[derive(Debug, Default)]
 pub(crate) struct Places {
@@ -329,7 +385,7 @@ pub(crate) struct Places {
     built: Mutex<BTreeMap<i64, Disk>>,
     /// Whether an address can be written for the files of a place, for each place that was
     /// asked about so far: judged once for a request, however many files of the place it shows.
-    shown: Mutex<BTreeMap<i64, bool>>,
+    shown: Mutex<BTreeMap<i64, Shows>>,
 }
 
 impl Places {
@@ -402,15 +458,31 @@ impl Places {
     /// Nothing else of the address is asked here. A page writes addresses and connects to
     /// nothing, and the files of a bucket whose service is no longer one the rules take are
     /// still where they were stored.
-    fn shows(&self, id: i64) -> bool {
+    ///
+    /// The address of a private file is signed with the place's keys, so those have to be
+    /// readable. Whoever opens a file of a public place needs none.
+    fn shows(&self, id: i64) -> Shows {
+        let judge = || {
+            let Some(place) = self.find(id) else {
+                return if self.unread.contains(&id) {
+                    Shows::NotNow
+                } else {
+                    Shows::Never
+                };
+            };
+            if !place.is_bucket()
+                || place.as_bucket().connects_to(&Rules::of_application()) == Err(Refused::BucketInFront)
+            {
+                Shows::Never
+            } else if place.private && place.opened().is_none() {
+                Shows::NotNow
+            } else {
+                Shows::Files
+            }
+        };
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        *shown.entry(id).or_insert_with(|| {
-            let rules = Rules::of_application();
 
-            self.find(id).is_some_and(|place| {
-                place.is_bucket() && place.as_bucket().connects_to(&rules) != Err(Refused::BucketInFront)
-            })
-        })
+        *shown.entry(id).or_insert_with(judge)
     }
 
     /// The disk of the bucket `place`, built once for a request.
@@ -469,9 +541,9 @@ pub(crate) async fn held() -> laravel::Result<Places> {
 /// for a disk that is no place of the screen's; for a place, when the table holds it as a
 /// bucket ([`Places::shows`]). A file whose place is gone, or whose row puts the bucket where
 /// the screen would not have, is shown without its file, and takes no page with it.
-pub(crate) async fn reachable(name: &str) -> laravel::Result<bool> {
+pub(crate) async fn shows(name: &str) -> laravel::Result<Shows> {
     let Some(key) = pinned_key(name) else {
-        return Ok(true);
+        return Ok(Shows::Files);
     };
 
     Ok(places().await?.shows(key))
@@ -767,10 +839,15 @@ async fn for_new_files(
     }
     // Nothing was chosen on the screen: the environment decides, as it always did.
     let named = if sizes { sizes_disk.unwrap_or(disk) } else { disk };
-    match &theirs.0 {
-        Some(theirs) => theirs.pin(named).await,
-        None => Ok(named.to_owned()),
+    let Some(theirs) = &theirs.0 else {
+        return Ok(named.to_owned());
+    };
+    let pinned = theirs.pin(named).await?;
+    if sizes && closed::is_any_private() {
+        closed::are_private_together(&theirs.pin(disk).await?, &pinned).map_err(framework)?;
     }
+
+    Ok(pinned)
 }
 
 /// What Spatie's library asks about disks: see the module's own words.
@@ -898,6 +975,19 @@ impl AtThisMoment {
         &self.0
     }
 
+    /// Whether the files on the disk that records name `name` are private: see [`is_private`].
+    pub(crate) fn is_private(&self, name: &str) -> bool {
+        match pinned_key(name) {
+            Some(key) => self.0.find(key).is_some_and(|place| place.private),
+            None => is_private_as_configured(name),
+        }
+    }
+
+    /// Whether any storage of the screen's, or any disk of the application's settings, is private.
+    pub(crate) fn is_any_private(&self) -> bool {
+        closed::is_any_private() || self.0.rows().iter().any(|place| place.private)
+    }
+
     /// The disk that records name `name`. The address of a bucket is looked up and judged each time.
     pub(crate) async fn disk(&self, name: &str, built: &mut Built) -> laravel::Result<Result<Found, NoDisk>> {
         if let Some(key) = pinned_key(name) {
@@ -985,6 +1075,7 @@ mod tests {
             path_style: false,
             folder: "site".to_owned(),
             public_url: String::new(),
+            private: false,
         }
     }
 

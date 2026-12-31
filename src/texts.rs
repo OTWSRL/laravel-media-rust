@@ -4,6 +4,9 @@
 //! gone through and how one is written ([`Texts`](otwdesign_admin::Texts)). An address is changed when it is exactly the
 //! one a file of the library had at the old storage, and that file lies somewhere else now. Everything else that looks
 //! like one stays as it is, and is counted.
+//!
+//! A private file is shown by an address on this site ([`standing`]), which goes on working wherever the file is moved to.
+//! Texts are given such addresses, and one they hold is never changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +25,7 @@ use crate::records::{self, printable};
 use crate::said::for_the_log;
 use crate::shown::{path_of, served_here};
 use crate::sizes::OWNER;
+use crate::standing;
 
 /// How many records are read at once.
 const AT_ONCE: usize = 100;
@@ -184,9 +188,10 @@ fn judged(text: &str, old: &Addresses, new: &str, files: &BTreeMap<i64, Vec<Show
                 judged.not_moved += 1;
                 path
             }
-            // The new storage's addresses may begin as the old one's do.
+            // The new storage's addresses may begin as the old one's do, and so may those on this site.
             None => {
-                judged.nobodys += u64::from(!text[begins..].starts_with(new));
+                let on_this_site = text[path - old.words.len()..].starts_with(standing::BEGINS);
+                judged.nobodys += u64::from(!on_this_site && !text[begins..].starts_with(new));
                 path
             }
         };
@@ -262,7 +267,11 @@ impl<'a> InTexts<'a> {
         let at = AtThisMoment::read().await?;
         let (from, to) = (self.between.from.clone(), self.between.to.disk.clone());
         let old = self.folder(&at, &from).await?;
-        let new = self.folder(&at, &to).await?;
+        let new = if at.is_private(&to) {
+            standing::BEGINS.to_owned()
+        } else {
+            self.folder(&at, &to).await?
+        };
         if old == new {
             return Ok(Looked::TheSame);
         }
@@ -392,6 +401,10 @@ impl<'a> InTexts<'a> {
             // One on a disk that can't be used is left as it is, as one that wasn't moved.
             let now = if file.disk == from || self.disk(at, file.disk).await?.is_none() {
                 None
+            } else if at.is_private(file.disk) {
+                // What the library asks for by no name has no address on this site.
+                let Some(size) = file.size else { continue };
+                Some(standing::address(media, size, file.path))
             } else {
                 Some(self.address(at, file.disk, file.path).await?)
             };
@@ -445,6 +458,7 @@ impl<'a> InTexts<'a> {
 
 /// `media:move --texts`: says which texts hold old addresses, or gives them the new ones.
 pub(crate) async fn all(run: &Run, between: &mut Between, console: &mut Console, writes: bool) -> laravel::Result<u8> {
+    let from_disk = between.from.clone();
     let (from, to) = (printable(&between.from), printable(&between.to.disk));
     let does = if writes { Does::Writes } else { Does::Says };
     let (counted, stopped) = match InTexts::new(run, between).await?.go_through(console, does).await? {
@@ -469,6 +483,11 @@ pub(crate) async fn all(run: &Run, between: &mut Between, console: &mut Console,
     } else {
         console.info(format!(
             "Old addresses of files that lie at another storage now: {found}."
+        ));
+    }
+    if AtThisMoment::read().await?.is_private(&from_disk) {
+        console.info(format!(
+            "`{from}` is private: texts show its files with addresses on this site, and those go on working."
         ));
     }
     if counted.not_moved > 0 {

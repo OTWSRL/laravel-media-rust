@@ -41,21 +41,28 @@ pub(crate) enum Ended {
     Removed(u64, Option<Keeps>),
     /// It has nothing at the old place, or was deleted meanwhile.
     Nothing,
-    /// Its files weren't moved yet, or not to this place.
+    /// Some of its files are at the storage that is emptied still.
     NotMoved,
     /// A run is moving its files, until then.
     Held(i64),
     Stops(Stops),
 }
 
-/// Whether `media` has an old file that `between` is about: one at the storage files were moved from, or one that
-/// was left over at the new storage while they were.
-fn has_old_files(between: &Between, said: &Elsewhere) -> bool {
-    said.files.iter().any(|lies| is_old(between, lies))
+/// Whether `media` has an old file that `between` is about: one at the storage files were moved from, or, once its
+/// files are at the new one, one that was left over there while they were moved.
+fn has_old_files(between: &Between, media: &Media, said: &Elsewhere) -> bool {
+    said.files.iter().any(|lies| is_old(between, media, lies))
 }
 
-fn is_old(between: &Between, lies: &Lies) -> bool {
-    [&between.from, &between.to.disk, &between.to.sizes_disk].contains(&&lies.disk)
+fn is_old(between: &Between, media: &Media, lies: &Lies) -> bool {
+    lies.disk == between.from
+        || (between.is_there(media) && [&between.to.disk, &between.to.sizes_disk].contains(&&lies.disk))
+}
+
+/// Whether none of the files of `media` is at the storage that is emptied. They may be at the new one or, where they were
+/// moved somewhere else since, at any other.
+fn is_away(between: &Between, media: &Media) -> bool {
+    between.is_there(media) || (media.disk != between.from && media.conversions_disk != between.from)
 }
 
 /// Removes what is left of the files of `media`, as it was just read, at the storage they were moved from: see
@@ -69,11 +76,14 @@ async fn removes_them(run: &Run, between: &mut Between, media: &Media) -> larave
     let Ok(said) = Elsewhere::of(media) else {
         return Ok(Ended::Removed(0, Some(Keeps::Unreadable)));
     };
-    if !has_old_files(between, &said) {
+    if said.files.is_empty() {
         return Ok(Ended::Nothing);
     }
-    if !between.is_there(media) {
+    if !is_away(between, media) {
         return Ok(Ended::NotMoved);
+    }
+    if !has_old_files(between, media, &said) {
+        return Ok(Ended::Nothing);
     }
     let at = match between.looks().await? {
         Ok(at) => at,
@@ -83,7 +93,7 @@ async fn removes_them(run: &Run, between: &mut Between, media: &Media) -> larave
     let names: BTreeSet<&str> = said
         .files
         .iter()
-        .filter(|lies| is_old(between, lies))
+        .filter(|lies| is_old(between, media, lies))
         .map(|lies| lies.disk.as_str())
         .chain([media.disk.as_str(), media.conversions_disk.as_str()])
         .collect();
@@ -97,7 +107,7 @@ async fn removes_them(run: &Run, between: &mut Between, media: &Media) -> larave
     }
     let taken = run
         .claims(id, &uuid, |media, said| {
-            between.is_there(media) && has_old_files(between, said)
+            is_away(between, media) && has_old_files(between, media, said)
         })
         .await?;
     let claimed = match taken {
@@ -214,7 +224,7 @@ pub(crate) async fn checks_and_removes(
         }
     }
     run.has_reached(Step::Checked).await;
-    for lies in said.files.iter().filter(|lies| is_old(between, lies)) {
+    for lies in said.files.iter().filter(|lies| is_old(between, media, lies)) {
         let Some(disk) = disks.get(&lies.disk) else {
             done.keeps = Some(Keeps::NoDisk(lies.path.clone(), lies.disk.clone()));
             continue;

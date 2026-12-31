@@ -24,7 +24,7 @@ use crate::elsewhere::{Elsewhere, named};
 use crate::intake;
 use crate::item::Item;
 use crate::moving::{self, Between, Stays, Stops};
-use crate::place::{self, AtThisMoment, Built, NoDisk};
+use crate::place::{self, AtThisMoment, Built, NewFilesGo, NoDisk};
 use crate::records::{self, printable};
 use crate::removing::{self, Keeps};
 use crate::said::for_the_log;
@@ -94,6 +94,20 @@ struct OnDisk {
     old: u64,
     /// Files of the application's own models.
     others: u64,
+    /// The library's records that name it: for the file itself, or for its smaller sizes, also where none is made.
+    records: u64,
+    /// What is here in the open, where it isn't private.
+    open: Open,
+}
+
+/// What lies, or will lie, in the open of files that are private themselves.
+#[derive(Debug, Default, Clone)]
+struct Open {
+    /// Private files whose smaller sizes go here, and how many of those are made.
+    files: u64,
+    sizes: u64,
+    /// Old files and unfinished copies.
+    old: u64,
 }
 
 /// What a look through the whole table found.
@@ -115,7 +129,7 @@ impl Survey {
     }
 }
 
-async fn survey() -> laravel::Result<Survey> {
+async fn look_through(at: &AtThisMoment) -> laravel::Result<Survey> {
     let mut survey = Survey::default();
     let mut after = 0;
     loop {
@@ -130,7 +144,18 @@ async fn survey() -> laravel::Result<Survey> {
                 continue;
             };
             let ours = media.owner.kind == OWNER;
-            survey.records += u64::from(ours);
+            if ours {
+                survey.records += 1;
+                for disk in BTreeSet::from([&media.disk, &media.conversions_disk]) {
+                    survey.at(disk).records += 1;
+                }
+            }
+            // What lies where everybody may open it, of a file that is private.
+            let private = ours && at.is_private(&media.disk);
+            let in_the_open = |disk: &str| private && !at.is_private(disk);
+            if in_the_open(&media.conversions_disk) {
+                survey.at(&media.conversions_disk).open.files += 1;
+            }
             for file in named(&media) {
                 let on = survey.at(file.disk);
                 match (ours, file.original) {
@@ -138,12 +163,17 @@ async fn survey() -> laravel::Result<Survey> {
                         on.files += 1;
                         on.bytes += media.size;
                     }
-                    (true, false) => on.sizes += 1,
+                    (true, false) => {
+                        on.sizes += 1;
+                        on.open.sizes += u64::from(in_the_open(file.disk));
+                    }
                     (false, _) => on.others += 1,
                 }
             }
             for lies in Elsewhere::of(&media).unwrap_or_default().files {
-                survey.at(&lies.disk).old += 1;
+                let on = survey.at(&lies.disk);
+                on.old += 1;
+                on.open.old += u64::from(in_the_open(&lies.disk));
             }
         }
     }
@@ -220,7 +250,7 @@ async fn overview(console: &mut Console) -> laravel::Result<u8> {
     let at = AtThisMoment::read().await?;
     let library = laravel::resolve::<MediaLibrary>().await?;
     let new_files = at.new_files_go(&library).await?;
-    let mut survey = survey().await?;
+    let mut survey = look_through(&at).await?;
     survey.at(&new_files.disk);
     for place in at.places().rows() {
         survey.at(&place.pinned());
@@ -246,8 +276,55 @@ async fn overview(console: &mut Console) -> laravel::Result<u8> {
         "To move the files of one of them to where new files go: media:move --from <STORAGE> --to {}",
         printable(&new_files.disk)
     ));
+    says_what_is_open(console, &at, &survey, &new_files);
 
     Ok(0)
+}
+
+/// Says what lies in the open of files that are private, at each storage, and what closes it. `new_files` is where new
+/// files go, and so where files are moved to.
+fn says_what_is_open(console: &mut Console, at: &AtThisMoment, survey: &Survey, new_files: &NewFilesGo) {
+    let to = printable(&new_files.disk);
+    let goes_to_a_private_one = at.is_private(&new_files.disk);
+    let mut has_to_be_chosen = false;
+    for (name, on) in &survey.disks {
+        let (from, open) = (printable(name), &on.open);
+        let moves = format!("media:move --from {from} --to {to}");
+        if open.files > 0 {
+            let there = match open.sizes {
+                0 => "None is there now: none is made there any more.".to_owned(),
+                1 => "1 is there now: whoever has its address can open it.".to_owned(),
+                sizes => format!("{sizes} are there now: whoever has the address of one can open it."),
+            };
+            console.warn(format!(
+                "`{from}` isn't private, and the smaller sizes of {} go there. {there}",
+                counted(open.files, "private file", "private files")
+            ));
+            if goes_to_a_private_one {
+                console.info("To bring them to their files, run these, one after the other:");
+                for also in ["", " --texts --replace", " --remove-old"] {
+                    console.info(format!("  {moves}{also}"));
+                }
+            }
+        }
+        if open.old > 0 {
+            console.warn(format!(
+                "`{from}` isn't private, and {} there: whoever has the address of one can open it.",
+                counted(open.old, "old file of private ones is", "old files of private ones are")
+            ));
+            if *name != new_files.disk {
+                console.info(format!("To remove them: {moves} --remove-old"));
+            }
+        }
+        has_to_be_chosen |= !goes_to_a_private_one && (open.files > 0 || (open.old > 0 && *name == new_files.disk));
+    }
+    if has_to_be_chosen {
+        console.info(format!(
+            "New files go to `{to}`, which isn't private either, and files are moved to nowhere else. To close that, have \
+             new files go to a private storage first, on the Media Settings screen or in MEDIA_DISK, and run media:move \
+             again."
+        ));
+    }
 }
 
 /// What a page of records has to do with the library: those of its own, and which of them have an item.
@@ -389,16 +466,22 @@ impl Moves {
     }
 
     async fn all(mut self, console: &mut Console) -> laravel::Result<u8> {
-        if let Err(why) = self.between.looks().await? {
-            console.error(stops_with(&why));
+        let at = match self.between.looks().await? {
+            Ok(at) => at,
+            Err(why) => {
+                console.error(stops_with(&why));
 
-            return Ok(1);
-        }
-        let survey = survey().await?;
+                return Ok(1);
+            }
+        };
+        let survey = look_through(&at).await?;
         let on = survey.of(&self.between.from);
         let (from, to) = (printable(&self.between.from), printable(&self.between.to.disk));
-        if on.files + on.sizes == 0 {
-            return nothing_there(console, &survey, &from).await;
+        if on.records == 0 {
+            let code = nothing_there(console, &survey, &from).await?;
+            says_what_is_open(console, &at, &survey, &self.between.to);
+
+            return Ok(code);
         }
         console.info(format!(
             "Moving {} ({}) and {} from `{from}` to `{to}`. Each is copied, read again at its new place and compared. \
@@ -407,6 +490,11 @@ impl Moves {
             intake::in_words(on.bytes),
             counted(on.sizes, "smaller size", "smaller sizes"),
         ));
+        if at.is_private(&self.between.from) && !at.is_private(&self.between.to.disk) {
+            console.warn(format!(
+                "`{from}` is private, and `{to}` isn't: whoever has a file's address at `{to}` can open it there."
+            ));
+        }
         let mut says = Says::new();
         // Until a look through the whole table finds nothing to do any more: files are uploaded meanwhile, and
         // another run, or one that was killed, may have been at some.
@@ -419,7 +507,13 @@ impl Moves {
                 return Ok(self.stops(console, &why));
             }
             if self.moved == before {
-                return Ok(self.ends(console, &from, &to));
+                let at = AtThisMoment::read().await?;
+                let code = self.ends(console, (&from, at.is_private(&self.between.from)), &to);
+                if at.is_any_private() {
+                    says_what_is_open(console, &at, &look_through(&at).await?, &self.between.to);
+                }
+
+                return Ok(code);
             }
         }
     }
@@ -566,7 +660,7 @@ impl Moves {
         ));
     }
 
-    fn ends(&self, console: &mut Console, from: &str, to: &str) -> u8 {
+    fn ends(&self, console: &mut Console, (from, private): (&str, bool), to: &str) -> u8 {
         self.sums_up(console);
         let unread = self.unread.len() as u64;
         let (stay, others) = (self.stays.len() as u64, self.by_others.alive.len() as u64);
@@ -594,6 +688,15 @@ impl Moves {
         }
         if stay + others + unread > 0 {
             return 1;
+        }
+        if private {
+            console.info(format!(
+                "The old files are still at `{from}`. Posts show them with addresses on this site, which go on working. A \
+                 browser that asked for one keeps the way to the old file for half an hour, and a film that is open goes \
+                 on being read there. After that: media:move --from {from} --to {to} --remove-old"
+            ));
+
+            return 0;
         }
         console.info(format!(
             "The old files are still at `{from}`. Posts, feeds and other sites may show them by their address. To see \
@@ -792,6 +895,10 @@ impl RemovesOld {
         }
         let left = self.not_moved + self.by_others + (self.kept.len() + self.unread.len()) as u64;
         let is_done = left == 0 && self.frees(console).await?;
+        let at = AtThisMoment::read().await?;
+        if at.is_any_private() {
+            says_what_is_open(console, &at, &look_through(&at).await?, &self.between.to);
+        }
 
         Ok(u8::from(!is_done))
     }
@@ -804,7 +911,8 @@ impl RemovesOld {
         let Some(id) = place::place_of(&self.between.from) else {
             return Ok(true);
         };
-        let on = survey().await?.of(&self.between.from);
+        let at = AtThisMoment::read().await?;
+        let on = look_through(&at).await?.of(&self.between.from);
         let named = on.files + on.sizes + on.old + on.others;
         if named > 0 {
             console.info(format!(
@@ -814,7 +922,6 @@ impl RemovesOld {
 
             return Ok(true);
         }
-        let at = AtThisMoment::read().await?;
         let found = match at.disk(&self.between.from, &mut Built::default()).await? {
             Ok(found) => copying::some_files(&found, 5).await,
             Err(why) => {
@@ -939,6 +1046,11 @@ fn stays_with(why: &Stays, original: &str, between: &Between) -> String {
         Stays::OnePathForTwo(path) => format!(
             "{} and another file of the same picture would lie at one path at `{to}`: it is left alone.",
             of(path)
+        ),
+        Stays::IsPrivate(disk) => format!(
+            "{}: the file itself is at `{}`, which is private, and `{to}` isn't. It is left alone.",
+            printable(original),
+            printable(disk)
         ),
         Stays::KeepsChanging => format!(
             "{} was changed each time it was copied. Run this again.",

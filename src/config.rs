@@ -35,4 +35,10 @@ pub struct MediaConfig {
     /// leads into a private network is.
     #[env("MEDIA_STORAGE_INSIDE", default = "")]
     pub storage_inside: String,
+    /// The buckets of the application's settings whose files are private, by the names of their
+    /// disks, with commas between them: `s3`. Nobody opens such a file at the bucket's own
+    /// address. Pages show it with an address on this site, which leads whoever asks to a signed
+    /// one. Whether a bucket added on the Media Settings screen is private is set there.
+    #[env("MEDIA_PRIVATE_DISKS", separator = ",")]
+    pub private_disks: Vec<String>,
 }

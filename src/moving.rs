@@ -70,6 +70,9 @@ pub(crate) enum Stays {
     NoDisk(String, NoDisk),
     /// Two of its files would lie at the same path.
     OnePathForTwo(String),
+    /// The file itself is at the storage of this name, which is private and not the one that is emptied, and the new one
+    /// isn't private.
+    IsPrivate(String),
     /// Others came each time its files were copied.
     KeepsChanging,
 }
@@ -308,6 +311,10 @@ async fn moves_them(run: &Run, between: &mut Between, media: &Media) -> laravel:
             Ok(at) => at,
             Err(why) => return ends(run, &media, Ended::Stops(why)).await,
         };
+        // A record is moved whole, and this one would take its file out of a private storage that nobody spoke of.
+        if media.disk != between.from && at.is_private(&media.disk) && !at.is_private(&between.to.disk) {
+            return ends(run, &media, Ended::Stays(Stays::IsPrivate(media.disk.clone()))).await;
+        }
         let disks = match between.disks(&at, &media).await? {
             Ok(disks) => disks,
             Err(ended) => return ends(run, &media, ended).await,

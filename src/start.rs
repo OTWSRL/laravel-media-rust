@@ -19,6 +19,9 @@
 
 use std::ffi::OsString;
 
+use laravel::config::filesystems::DiskConfig;
+
+use crate::closed;
 use crate::place::{self, NewFiles};
 
 /// The console commands that run whatever the environment says of the library's storage: what
@@ -71,6 +74,62 @@ pub(crate) async fn refuses_sqlite_with_a_bucket() -> laravel::Result<()> {
     }
 
     Ok(())
+}
+
+/// Stops the application when `MEDIA_PRIVATE_DISKS` names a disk whose files can't be opened with a signed address.
+/// Whoever wrote the name counts on its files being closed, and pages would show addresses that open nothing.
+///
+/// # Errors
+///
+/// Says which name it is, and why.
+pub(crate) async fn refuses_private_disks_that_sign_nothing(names: &[String]) -> laravel::Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    // A provider of the application's own answers for names that its settings don't have.
+    let more_disks = place::has_its_own_disks().await?;
+    let disks = &laravel::config::config().filesystems.disks;
+    for name in names {
+        let why = match disks.get(name) {
+            Some(DiskConfig::S3(_) | DiskConfig::LaravelCloud(_)) => continue,
+            None if place::place_of(name).is_some() => {
+                "a storage of the Media Settings screen. Whether its files are private is said there"
+            }
+            None if more_disks => continue,
+            None => "no disk of the application's",
+            Some(DiskConfig::Local(_)) => "a folder of this server. Only a bucket's files can be private",
+            Some(_) => {
+                "no bucket itself. Name the buckets it reads from and writes to, and set MEDIA_DISK to one of them"
+            }
+        };
+
+        return Err(laravel::Error::msg(format!(
+            "MEDIA_PRIVATE_DISKS names `{}`, which is {why}. Correct the name, or take it out of the list.",
+            name.escape_debug()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Stops the application when the disk the environment names for the library's files is private and the one for their
+/// smaller sizes isn't, or the other way round. `library` is what Spatie's library was set up with, by the environment and
+/// by the application.
+///
+/// An application's own provider of disks answers with names of its own, and is not asked here. Each upload asks it.
+///
+/// # Errors
+///
+/// Says which disks they are, and the two ways out.
+pub(crate) async fn refuses_sizes_apart_from_private_files(
+    library: &spatie_medialibrary::Config,
+    private: &[String],
+) -> laravel::Result<()> {
+    let why = closed::refuses_halves(&library.disk, library.conversions_disk.as_deref(), private);
+    match why {
+        Some(why) if !place::has_its_own_disks().await? => Err(laravel::Error::msg(why)),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

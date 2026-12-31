@@ -3,6 +3,9 @@
 //! from, and deleted. A bucket's settings are saved only when this passes with exactly the
 //! values being saved.
 //!
+//! Where files are private the step without a key is another one: the file opens at an address
+//! that was signed for it, and nobody opens it without the signature or lists its folder.
+//!
 //! What it says of a failure is the step that failed and what usually causes it, in words of
 //! its own. Nothing the service answered is shown to anyone, and no key is in anything it says.
 //!
@@ -18,6 +21,7 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use laravel::http::client::StreamedResponse;
 use laravel::time::ToSpan;
 
 use crate::actor::{self, NotNow};
@@ -59,6 +63,14 @@ pub(crate) enum Failed {
     Read,
     /// The file could not be read with no key at its public address.
     PublicRead,
+    /// The files are to be private, and the file could not be opened at a signed address.
+    SignedRead,
+    /// The files are to be private, and everyone can open them at their plain address.
+    OpenToAll,
+    /// The files are to be private, and everyone can list them.
+    ListedToAll,
+    /// The files are to be private, and the service neither opened the file nor refused it.
+    NotSaid,
     /// The file could not be deleted.
     Delete,
     /// It took too long.
@@ -99,8 +111,25 @@ impl Failed {
                                  not be read without a key at the address it would be served from. The library's \
                                  files have to be readable by everyone at that address: either everyone may read \
                                  the bucket, or its folder, or a public address in front of the bucket serves it \
-                                 to everyone. A bucket that nobody may read without a key can't be used in this \
-                                 version."
+                                 to everyone. For a bucket that nobody may read without a key, tick \"Files are \
+                                 private\"."
+                .to_owned(),
+            Self::SignedRead => "The connection test failed at its third step: the test file was written, and could \
+                                 not be opened with an address that was signed for it. Check the region, and that \
+                                 the bucket is reached the way the service wants it: as part of the path, or in \
+                                 front of the service's name."
+                .to_owned(),
+            Self::OpenToAll => "The connection test failed: everyone can open the bucket's files without a signed \
+                                address, so they would not be private. Close the bucket, or its folder, to everyone \
+                                but the keys, or untick \"Files are private\"."
+                .to_owned(),
+            Self::ListedToAll => "The connection test failed: everyone can list the bucket's folder, so they could \
+                                  find each file's address and it would not be private. Take the permission to list \
+                                  the bucket away from everyone, or untick \"Files are private\"."
+                .to_owned(),
+            Self::NotSaid => "The connection test failed: it could not be found out whether the bucket is closed. \
+                              Asked for a file without a key, the service neither gave nor refused it. Try again, \
+                              and check the address and the region."
                 .to_owned(),
             Self::Delete => "The connection test failed at its last step: the test file was written and read, and \
                              could not be deleted. Check that the keys may delete files in the folder."
@@ -113,16 +142,21 @@ impl Failed {
     }
 }
 
-/// Reads the test file at `address` as a browser would: with no key, from an address that was
-/// looked up and judged as it is connected to, following no redirect, and reading no more
-/// than the file is long.
-async fn read_publicly(address: &reach::Address, file: &str) -> Result<Vec<u8>, String> {
+/// What `address`'s own service answers when `url`, which is one of its addresses, is opened as a browser would: with
+/// no key, from an address that was looked up and judged as it is connected to, and following no redirect.
+async fn opened(address: &reach::Address, url: &str) -> Result<StreamedResponse, String> {
     let request = address
         .client()
-        .get(format!("{}/{file}", address.written()))
+        .get(url)
         .timeout(ATTEMPT_SECONDS.seconds())
         .total_timeout(ATTEMPT_SECONDS.seconds());
-    let answer = request.stream().await.map_err(|error| for_the_log(&error.into()))?;
+
+    request.stream().await.map_err(|error| for_the_log(&error.into()))
+}
+
+/// Reads the test file at `url` ([`opened`]), and no more of an answer than the file is long.
+async fn read_publicly(address: &reach::Address, url: &str) -> Result<Vec<u8>, String> {
+    let answer = opened(address, url).await?;
     if answer.status().as_u16() != 200 {
         return Err(format!("status {}", answer.status().as_u16()));
     }
@@ -137,6 +171,36 @@ async fn read_publicly(address: &reach::Address, file: &str) -> Result<Vec<u8>, 
     }
 
     Ok(read)
+}
+
+/// Whether the answer `status` refuses what was asked for, where it says so at all. A service's own no does: a fault of
+/// its own, a way to somewhere else, or that it was asked too often or too slowly says nothing of who may read the
+/// bucket.
+fn refuses(status: u16) -> Option<bool> {
+    match status {
+        408 | 429 => None,
+        200..=299 => Some(false),
+        400..=499 => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the service refuses what `url` asks for ([`refuses`]).
+async fn is_refused(address: &reach::Address, url: &str) -> Result<bool, Failed> {
+    let said = match opened(address, url).await {
+        Ok(answer) => {
+            let status = answer.status().as_u16();
+            if let Some(refused) = refuses(status) {
+                return Ok(refused);
+            }
+
+            format!("status {status}")
+        }
+        Err(why) => why,
+    };
+    tracing::warn!(step = "closed", reason = %said, "Media: a storage's connection test failed");
+
+    Err(Failed::NotSaid)
 }
 
 /// What the test found: the address the bucket's files are served under, as its disk writes it.
@@ -180,9 +244,12 @@ pub(crate) async fn serves(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Resul
         );
         Failed::Service(Refused::Unreadable)
     })?;
-    let served_from = place::served_from(&disk)
-        .await
-        .map_err(|_| Failed::PublicAddress(Refused::Unreadable))?;
+    let served_from = if bucket.private {
+        place::signed_from(&disk).await
+    } else {
+        place::served_from(&disk).await
+    };
+    let served_from = served_from.map_err(|_| Failed::PublicAddress(Refused::Unreadable))?;
     // The two boxes each have a length of their own, and together they may be longer than an
     // address is taken: said as what it is, and not as an address that can't be read.
     if served_from.len() > reach::LONGEST {
@@ -209,6 +276,7 @@ async fn step<T, E>(request: impl Future<Output = Result<T, E>>) -> Result<Resul
 /// answered that it did not take the file. A write that was cut says nothing either way.
 async fn written_and_read(
     served: &Served,
+    bucket: &Bucket,
     file: &str,
     may_be_there: &std::sync::atomic::AtomicBool,
 ) -> Result<(), Failed> {
@@ -234,7 +302,11 @@ async fn written_and_read(
             return Err(Failed::Read);
         }
     }
-    match read_publicly(&served.public, file).await {
+    let url = format!("{}/{file}", served.public.written());
+    if bucket.private {
+        return opens_with_a_signature_alone(served, bucket, (file, &url), &written).await;
+    }
+    match read_publicly(&served.public, &url).await {
         Ok(read) if read == written.as_bytes() => Ok(()),
         Ok(_) => {
             tracing::warn!(
@@ -250,6 +322,49 @@ async fn written_and_read(
     }
 }
 
+/// The step without a key where files are private: `file`, in which `written` stands, opens at a signed address. At its
+/// plain one, `url`, nobody opens it, and nobody lists the folder it lies in: a file's address on the site is put
+/// together of what its place in the bucket is called.
+async fn opens_with_a_signature_alone(
+    served: &Served,
+    bucket: &Bucket,
+    (file, url): (&str, &str),
+    written: &str,
+) -> Result<(), Failed> {
+    let signed = served.disk.temporary_url(file, 1.minutes()).await.map_err(|error| {
+        served.fails("sign", &error);
+        Failed::SignedRead
+    })?;
+    match read_publicly(&served.public, &signed).await {
+        Ok(read) if read == written.as_bytes() => {}
+        Ok(_) => {
+            tracing::warn!(
+                step = "signed read",
+                "Media: a storage's signed address served another file than was written"
+            );
+            return Err(Failed::SignedRead);
+        }
+        Err(why) => {
+            tracing::warn!(step = "signed read", reason = %why, "Media: a storage's connection test failed");
+            return Err(Failed::SignedRead);
+        }
+    }
+    if !is_refused(&served.public, url).await? {
+        return Err(Failed::OpenToAll);
+    }
+    let folder = served.public.written();
+    let top = folder
+        .strip_suffix(&bucket.folder)
+        .unwrap_or(&folder)
+        .trim_end_matches('/');
+    let listing = format!("{top}/?list-type=2&max-keys=1&prefix={}", bucket.folder);
+    if !is_refused(&served.public, &listing).await? {
+        return Err(Failed::ListedToAll);
+    }
+
+    Ok(())
+}
+
 async fn steps(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Result<Proven, Failed> {
     let served = serves(bucket, keys, rules).await?;
     let file = format!("connection-test-{}.txt", laravel::str::random(32).to_lowercase());
@@ -259,7 +374,7 @@ async fn steps(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Result<Proven, Fa
         service.leads_outside().await.map_err(Failed::Service)?;
         served.public.leads_outside().await.map_err(Failed::PublicAddress)?;
 
-        written_and_read(&served, &file, &may_be_there).await
+        written_and_read(&served, bucket, &file, &may_be_there).await
     })
     .await
     .unwrap_or(Err(Failed::TooLong));
@@ -310,6 +425,19 @@ pub(crate) fn test(bucket: Bucket, keys: Keys) -> impl Future<Output = laravel::
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_bucket_is_closed_only_where_the_service_says_no() {
+        for no in [400, 401, 403, 404] {
+            assert_eq!(refuses(no), Some(true), "{no}");
+        }
+        for given in [200, 206] {
+            assert_eq!(refuses(given), Some(false), "{given}");
+        }
+        for nothing in [301, 302, 307, 408, 429, 500, 503] {
+            assert_eq!(refuses(nothing), None, "{nothing}");
+        }
+    }
+
     /// As of any change that runs to its end: `whoever_waits_for_a_change_to_end_holds_no_more_than_a_pointer_to_it`.
     #[test]
     fn whoever_waits_for_a_storages_test_holds_no_more_than_a_pointer_to_it() {
@@ -321,6 +449,7 @@ mod tests {
             path_style: false,
             folder: String::new(),
             public_url: String::new(),
+            private: false,
         };
         let keys = Keys::of("", "", &bucket);
 
@@ -340,6 +469,10 @@ mod tests {
             Failed::Write,
             Failed::Read,
             Failed::PublicRead,
+            Failed::SignedRead,
+            Failed::OpenToAll,
+            Failed::ListedToAll,
+            Failed::NotSaid,
             Failed::Delete,
             Failed::TooLong,
             Failed::NotBegun(NotNow::Stopping),

@@ -1573,6 +1573,88 @@ def an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follo
         until("the worker removes the file stored where the environment says", lambda: fetched(last_file)[0] == 404)
 
 
+def a_private_bucket_is_opened_through_either_copy_and_by_nobody_past_them(art):
+    """A closed bucket added through one copy: a file that the other copy stores there is shown with an address on this
+    site, which leads any visitor from any copy to one that is signed at that moment. The store gives the file to nobody
+    without it. The address is gone from both copies as soon as the file is deleted, and nothing signed is in a log."""
+    scenario = "a private bucket"
+    key, secret = os.environ.get("MEDIA_TEST_STORE_KEY", ""), os.environ.get("MEDIA_TEST_STORE_SECRET", "")
+    if not key or not secret:
+        wrong.append(f"{scenario}: the store's key and secret are not in the environment")
+        return
+    inside, folder, since = "http://minio:9000", f"{RUN}-private", int(time.time())
+    host = urllib.parse.urlsplit(inside).netloc
+
+    def from_the_store(address):
+        """What the store answers at an address it has inside the stack, whose host the signature is made for."""
+        request = urllib.request.Request(address.replace(inside, STORE), method="GET", headers={"Host": host})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            answer = opener.open(request, timeout=30)
+            return answer.status, answer.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    ada = sign_in("admin@example.test")
+    call(ada, "POST", "/admin/media-settings", {
+        "values[service]": "other", "values[bucket]": "media-closed", "values[region]": "", "values[endpoint]": inside,
+        "values[path_style]": "1", "values[folder]": folder, "values[private]": "1", "values[public_url]": "",
+        "values[key_id]": json.dumps(key), "values[secret]": json.dumps(secret), "values[use_now]": "1",
+    }, inertia=True, at=COPIES[0])
+    check(scenario, "the storage that was added", sql("select bucket, private, current from media_storage where private"),
+          "media-closed|t|t")
+
+    picture = png(500, 400)
+    taken = upload(art, "private-photo.png", picture, at=COPIES[1])
+    check(scenario, "an upload through the other copy", taken.status, 201)
+    if taken.status != 201:
+        return
+    item = taken.json()["row"]["id"]
+    until("the worker makes the sizes in the closed bucket", lambda: files_under("media-closed", folder) == 3)
+    shown = next(row for row in rows_of(art, "?s=private-") if row["id"] == item)["file"]
+    addresses = [shown["url"]] + [size["url"] for size in shown.get("sizes", [])]
+    check(scenario, "how many addresses the file is shown with", len(addresses), 3)
+    for address in addresses:
+        holds(scenario, "a file is shown with an address on this site", address.startswith("/media/file-"), address)
+    document = call(art, "GET", "/admin/media", at=COPIES[0]).body.decode()
+    holds(scenario, "the page holds nothing that is signed", "X-Amz" not in document and key not in document)
+
+    # Any visitor, through the load balancer and at each copy.
+    led_to = ""
+    for at in [None] + COPIES:
+        for address in addresses:
+            answer = call(client(), "GET", address, at=at)
+            led_to = answer.location
+            check(scenario, f"the answer at {at or 'the load balancer'}",
+                  (answer.status, answer.headers.get("Cache-Control"), answer.headers.get("Set-Cookie")),
+                  (302, "private, max-age=1800", None))
+            holds(scenario, "it leads to the closed bucket, signed",
+                  led_to.startswith(f"{inside}/media-closed/{folder}/") and "X-Amz-Signature=" in led_to,
+                  led_to.split("?")[0])
+            status, file = from_the_store(led_to)
+            check(scenario, "the file at the signed address", (status, file[:4]), (200, b"\x89PNG"))
+        whole = call(client(), "GET", addresses[0], at=at).location
+        check(scenario, "the file itself is what was uploaded", measures(from_the_store(whole)[1]), measures(picture))
+    check(scenario, "the same without the signature", from_the_store(led_to.split("?")[0])[0], 403)
+    # With one character of the uuid changed it is nobody's.
+    parts = addresses[0].split("/")
+    parts[3] = ("1" if parts[3][0] == "0" else "0") + parts[3][1:]
+    guessed = call(client(), "GET", "/".join(parts))
+    check(scenario, "an address that is guessed", (guessed.status, guessed.headers.get("Cache-Control")), (404, "no-store"))
+
+    call(ada, "POST", "/admin/media-settings/bulk", {"action": "use", "ids[]": ["environment"]}, at=COPIES[0])
+    call(ada, "POST", "/admin/media/bulk", {"action": "delete", "ids[]": [item]}, at=COPIES[1])
+    for copy in COPIES:
+        check(scenario, f"the address at {copy} once the file is deleted",
+              call(client(), "GET", addresses[0], at=copy).status, 404)
+    until("the worker removes the file from the closed bucket", lambda: files_under("media-closed", folder) == 0)
+    everything = "".join(logged(container, since)
+                         for container in containers("web") + containers("worker") + containers("proxy"))
+    holds(scenario, "the log says a storage was added", "a storage was added" in everything)
+    holds(scenario, "nothing signed is in a log", "x-amz-signature" not in everything.lower())
+    holds(scenario, "the store's secret is in no log", secret not in everything)
+
+
 def main():
     passwords_are_stored_at_the_cost_the_framework_sets()
     the_copies_know_who_a_visitor_is()
@@ -1596,6 +1678,7 @@ def main():
     a_copy_keeps_nothing()
     a_deleted_file_goes_from_the_store(art, first[:3])
     an_administrator_chooses_where_files_go_and_both_copies_and_the_worker_follow_at_once(art)
+    a_private_bucket_is_opened_through_either_copy_and_by_nobody_past_them(art)
     one_copy_is_stopped_and_the_other_goes_on(art)
 
     if wrong:

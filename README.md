@@ -111,7 +111,13 @@ application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and
 - **Run it only when every copy of the site and every worker is on the new version.** An older one that deletes a file which
   was moved knows nothing of what lies at the other place and leaves it there, and an older worker can't do the job that
   removes it.
-- No table changes, and no setting is new.
+- **A bucket that nobody can read without a key can keep the library's files now**: "Private buckets". Add one only when every
+  copy of the site is on the new version. An older one writes the bucket's own addresses into its pages, and the bucket
+  refuses them.
+- **Run `migrate`**: the table of the storages has a new column, which says of each storage you have that it is not private. `MEDIA_PRIVATE_DISKS`
+  is a new setting, and empty.
+- **Addresses that begin with `/media/file-` and have three more parts belong to the library**: "An address on this site". An application
+  that has a route of exactly this form doesn't start until its route is another.
 
 ## Upgrading from 0.1
 
@@ -957,9 +963,8 @@ network; the folder is added to it), the access key ID and the secret access key
   that answers each request after four and a half seconds, are told "took too long" by the screen, well inside the
   thirty seconds a request has, and the test's file is removed (`tests/storage.rs`, against such services).
 - **The files have to be readable by everyone at the address they are served from**: either everyone may read the
-  bucket, or its folder, or a public address in front of it serves it to everyone. A bucket that nobody may read
-  without a key can't be a place in this version, and the third step says so: the library writes plain addresses
-  into pages. Addresses signed for a private bucket are the next version's ("Not in this version").
+  bucket, or its folder, or a public address in front of it serves it to everyone. For a bucket that nobody may read
+  without a key there is the tick "Files are private" ("Private buckets", below), and the third step says so.
 - **The key needs five rights**, here with Amazon's names and for a bucket called `my-files`, and so does the key of a bucket
   that the environment names: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` for
   `arn:aws:s3:::my-files/*`, and `s3:ListBucket` for `arn:aws:s3:::my-files`. Without the last one uploads work all the same,
@@ -1023,6 +1028,101 @@ network; the folder is added to it), the access key ID and the secret access key
   (`service_provider().disk_provider(..)`): a media library has one, and the package's stands in front, asking the
   application's about every disk that isn't one of the screen's places. With a provider set, Spatie's `response()`
   and `attachment()` answer with an error and say to use `response_async()` and `attachment_async()`.
+
+### Private buckets
+
+A bucket can stay closed: nobody opens a file in it without an address that was signed with its key. Tick **Files are
+private** when you add it. For a disk of the environment, name it in `MEDIA_PRIVATE_DISKS`, such as `MEDIA_PRIVATE_DISKS=s3`.
+
+**"Private" means that whoever has a file's address can open it.** It doesn't ask who they are. What it gives you is a bucket
+that can't be read or listed from outside, and addresses that nobody can guess. It is no place for files that only some
+people may open: see "For a few people, or for a few minutes".
+
+- **A private bucket is tested as one.** The test's file has to open at a signed address, and has to be refused without the
+  signature. The bucket's folder must not be listed to everyone either. The form says which of these failed. "Test connection" and "Store new
+  files here" ask the same again.
+- **Whether a bucket is private can't be changed once new files were stored there**: some of them stand in texts by then. To
+  make public files private, add a storage that is private and move them there with `media:move`, texts too ("Moving the files to another
+  storage").
+- **The public address stays empty.** A signature is made for the service's own address, so nothing can stand in front of
+  it, and the form refuses one. A disk of the environment that has an address in front (`AWS_URL`) is signed for the
+  bucket's own address all the same, and the admin's content policy names that one.
+- **Browsers have to reach the service's own address**, since they load the file from there. A service that only your servers
+  can reach can't keep private files. Where your own pages have a content policy, name the service's address in it: a
+  browser looks at where it is sent on to as well.
+- **The access key ID stands in every signed address**, where anybody can read it. The secret never does. Use a key that opens
+  this bucket only and may do nothing else.
+- **Nobody tests a disk that you name in `MEDIA_PRIVATE_DISKS`**: that its bucket is closed, and can't be listed, is yours to see to.
+  Name it before its first file is stored. Texts that already show files of it hold the bucket's own addresses, and those open
+  nothing once the bucket is closed.
+- **A name in `MEDIA_PRIVATE_DISKS` that is no bucket of the application's stops the start**, and the message says which: a wrong name, a
+  folder of this server, a disk that reads through to others, or a storage of the screen. An application with a `DiskProvider` of its own can
+  name that provider's disks too. Those aren't known at the start, so a wrong name isn't noticed there.
+- **A file and its smaller sizes are private together, or neither is.** Leave `MEDIA_CONVERSIONS_DISK` out, and the sizes lie
+  beside their files, or set it to a bucket that `MEDIA_PRIVATE_DISKS` names as well. With one of the two private and the other
+  not, the application doesn't start, and the message names both. A storage of the screen takes files and sizes alike. Where an application has a
+  `DiskProvider` of its own, each upload asks it: one that keeps the two apart stores nothing, and the log says why.
+
+**Sizes from before.** A picture that was stored while its sizes went to an open disk keeps them there when its own disk is named
+in `MEDIA_PRIVATE_DISKS` later, and whoever has the address of one can open it. Run `media:move` without options after you name
+a disk: it says at which storage such sizes lie, and prints the three commands that bring them to their files, write the new
+addresses into texts and remove the open ones. The same goes for old files that `media:move` left at an open storage. Until
+then no size of such a picture is made: the worker's job fails with the reason, `media-library:regenerate` says it, and
+`queue:retry all` makes the sizes once the picture was moved. Nothing takes back what somebody has saved meanwhile.
+
+**A size that was being made while its picture was moved** into a private storage is still written at the open one, and the worker
+removes it right after. If the worker is killed in between, that size stays in the open and no record names it. Run
+`media-library:clean` for the open storage once the move is done: it finds such files ("Files that no record names").
+
+#### An address on this site
+
+A signed address ends, so none is written into a page or a text. A private file is shown with an address on this site:
+
+```
+/media/file-57/5d7ba5bb-30d9-4747-ae32-1c8a0fc2dedb/medium/photo-medium.jpg
+```
+
+Whoever opens it is sent on to the bucket, at an address that is signed at that moment. In it are the file's number, its
+UUID, the size (`full` is the file itself) and its name, and all four have to be right. Everything else is answered `404`, always with
+the same page. `otwdesign_media::attachment` and the admin's `Library::for_visitors` give this address too. Like the address of a file on
+this server's disk it is a path: in a feed or a mail, put your site's address in front.
+
+- **It lasts as long as the file is there**, wherever the file is moved to, and it is gone at once when the file is deleted. A signed
+  address that somebody was given before that opens the file until the worker has removed it from the bucket.
+- **Whoever has a signed address can put this one together.** The folder of a file in the bucket is made of the same number and UUID. So a
+  signed address that was handed on opens the file for an hour, and what can be read in it opens the file for good.
+- **A signed address lasts an hour, and twelve hours for a film or a sound**: a browser reads a film piece by piece at the
+  address it began with. A film that is still open after twelve hours stops, and goes on when its page is loaded again.
+- **A browser may keep the way there for half an hour** (`Cache-Control: private, max-age=1800`), and a shared cache may not keep it at all. With keys
+  that a server is lent for a while, such as a role's at Amazon, nobody may: their end isn't known, and what they signed ends
+  with them.
+- **A program that asks for the head alone (`HEAD`) sees `403`**, as `curl -I -L`, link checkers and some previews do: this site
+  sends it on with a `302` like everyone else, the bucket refuses it there because the address is signed for `GET`, and the
+  file opens all the same.
+- **No session is read and no cookie is set.** The address is in none of the framework's route groups, and nothing that
+  is signed is written to the log, the database or a cache.
+- **Where the keys of a bucket can't be read**, since `APP_KEY` was changed, nothing can be signed. The library shows its files as it
+  does those of a storage that is gone, the address answers `503`, and the log says why.
+
+**What this takes from your own routes** are the addresses that begin with `/media/file-` and have exactly three more parts. Routes
+such as `/media/{*path}`, `/media/{a}/{b}/{c}/{d}` and `/{*path}`, a fallback, and files in `public/media` go on answering for
+everything else. An address such as `/media/file-abc/x/y/z`, which is no file of the library, is the library's `404` and no longer
+yours. A route of exactly this form can't stand beside it, and the application doesn't start: `Insertion failed due to conflict with
+previously registered route: /media/file-{id}/{uuid}/{size}/{name}`. Give your route another address.
+
+#### For a few people, or for a few minutes
+
+An invoice, or a film that only members may see, doesn't belong in the library, private bucket or not. Keep it with a model of your own through Spatie's
+library, on a disk of its own, and hand it out by a route of yours that asks who is there first. The route signs an address for as
+long as you say, or sends the file itself:
+
+```rust
+let ends = laravel::now().timestamp().as_second().unsigned_abs() + 5 * 60;
+let address = library.get_temporary_url(&media, "", ends).await?;
+```
+
+`tests/standing.rs` holds what the address on this site answers, on every database, and `tests/private.rs` the rest against a closed
+bucket of the test store. `tests/closed.rs` holds that a private file's sizes are private too.
 
 ### The address a bucket is reached at
 
@@ -1149,6 +1249,15 @@ kept.
   counted. Where Spatie's library has a table of your own for its records, the command moves nothing and says so.
 - **Not carried over is what only the old storage knew**, such as who may read a file there. A bucket's files are readable by
   its own rules, as those of an upload are.
+- **From a public storage to a private one, and back.** Moving a file to a private bucket makes it private, once its old file is removed. Its old address goes on
+  opening the old file until then. Texts are given its address on this site, and that one goes on working wherever the
+  file is moved afterwards, so `--texts` finds nothing to change when files leave a private storage. A browser may keep the way to
+  the old file for half an hour: wait that long before `--remove-old`. Moved the other way, files can be opened at the new storage by
+  whoever has their address there, and the command says so before it begins.
+- **A private file isn't taken to an open storage by the way.** Where only its smaller sizes lie at `--from`, and the file itself
+  at a private storage, it is left alone when `--to` is an open one, and the command says so and ends with `1`.
+- **What lies in the open of private files is said**: by the list without options, and at the end of a move and of `--remove-old`.
+  See "Private buckets".
 - **Don't run `media-library:clean` meanwhile**: it removes what no record names yet, a copy that was just written among it. On the
   old storage it removes the old files without a look at the new ones.
 - Keys that may not list a bucket are answered "not allowed" and not "not there" for a file that is missing. The command
@@ -1298,6 +1407,7 @@ app.admin().extend("media", Credits);
 | `MEDIA_IMAGEMAGICK` | `false` | Whether the worker has ImageMagick 7, so that a GIF and a WebP get sizes too. |
 | `MEDIA_TIMEZONE` | the site's | The time zone the "All dates" filter counts months in, and dates are shown in. Unset, it is the admin's, `ADMIN_TIMEZONE`, which is UTC unless it is set. A file stays in the month it was filed under when it was uploaded. |
 | `MEDIA_STORAGE_TRUSTED` | none | Services inside your own network that a bucket may be on, with commas between them: `http://minio:9000`. See "Where the files are kept". |
+| `MEDIA_PRIVATE_DISKS` | none | The disks of the application's own settings whose files are private, with commas between them: `s3`. See "Private buckets". A storage of the Media Settings screen says so on its own form. |
 | `MEDIA_STORAGE_INSIDE` | none | Networks of your own that lie in public address space, with commas between them: `203.0.113.0/24`. A bucket's address that leads into one is refused. Those in the admin's `ADMIN_NETWORKS_INSIDE` count as well. |
 
 Spatie's own, which this package reads through Spatie's library:
@@ -1305,7 +1415,7 @@ Spatie's own, which this package reads through Spatie's library:
 | Variable | Default | What it sets |
 | --- | --- | --- |
 | `MEDIA_DISK` | `public` | The disk the files are kept on, until an administrator chooses another place on the Media Settings screen. |
-| `MEDIA_CONVERSIONS_DISK` | the same | Another disk for the sizes, under the same condition. |
+| `MEDIA_CONVERSIONS_DISK` | the same | Another disk for the sizes, under the same condition. It has to be private where `MEDIA_DISK` is, and open where that is: see "Private buckets". |
 | `MEDIA_MAX_FILE_SIZE` | `10485760` | The largest file taken, in bytes. A picture is held in memory twice over while it is uploaded, and once, decoded, while a size is made of it. |
 | `MEDIA_QUEUE` | `media` | The queue the removals of deleted files are put on. The sizes wait on `media-sizes`. |
 | `MEDIA_QUEUE_CONNECTION` | the application's | The queue connection. |
@@ -1424,6 +1534,7 @@ a save): the reading of the places an administrator saved, to name where their p
 | "Store new files here" | 9 for a bucket, 7 for the environment's place, 10 for this server's disk the first time |
 | "Test connection" | 3 |
 | A file for a form of another package that holds one, or for a page of your own | 2, and as many for a list of them |
+| A private file's address on this site | 1, and 2 for a storage of the Media Settings screen. None for an address that can't be one |
 
 The three of a grid page are: the counts behind the two filters and the total, grouped by the database and answered
 from one index; the page of items; and their media, from Spatie's table, in one query for the page. The table adds
@@ -1465,6 +1576,14 @@ such request also opens a connection of its own, with a TLS handshake: that was 
 no real bucket. (It was measured on 24 December 2026, before SQLite stopped taking a bucket: the difference is the
 place's, whatever the database, and was not measured again on a server.)
 
+**What a private file costs.** Nothing is signed for a page. It holds the short addresses on this site: a page of forty pictures,
+each with its three sizes, was 8 KB shorter than with the same bucket public, and answered 0.15 ms sooner. Each file that is opened is one request
+more, which took 0.36 ms, where a page that does nothing took 0.07. A browser that keeps the way there doesn't ask again for half an hour.
+Where no storage is private, pages, uploads and deletions run the statements they ran, and took as long and as much memory as before.
+A copy that names a disk in `MEDIA_PRIVATE_DISKS` held 4 to 5 MB more until its first upload, since signing needs the storage client,
+and the same as any other from then on (64 MB on Linux). (A release
+build on an M2 Max with other work running beside it, with PostgreSQL 17 and MinIO on the same computer, 1,500 of each.)
+
 **What it adds to a build.** Measured on an application with the admin alone, built for release from nothing on an
 M2 Max with three jobs and other work running beside it: the package and what it brings (Spatie's library, the
 decoders and encoders for pictures) added about a minute (244 s to 301 s) and 14 MB to the binary (52 MB to 65 MB).
@@ -1484,8 +1603,8 @@ place's number. `tests/white_label.rs` holds it.
 ## Not in this version
 
 Cropping and rotating, replacing a file, galleries, players for sound and film, and
-attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash. A bucket that not
-everyone may read can't be a place: addresses signed for a private bucket are the next version's. With the site's
+attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash. A private file opens for
+whoever has its address: the library asks nobody who they are ("Private buckets"). With the site's
 database in SQLite the library's files are not kept in a bucket ("SQLite: files on this server's disk").
 
 ## Developing
@@ -1537,7 +1656,7 @@ of MySQL 8.0.19 is for `amd64` alone; on another processor Docker has to transla
 ```
 
 The script starts and removes only the two-copy stack, by a label with the run's own number, and makes and drops only
-its own databases and its own folders of the two buckets. One run at a time in a checkout: a second is refused
+its own databases and its own folders of the store's buckets. One run at a time in a checkout: a second is refused
 while the first is alive, by a lock in the repository's own `tests/` folder that names the run. Two checkouts share
 the servers and are not held apart by it: run one at a time.
 

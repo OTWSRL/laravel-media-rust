@@ -53,6 +53,7 @@ const ENDPOINT: &str = "endpoint";
 const PATH_STYLE: &str = "path_style";
 const FOLDER: &str = "folder";
 const PUBLIC_URL: &str = "public_url";
+const PRIVATE: &str = "private";
 const KEY_ID: &str = "key_id";
 const SECRET: &str = "secret";
 const USE_NOW: &str = "use_now";
@@ -69,6 +70,17 @@ const TRUSTED_LIKE_THE_DATABASE: &str = "A storage service you add here is trust
                                          it answers, it can make the site use memory without bound, and only the \
                                          memory limit of the site's container ends that: add a service only if you \
                                          trust it so.";
+
+/// What it means that a bucket's files are private, said at the box that makes them so.
+const PRIVATE_MEANS: &str = "The bucket stays closed, and each file gets an address on this site. Whoever has that address \
+                             can open the file, for as long as the file is there. The site sends them on to the \
+                             service's own address, which browsers have to be able to reach. The access key ID stands \
+                             in it for everyone to see, and the secret never does: use a key that opens this bucket \
+                             only and may do nothing else.";
+
+/// What is added to that once files went to the bucket: some are shown in texts with the addresses they had.
+const PRIVATE_FOR_GOOD: &str = "It can't be changed any more, since new files were stored here. For the other kind, add \
+                                another storage. Whoever runs the site moves the files there with the command media:move.";
 
 /// What choosing this server's disk means, asked on the disk's own screen before it is chosen.
 const ON_THIS_SERVERS_DISK: &str = "Tick this to keep new files in a folder of the machine this copy of the site runs \
@@ -225,10 +237,18 @@ fn typed_keys(values: &Values, bucket: &Bucket) -> Result<Option<Keys>, Invalid>
     }
 }
 
-/// The public address as it is kept: read once, and written again from what was read.
-fn public_address(typed: &str, rules: &Rules) -> Result<String, Invalid> {
+/// The public address as it is kept: read once, and written again from what was read. Private files have none: an
+/// address is signed for the service's own host, and another host in front would refuse it.
+fn public_address(typed: &str, private: bool, rules: &Rules) -> Result<String, Invalid> {
     if typed.is_empty() {
         return Ok(String::new());
+    }
+    if private {
+        return Err(Invalid::field(
+            PUBLIC_URL,
+            "Private files are opened at the service's own address, and nothing can stand in front of it. Leave this \
+             empty, or untick \"Files are private\".",
+        ));
     }
 
     reach::read(typed, rules)
@@ -293,6 +313,7 @@ fn described(values: &Values, rules: &Rules) -> Result<Bucket, Invalid> {
         ));
     };
 
+    let private = value(values, PRIVATE) == "1";
     let described = Bucket {
         service: service.to_owned(),
         bucket: bucket.to_owned(),
@@ -300,7 +321,8 @@ fn described(values: &Values, rules: &Rules) -> Result<Bucket, Invalid> {
         endpoint,
         path_style,
         folder,
-        public_url: public_address(value(values, PUBLIC_URL), rules)?,
+        public_url: public_address(value(values, PUBLIC_URL), private, rules)?,
+        private,
     };
     in_the_path_where_it_has_to_be(&described, rules)?;
 
@@ -334,12 +356,31 @@ fn named(place: &Place) -> String {
 pub(crate) fn what_is(places: &Places, name: &str) -> String {
     match place::place_of(name) {
         Some(id) => match places.find(id) {
-            Some(place) if place.folder.is_empty() => named(place),
-            Some(place) => format!("{}, folder {}", named(place), place.folder),
+            Some(place) => {
+                let mut what = named(place);
+                if !place.folder.is_empty() {
+                    what += &format!(", folder {}", place.folder);
+                }
+                if place.private {
+                    what += ", private";
+                }
+
+                what
+            }
             None => "A storage that is no longer among the library's".to_owned(),
         },
         None if name == place::THIS_SERVER => "This server's disk".to_owned(),
+        None if place::is_private_as_configured(name) => "A disk of the application's settings, private".to_owned(),
         None => "A disk of the application's settings".to_owned(),
+    }
+}
+
+/// Where the files of a bucket are opened, as the list says it.
+fn served(place: &Place) -> String {
+    if place.private {
+        format!("This site, which leads to {}", place.served_from)
+    } else {
+        place.served_from.clone()
     }
 }
 
@@ -634,7 +675,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                 Row::new(place.id)
                     .cell("place", name)
                     .cell("folder", &place.folder)
-                    .cell("served", &place.served_from)
+                    .cell("served", served(place))
                     .cell("files", files(Some(place.id)))
                     .cell(
                         "new",
@@ -707,6 +748,12 @@ impl<U: AdminUser> Resource for Storage<U> {
         };
         let address_help = "For a service that isn't Amazon's: where it is reached, such as \
                             https://storage.example.com. Leave it empty for Amazon S3.";
+        let private = Field::checkbox(PRIVATE, "Files are private");
+        let private = if saved.as_ref().is_some_and(|place| place.used) {
+            private.help(format!("{PRIVATE_MEANS} {PRIVATE_FOR_GOOD}")).disabled()
+        } else {
+            private.help(PRIVATE_MEANS)
+        };
         let mut fields = vec![
             fixed(
                 Field::select(
@@ -735,10 +782,12 @@ impl<U: AdminUser> Resource for Storage<U> {
             fixed(Field::text(FOLDER, "Folder").max(200).help(
                 "A folder inside the bucket for the library's files. Empty keeps them at the top of the bucket.",
             )),
+            private,
             Field::text(PUBLIC_URL, "Public address").max(500).help(
                 "The address browsers load the bucket from, when it isn't the bucket's own, such as a content \
                  delivery network in front of it: https://cdn.example.com. The folder is added to it. Empty means \
-                 the bucket's own address. Everyone has to be able to read the files there.",
+                 the bucket's own address. Everyone has to be able to read the files there. Leave it empty where \
+                 files are private.",
             ),
             Field::password(KEY_ID, "Access key ID").max(128).help(keys_help),
             Field::password(SECRET, "Secret access key")
@@ -794,6 +843,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                 if place.path_style { "1" } else { "" }.to_owned(),
             ),
             (FOLDER.to_owned(), place.folder.clone()),
+            (PRIVATE.to_owned(), if place.private { "1" } else { "" }.to_owned()),
             (PUBLIC_URL.to_owned(), place.public_url.clone()),
         ])))
     }
@@ -863,6 +913,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                     folder: bucket.folder.clone(),
                     public_url: bucket.public_url.clone(),
                     served_from: proven.served_from.clone(),
+                    private: bucket.private,
                     keys: sealed.clone(),
                     current: None::<bool>,
                     used: false,
@@ -883,6 +934,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                             actor = %arrived.id,
                             storage = %id,
                             served_from = %proven.served_from,
+                            private = bucket.private,
                             takes_new_files = use_now,
                             kept,
                             "Media: a storage was added"
@@ -953,7 +1005,11 @@ impl<U: AdminUser> Resource for Storage<U> {
         // browsers load its files from, and its keys.
         let mut bucket = place.as_bucket();
         bucket.path_style = value(values, PATH_STYLE) == "1";
-        bucket.public_url = match public_address(value(values, PUBLIC_URL), &rules) {
+        // A place that files went to stays what it is: texts show them with the addresses they had.
+        if !place.used {
+            bucket.private = value(values, PRIVATE) == "1";
+        }
+        bucket.public_url = match public_address(value(values, PUBLIC_URL), bucket.private, &rules) {
             Ok(address) => address,
             Err(invalid) => return Ok(Some(Err(invalid))),
         };
@@ -1006,7 +1062,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                     return Ok(None);
                 };
                 // Someone else saved it while this was being tested: nothing is written over theirs.
-                if now.updated_at != place.updated_at {
+                if now.updated_at != place.updated_at || now.used != place.used {
                     return Ok(Some(Err(Invalid::stale())));
                 }
                 if let Err(invalid) = fits(others(&held, Some(id)), &proven.served_from).await? {
@@ -1017,6 +1073,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                     path_style: bucket.path_style,
                     public_url: bucket.public_url.clone(),
                     served_from: proven.served_from.clone(),
+                    private: bucket.private,
                     keys: sealed.clone(),
                     updated_at: laravel::now().timestamp(),
                 })
@@ -1033,6 +1090,7 @@ impl<U: AdminUser> Resource for Storage<U> {
                             storage = %id,
                             served_from = %proven.served_from,
                             served_from_before = %place.served_from,
+                            private = bucket.private,
                             kept,
                             "Media: a storage's settings were saved"
                         );
@@ -1143,6 +1201,10 @@ async fn test(id: &str) -> laravel::Result<Notice> {
     };
 
     Ok(match tested(id).await? {
+        Ok(place) if place.private => Notice::success(
+            "The connection works: a test file was written, read back, opened with a signed address and deleted. \
+             Without one it could not be opened, and the folder could not be listed.",
+        ),
         Ok(_) => Notice::success(
             "The connection works: a test file was written, read back, loaded from the public address and deleted.",
         ),
@@ -1227,6 +1289,7 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
                                 folder: "",
                                 public_url: "",
                                 served_from: "",
+                                private: false,
                                 keys: "",
                                 current: None::<bool>,
                                 used: false,
@@ -1489,6 +1552,7 @@ mod tests {
             path_style: true,
             folder: String::new(),
             public_url: String::new(),
+            private: false,
         };
         let typed = |id: &str, secret: &str| {
             typed_keys(

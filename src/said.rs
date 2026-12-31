@@ -2,11 +2,31 @@
 //!
 //! The words are a stranger's: one line is made of them, of a bounded length, with nothing in it that ends a
 //! line. Some services repeat the key they were asked with in their answer. The keys that this program asks with
-//! are taken out, wherever they stand.
+//! are taken out, wherever they stand, and so is what an address was signed with: whoever reads it could open the file.
 
 use laravel::config::filesystems::{DiskConfig, S3Credentials};
 
 use crate::place::Keys;
+
+/// What a signature's parts begin with in an address, in lowercase.
+const SIGNED_WITH: &str = "x-amz-";
+
+/// `said` without the parts of a signature in its addresses: each from its name to the address's end.
+fn without_signatures(said: &str) -> String {
+    let lowercase = said.to_ascii_lowercase();
+    let mut kept = String::with_capacity(said.len());
+    let mut from = 0;
+    while let Some(at) = lowercase[from..].find(SIGNED_WITH).map(|at| from + at) {
+        kept.push_str(&said[from..at]);
+        kept.push_str(INSTEAD);
+        let ends =
+            |character: char| character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | '(' | ')');
+        from = said[at..].find(ends).map_or(said.len(), |end| at + end);
+    }
+    kept.push_str(&said[from..]);
+
+    kept
+}
 
 /// How much of an error the log keeps, in characters.
 const KEPT: usize = 300;
@@ -76,7 +96,7 @@ impl Hidden {
         let hidden = self
             .0
             .iter()
-            .fold(said.to_owned(), |said, key| said.replace(key, INSTEAD));
+            .fold(without_signatures(said), |said, key| said.replace(key, INSTEAD));
         let kept: String = hidden.chars().take(KEPT).collect();
 
         kept.escape_debug().to_string()
@@ -100,6 +120,18 @@ mod tests {
         assert!(said.starts_with("the storage backend failed: AccessDenied"), "{said}");
         assert!(!said.contains('\n') && !said.contains('\r'), "{said}");
         assert!(said.len() <= 320, "{}", said.len());
+    }
+
+    #[test]
+    fn what_an_address_was_signed_with_is_not_in_the_log() {
+        let said = "error sending request for url (https://b.example/7/a.png?X-Amz-Credential=KEY123%2Fs3&\
+                    X-Amz-Signature=0123abcd): timed out, and \"https://b.example/é?x=1&x-amz-signature=99\" too";
+
+        assert_eq!(
+            for_the_log(&laravel::Error::msg(said)),
+            "error sending request for url (https://b.example/7/a.png?[key]): timed out, and \
+             \\\"https://b.example/é?x=1&[key]\\\" too"
+        );
     }
 
     #[test]
