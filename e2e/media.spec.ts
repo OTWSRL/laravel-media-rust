@@ -141,6 +141,34 @@ test('a picture is uploaded, resized, shown in the grid and the table, described
     expect(problems.filter((problem) => !problem.includes('422'))).toEqual([]);
 });
 
+test('the table opens with the latest file first, and the first click on "Date" turns it round', async ({ page }) => {
+    await signIn(page, 'editor@example.test');
+    // In the order they are uploaded in, which isn't the one of their names.
+    const added = ['b', 'c', 'a'].map((name) => `${name}-dated-${run}`);
+    await upload(page, added.map((name) => ({ name: `${name}.pdf`, buffer: PDF })));
+    const latestFirst = [...added].reverse();
+    await page.goto(`/admin/media?mode=list&s=dated-${run}`);
+    const names = page.locator('.wp-list-table .row-title');
+    const date = page.getByRole('columnheader', { name: 'Date' });
+    await expect(names).toHaveText(latestFirst);
+    await expect(date).toHaveAttribute('aria-sort', 'descending');
+
+    await date.getByRole('link').click();
+    await expect(page).toHaveURL(/orderby=date&order=asc/);
+    await expect(names).toHaveText(added);
+    await expect(date).toHaveAttribute('aria-sort', 'ascending');
+
+    // From another column, "Date" begins with the latest again, by keyboard too.
+    await page.getByRole('columnheader', { name: 'File', exact: true }).getByRole('link').click();
+    await expect(names).toHaveText([...added].sort());
+    await expect(date).not.toHaveAttribute('aria-sort');
+    await expect(date.getByRole('link')).toHaveAccessibleName('Date Sort descending.');
+    await date.getByRole('link').focus();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/orderby=date&order=desc/);
+    await expect(names).toHaveText(latestFirst);
+});
+
 test('the box another package has on a file\'s page is saved with it, and its column is in the table', async ({ page }) => {
     const problems = problemsOf(page);
     await signIn(page, 'editor@example.test');

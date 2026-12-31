@@ -742,7 +742,7 @@ impl<U: AdminUser> Resource for Library<U> {
             Column::new(TITLE, "File").sortable(),
             Column::new("name", "File name"),
             Column::new("author", "Author"),
-            Column::new("date", "Date").sortable(),
+            Column::new("date", "Date").sortable().highest_first().opens_sorted(),
         ]
     }
 

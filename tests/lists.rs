@@ -157,6 +157,19 @@ async fn the_filters_the_search_and_the_order_each_narrow_and_sort_the_list(app:
     ] {
         assert_eq!(titles(&list(query).await), shown, "{query}");
     }
+    // The table opens with the latest first and says so at the head of "Date", whose first click then turns it round.
+    let columns = all["resource"]["columns"].as_array().unwrap();
+    let sorts: Vec<&Value> = columns.iter().filter(|column| column["sortable"] == true).collect();
+    assert_eq!(
+        json!(sorts),
+        json!([
+            { "key": "title", "label": "File", "sortable": true, "numeric": false },
+            {
+                "key": "date", "label": "Date", "sortable": true, "highest_first": true, "opens_sorted": true,
+                "numeric": false
+            },
+        ])
+    );
     // The table names who uploaded each file; a row with no media carries no file.
     assert_eq!(all["rows"][1]["cells"]["author"], "Art");
     assert_eq!(all["rows"][2]["cells"]["author"], "Eve");
