@@ -25,3 +25,6 @@
 
 # The test of copies that are told to stop runs the application in a folder of its own.
 /tests/waits/.run-stops
+
+# The test of files that are moved from one storage to another runs the application in a folder of its own.
+/tests/waits/.run-moves

@@ -5,6 +5,8 @@
 // The helpers are written for the tests outside, which know this crate by its name.
 #[path = "../tests/common/mod.rs"]
 mod common;
+mod moving;
+mod one_place;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

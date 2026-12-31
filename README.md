@@ -104,6 +104,15 @@ that is kept inside `.library(..)` stops the application too: it has nothing of 
 is there the package can't tell what the library itself holds. Take the library from the container instead, once the
 application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and `tests/own.rs` hold each.
 
+## Upgrading from 0.2
+
+- **The files of the library can be moved to another storage now**, with `media:move`: "Moving the files to another storage". A
+  storage that took files can be removed on the Media Settings screen once they were moved away.
+- **Run it only when every copy of the site and every worker is on the new version.** An older one that deletes a file which
+  was moved knows nothing of what lies at the other place and leaves it there, and an older worker can't do the job that
+  removes it.
+- No table changes, and no setting is new.
+
 ## Upgrading from 0.1
 
 - **Change the line of Spatie's media library in your `Cargo.toml` with the one of this package:**
@@ -870,13 +879,14 @@ The list says which place new files go to and since when. Under each row: **Stor
 connection**, and **Remove**. To go back to what the environment says, choose "Store new files here" on the first
 row.
 
-- **Remove is for a bucket that was added and never used.** A place that ever took new files is not removed in this
-  version: files may lie in it, an upload that read it as the place may still be on its way, and the removal of a
-  deleted file may still wait in the queue, with nothing else that knows the bucket's keys. Whether a place ever took
-  new files is what its row says, written in the change that chose it, and no time undoes it. The action is under
-  every row, since the admin draws a list's actions for all its rows alike: for a place that was used it answers
-  with this reason and removes nothing. Removing a place that was used comes with the tool that copies files to
-  another place ("Not in this version").
+- **Remove is for a bucket that holds nothing.** A place that ever took new files may hold files, an upload that read it
+  as the place may still be on its way, and the removal of a deleted file may still wait in the queue, with nothing
+  else that knows the bucket's keys. Whether a place ever took new files is what its row says, written in the change
+  that chose it, and no time undoes it. The one thing that does is `media:move … --remove-old`: once it has moved
+  every file away, no record names the place, its folder is empty, and new files went there more than an hour ago,
+  its row says that it is free ("Moving the files to another storage"). The action is under every row, since the
+  admin draws a list's actions for all its rows alike: for a place that isn't free it answers with this reason and
+  removes nothing.
 - **This server's disk is chosen on its own screen**, by a box that says what choosing it means: on a site that
   runs as several copies, or in a container whose disk can't be written or is not kept, a file stored there is not
   found by the other copies and is lost with the container. "Store new files here" under its row chooses nothing
@@ -1090,6 +1100,94 @@ buckets there: the library is not asked for them (`tests/storage.rs`).
   others. Twelve places with an address of a bucket and a folder fit; of eleven with a public address of some 280
   characters and a folder of some 185, the third is refused (`tests/storage.rs`). A public address and a folder that
   each fit their box and are longer than 500 characters together are told that.
+
+## Moving the files to another storage
+
+New files go to a storage from the moment it is chosen, and each file stays where it was stored. `media:move` takes the
+old ones along: from this server's disk to a bucket, from one bucket to another, and back. The site goes on meanwhile.
+
+```sh
+cargo run -- media:move                                         # the storages, by the names the options take
+cargo run -- media:move --from public --to s3                   # copy, compare, and show them from there
+cargo run -- media:move --from public --to s3 --texts           # which posts still hold the old addresses
+cargo run -- media:move --from public --to s3 --texts --replace # write the new ones in their place
+cargo run -- media:move --from public --to s3 --remove-old      # remove the old files
+```
+
+First choose the new storage on the **Media Settings** screen, or in `MEDIA_DISK` where the environment decides: `--to` has
+to be where new files go. A storage that was added on the screen is called `media-storage-` and its number; without
+options the command lists them all, with what lies in each. Where `MEDIA_DISK` changes, start the site and the workers anew
+first: a copy that still has the old value goes on storing files at the old place, and the command is then run again.
+
+**What it does with each file.** The file and its smaller sizes are read once from the old storage, written to the new
+one at the same path, and read again from there, from the first byte to the last. Their length and their SHA-256 have to
+be the same. Only then is the record turned over, in one transaction, and the library shows the file from its new place.
+The storage's own word that it took a file is not enough. Files are handed on as they arrive, and no list of all files is
+kept.
+
+- **It can be stopped, killed and run again at any moment.** What is left to do is what still names the old storage, and
+  nothing else has to be remembered. Every file is shown all the while from where its record says, and is there. A run that
+  was killed had a claim on the one file it was at: the next run waits for the end of that claim, three minutes at
+  most. The clocks of two computers that run it may differ by half a minute.
+- **Two runs at once share the work.** Each leaves the file that the other is at alone.
+- **Uploads, saves and deletions go on.** A file that is uploaded to the old storage meanwhile is moved as well, a size that
+  is made meanwhile is copied too, and whoever deletes a file that is being moved, or was, removes it from both places. An
+  upload that is still on its way when the command ends is moved by the next run, and the command says how many there are.
+- **What can't be moved is said, with its number, and stays as it is**: a file that is missing at the old storage or can't
+  be read, one that the new storage doesn't take, and one that comes back changed. After three failures of a storage in a
+  row the command stops, since the rest would fail as well. A size that is missing at the old place doesn't keep its
+  picture there: the command names what makes it again. It ends with `0` when nothing is left to do, with `130` when it was
+  told to stop, and with `1` otherwise.
+- **A record is moved whole**, with all its files, when any of them lies at `--from`: also where smaller sizes have a disk of
+  their own (`MEDIA_CONVERSIONS_DISK`).
+- **Only the library's files are moved.** Those that your application's own models keep with Spatie's library stay, and are
+  counted. Where Spatie's library has a table of your own for its records, the command moves nothing and says so.
+- **Not carried over is what only the old storage knew**, such as who may read a file there. A bucket's files are readable by
+  its own rules, as those of an upload are.
+- **Don't run `media-library:clean` meanwhile**: it removes what no record names yet, a copy that was just written among it. On the
+  old storage it removes the old files without a look at the new ones.
+- Keys that may not list a bucket are answered "not allowed" and not "not there" for a file that is missing. The command
+  says that the storage refused it, and moves the others.
+
+**The old files stay until you say `--remove-old`.** Before it removes one, each file of that record is read once more at its new
+place and compared with what was copied. A file that isn't whole there keeps its old one. Each file is so read twice in
+all at the new storage, which a storage service may charge for. If the old storage turns out to be the new one under another name, nothing is
+copied and nothing is removed. Wait for what may still show the old addresses first: a page cache, a content delivery
+network, feeds, and pages that are open in a browser. A storage that was added on the Media Settings screen and holds nothing any
+more can then be removed there.
+
+**Old addresses in posts.** A post holds the address of a picture as it was when it was put in. `--texts` lists the posts, pages and other
+texts that hold old addresses, and changes nothing. With `--replace` it writes the new addresses; make a backup of the
+database first. `--remove-old` looks through the texts too, and removes nothing while they hold old addresses. Add
+`--ignore-texts` to remove them all the same. Twenty thousand posts of 8 KB each were looked through in one to three seconds,
+and six thousand addresses in two thousand of them written in eight, with 56 MB of memory (an M2 Max, a build without
+optimisation, on each of the three servers).
+
+- An address is changed only when it is exactly the one that a file of the library had at the old storage and that file lies elsewhere now.
+  It is found with and without the site's address (`APP_URL`) in front.
+- It isn't found under another host: a domain the site had before, or a content delivery network that the storage's address
+  doesn't name. Nor is it where a `PathGenerator` of your own leaves the record's number out of the path, or where the text is JSON
+  with its slashes written `\/`.
+- Which texts are looked through is up to the packages that keep them (`Texts`, in the admin's README). Posts and Pages looks
+  through posts, pages, earlier versions, texts that were typed and not saved, and the descriptions of categories. Titles and
+  captions of files, your templates, and tables that no package speaks for are not looked through. If no package of the site speaks for any
+  text, the command says so.
+- A text that somebody saves at the same moment is never written over: the command reads it anew. Somebody who has a post
+  open while its text is changed is told on saving that it was changed meanwhile.
+
+**After a kill, and with the `sync` queue.** An upload of a large file that was cut leaves its unfinished parts in the bucket, as every cut
+upload does: a rule of the bucket's removes those ("What becomes of a file whose upload is not kept"). A file that is
+deleted while the run that copies it is killed is removed at the new place by the worker once the claim is over. With the
+`sync` queue nothing runs later, and what that run had written stays there, with no record: `media-library:clean` finds it.
+
+**With the database in SQLite** files are moved from a bucket to this server's disk, and not the other way round.
+
+**What it costs.** A page, an upload, a save and the deletion of a file run the statements they ran before there was this command.
+That a file still has old files elsewhere stands in its own record, which is read in any case; deleting such a file queues one job more.
+Moving a file with its sizes runs 7 statements, and two more for each minute it takes; removing its old files runs 5 (`tests/queries.rs`).
+With a release build on an M2 Max, PostgreSQL 17 and MinIO on the same computer, 20,061 small files took 111 s, and 55 s for the
+removal of the old ones, and the command never had more than 55 MB of memory: not with that many, and not with one file of 384 MB.
+`tests/moving.rs`, `tests/texts.rs`, `tests/storage.rs` and, with real processes that are killed, `tests/waits/moves.sh` hold all of this.
 
 ## The editor
 
@@ -1376,11 +1474,9 @@ place's number. `tests/white_label.rs` holds it.
 ## Not in this version
 
 Cropping and rotating, replacing a file, galleries, players for sound and film, and
-attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash. Changing where
-new files are kept moves no file: a tool that copies the library's files to the new place is the next version's,
-and with it removing a place that was used. A bucket that not everyone may read can't be a place: addresses signed
-for a private bucket are the next version's too. With the site's database in SQLite the library's files are not
-kept in a bucket ("SQLite: files on this server's disk").
+attaching a file to a post. A file can't be renamed after it is uploaded, and there is no Trash. A bucket that not
+everyone may read can't be a place: addresses signed for a private bucket are the next version's. With the site's
+database in SQLite the library's files are not kept in a bucket ("SQLite: files on this server's disk").
 
 ## Developing
 
@@ -1400,6 +1496,7 @@ stopped. With one of these taken out, the run named beside it fails.
 | A wait or a statement the server ended is not run again, and is told in words | `tests/waits/waits.sh` and `places.sh`, on the three servers (SQLite's own is in the quick check) |
 | One person's third save or deletion is refused at the door | `tests/waits/waits.sh`, on the three servers |
 | An upload's place and its turn are kept until its work is done | `tests/waits/waits.sh`, on the three servers |
+| A file that is moved is found again whatever ends the run that moves it, and a copy that comes back changed is not taken | `tests/waits/moves.sh`, on the three servers; a storage that alters or cuts a file is also in the Rust tests there |
 | A character that Spatie's table can't keep is refused with the reason | the Rust tests on MySQL and MariaDB |
 
 `./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL, MariaDB and
@@ -1410,7 +1507,9 @@ places two administrators change at once (`tests/waits/places.sh`, the same way)
 that is slow (`tests/waits/slow.sh`: the same site on each of the three servers, with its files in the bucket
 behind a proxy that hands a megabyte a second on, and on SQLite with its files in a folder and the database's one
 writer held back), the test of copies that are told to stop while a change is on its way
-(`tests/waits/stops.sh`, on each of the four databases), the largest deletions with three quarters of a thread's stack
+(`tests/waits/stops.sh`, on each of the four databases), the test of files that are moved to another storage by a
+command that is killed at each step, doubled, and met by others (`tests/waits/moves.sh`, on each of the three servers, with
+the site's folder and the bucket behind the same proxy), the largest deletions with three quarters of a thread's stack
 (`tests/waits/depth.sh`), the browser tests of the
 library's screens (`e2e/media.spec.ts`, Playwright, against the example site in `site/` on SQLite), and the
 two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,

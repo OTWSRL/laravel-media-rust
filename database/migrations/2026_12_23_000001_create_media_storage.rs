@@ -40,8 +40,9 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             // When new files last began to go here.
             table.timestamp("since").nullable();
             // Whether new files ever went here. A place that was used may hold files, and a
-            // deleted file's removal may still be waiting for it: it is never removed. It is
-            // set in the change that makes the place take new files, and never taken back.
+            // deleted file's removal may still be waiting for it: it is not removed. It is set
+            // in the change that makes the place take new files, and taken back when its files
+            // were moved to another place and nothing was found here any more.
             table.boolean("used").default(false);
             // What the place is, said once: the service's address, the bucket and the folder, in
             // lowercase with a space between them, or `disk`. The column is unique, so no two

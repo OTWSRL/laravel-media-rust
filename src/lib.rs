@@ -17,7 +17,10 @@
 mod actor;
 mod belongings;
 pub mod capability;
+mod claim;
 mod config;
+mod copying;
+mod elsewhere;
 mod gone;
 #[cfg(test)]
 mod hosted;
@@ -26,17 +29,23 @@ mod item;
 mod jobs;
 mod kinds;
 mod leftovers;
+mod mover;
+mod moving;
 mod name;
 mod own;
 mod picture;
 mod place;
 mod proof;
 mod reach;
+mod records;
+mod removing;
+mod said;
 mod screen;
 mod settings;
 mod shown;
 mod sizes;
 mod start;
+mod texts;
 mod when;
 mod written;
 
@@ -237,6 +246,7 @@ impl<U: AdminUser> ServiceProvider for MediaServiceProvider<U> {
                 Some((status, laravel::http::Json(said)).into_response())
             });
         app.commands().add::<leftovers::Leftovers>();
+        app.commands().add::<mover::MoveFiles>();
         // An item goes with its media, whoever deletes the media: see `gone`.
         app.events().listen_at_dispatch(gone::the_item_goes_too);
     }

@@ -23,6 +23,7 @@ use laravel::model::Model;
 use spatie_medialibrary::{Media, MediaLibrary, MediaRecord};
 
 use crate::item::Item;
+use crate::records::{self, printable};
 use crate::sizes::{OWNER, PLAIN, SIZES};
 use crate::{actor, intake, place, screen};
 
@@ -191,7 +192,7 @@ async fn look(console: &mut Console, allowed: u64) -> laravel::Result<Found> {
         after = last.id;
         let is_last = (page.len() as u64) < A_PAGE;
         let left = without_an_item(&page).await?;
-        let mut said = read(&left.keys().copied().collect::<Vec<_>>()).await?;
+        let mut said = records::read_all(&left.keys().copied().collect::<Vec<_>>()).await?;
         for (record, owner) in left {
             match said.remove(&record) {
                 Some(Some(media)) if is_old(&media) => {
@@ -240,45 +241,6 @@ async fn without_an_item(page: &[Keys]) -> laravel::Result<BTreeMap<i64, i64>> {
     Ok(left)
 }
 
-/// What the records `keys` say, by their keys: `None` for one that can't be read. One that is gone is not
-/// among them.
-async fn read(keys: &[i64]) -> laravel::Result<BTreeMap<i64, Option<Media>>> {
-    if keys.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let records = |keys: Vec<i64>| {
-        MediaRecord::query()
-            .use_write_connection()
-            .filter(MediaRecord::id.is_in(keys))
-            .get()
-    };
-    match records(keys.to_vec()).await {
-        Ok(read) => return Ok(read.into_iter().map(|record| (record.id, Some(record.data))).collect()),
-        Err(error) if !cant_be_read(&error) => return Err(error),
-        // One of them ends the reading of all: each is read by itself then.
-        Err(_) => {}
-    }
-    let mut said = BTreeMap::new();
-    for key in keys {
-        match records(vec![*key]).await {
-            Ok(read) => said.extend(read.into_iter().map(|record| (record.id, Some(record.data)))),
-            Err(error) if cant_be_read(&error) => {
-                said.insert(*key, None);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
-    Ok(said)
-}
-
-/// Whether the database answered, and the answer isn't what a record says.
-fn cant_be_read(error: &laravel::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| matches!(cause.downcast_ref(), Some(db::DatabaseError::ColumnDecode { .. })))
-}
-
 /// Whether a record is old enough for its upload to be over. One that says it was made in the future, by a
 /// clock that has been put back since, is not.
 fn is_old(media: &Media) -> bool {
@@ -304,13 +266,6 @@ fn line(record: i64, media: &Media) -> String {
         printable(&media.disk),
         printable(&media.original_path)
     )
-}
-
-/// `text` without what a terminal would act on.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { char::REPLACEMENT_CHARACTER } else { c })
-        .collect()
 }
 
 /// Removes those that were found, each by itself, so that one that can't be removed keeps none of the others.
@@ -392,18 +347,4 @@ async fn remove_one(library: &MediaLibrary, left: Left) -> laravel::Result<(Ende
     })?;
 
     Ok((ended, queued.load(Ordering::Acquire)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nothing_a_terminal_acts_on_is_printed() {
-        assert_eq!(printable("7/ab/Größe 2.png"), "7/ab/Größe 2.png");
-        assert_eq!(
-            printable("a\u{1b}[2Kb\r\n\u{9b}c"),
-            "a\u{fffd}[2Kb\u{fffd}\u{fffd}\u{fffd}c"
-        );
-    }
 }

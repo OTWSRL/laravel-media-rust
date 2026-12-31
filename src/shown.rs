@@ -10,7 +10,7 @@ use crate::sizes::{self, SIZES};
 
 /// Whether the disk named `disk` is a folder of this machine that the application serves
 /// itself. Its addresses are then paths on this site, whatever host a request came in on.
-fn served_here(disk: &str) -> bool {
+pub(crate) fn served_here(disk: &str) -> bool {
     matches!(
         laravel::config::config().filesystems.disks.get(disk),
         Some(DiskConfig::Local(_))
@@ -18,7 +18,7 @@ fn served_here(disk: &str) -> bool {
 }
 
 /// The part of an address after its scheme and host: `/storage/7/photo.jpg`.
-fn path_of(address: &str) -> &str {
+pub(crate) fn path_of(address: &str) -> &str {
     let after_scheme = address.find("://").map_or(0, |at| at + 3);
 
     address[after_scheme..]

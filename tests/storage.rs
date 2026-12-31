@@ -16,11 +16,13 @@ use std::sync::{Arc, Mutex, Once, PoisonError};
 use common::files;
 use common::*;
 use laravel::db;
+use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::Request;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_admin::{Action, Column, ListQuery, Listing, RegistersAdmin, Resource, Values};
 use serde_json::Value;
+use spatie_medialibrary::{MediaLibrary, ModelRef};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -84,10 +86,13 @@ fn with_the_store() -> Application {
 
 /// The same, with a worker's queue in the database.
 fn with_the_store_and_a_queue() -> Application {
+    with_a_queue().create()
+}
+
+fn with_a_queue() -> ApplicationBuilder {
     bare()
         .with_env("MEDIA_STORAGE_TRUSTED", store())
         .with_env("QUEUE_CONNECTION", "database")
-        .create()
 }
 
 /// What a form for a bucket of the test store sends.
@@ -1261,6 +1266,271 @@ async fn a_file_stays_where_it_was_stored_when_new_files_go_elsewhere(app: Appli
     empty(SECOND, &second_folder).await;
 
     Ok(())
+}
+
+/// The address the library shows the file `title` at.
+async fn shown_at(app: &Application, session: &TestResponse, title: &str) -> String {
+    let list = page(app, session, "/admin/media").await;
+
+    list["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["cells"]["title"] == title)
+        .and_then(|row| row["file"]["url"].as_str())
+        .unwrap_or_else(|| panic!("{title} is not listed with an address"))
+        .to_owned()
+}
+
+/// A letter that shows a picture of this server's disk shows it in the bucket once the picture was moved there and the
+/// letters are changed, and again on this server when it was taken home: by the bucket's own address, whichever of the
+/// two schemes it was written with.
+#[laravel::test]
+async fn texts_are_given_a_buckets_addresses_and_this_servers_again() -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    let letters = common::letters::Letters::default();
+    let theirs = letters.clone();
+    let app = with_a_queue()
+        .with_services(move |app| {
+            app.admin().texts(theirs.clone());
+        })
+        .create();
+    app.scope(async || {
+        let _disk = laravel::storage::fake("public")?;
+        account_as("Ada", "administrator").await?;
+        let ada = enter(&app, "Ada").await;
+        let photo = files::png(400, 300);
+        uploaded(&app, &ada, "disk.png", &photo).await;
+        let here = shown_at(&app, &ada, "disk").await;
+        let in_folder = folder();
+        let bucket = format!("media-storage-{}", bucket_added(&app, &ada, FIRST, &in_folder).await);
+        let letter = |address: &str| format!("<img src=\"{address}\">, see {address}.");
+        letters.are(&[&letter(&here)]);
+
+        app.command(&format!("media:move --from public --to {bucket}"))
+            .await
+            .assert_exit_code(0);
+        app.command(&format!("media:move --from public --to {bucket} --texts --replace"))
+            .await
+            .assert_exit_code(0);
+
+        let there = shown_at(&app, &ada, "disk").await;
+        assert!(there.starts_with(&store()), "{there}");
+        assert_eq!(letters.now(), [letter(&there)]);
+        assert_eq!(fetched(&there).await, (200, photo));
+
+        // Home again. An address with the other scheme, or with none, is the bucket's all the same.
+        db::table("media_storage")
+            .update(db::values! { current: None::<bool> })
+            .await?;
+        let other = there.replacen("http://", "https://", 1);
+        letters.are(&[
+            &letter(&there),
+            &letter(&other),
+            &letter(other.trim_start_matches("https:")),
+        ]);
+        app.command(&format!("media:move --from {bucket} --to public"))
+            .await
+            .assert_exit_code(0);
+        app.command(&format!("media:move --from {bucket} --to public --texts --replace"))
+            .await
+            .assert_exit_code(0)
+            .assert_error_output_contains("Changed: 6 addresses in 3 texts.");
+        assert_eq!(shown_at(&app, &ada, "disk").await, here);
+        assert_eq!(letters.now(), [letter(&here), letter(&here), letter(&here)]);
+        empty(FIRST, &in_folder).await;
+
+        Ok(())
+    })
+    .await
+}
+
+/// `media:move` takes the files from this server's disk to a bucket, and from one bucket to another. Each is then
+/// served from its new address, and is what it was. The old bucket is emptied when it is told so, and is removed
+/// on the screen once no upload can be on its way to it. No key is in what it says, or in a line of the log.
+#[laravel::test(app = with_the_store_and_a_queue)]
+async fn files_are_moved_to_a_bucket_and_to_another_and_the_emptied_one_is_removed(
+    app: Application,
+) -> laravel::Result<()> {
+    if !stored() {
+        return Ok(());
+    }
+    keep_the_log();
+    let disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    let ada = enter(&app, "Ada").await;
+    let work = async || {
+        app.command(&format!("{WORKER} --stop-when-empty --sleep=0"))
+            .await
+            .assert_successful();
+    };
+    let photo = files::png(400, 300);
+    let on_the_disk = uploaded(&app, &ada, "disk.png", &photo).await;
+    let (first_folder, second_folder) = (folder(), folder());
+    let first = bucket_added(&app, &ada, FIRST, &first_folder).await;
+    let in_first = uploaded(&app, &ada, "first.png", &photo).await;
+    work().await;
+    let second = bucket_added(&app, &ada, SECOND, &second_folder).await;
+    let (from, to) = (format!("media-storage-{first}"), format!("media-storage-{second}"));
+    let mut said = Vec::new();
+
+    for (from, title, storage) in [("public", "disk", None), (from.as_str(), "first", Some(first))] {
+        let old = shown_at(&app, &ada, title).await;
+        let moved = app.command(&format!("media:move --from {from} --to {to}")).await;
+        moved
+            .assert_exit_code(0)
+            .assert_error_output_contains("1 file moved, 3 counting their smaller sizes");
+        said.push(format!("{}{}", moved.output(), moved.error_output()));
+
+        let item_of = if storage.is_none() { on_the_disk } else { in_first };
+        assert_eq!(item(item_of).await.unwrap().storage, Some(second));
+        let new = shown_at(&app, &ada, title).await;
+        assert!(
+            new.starts_with(&format!("{}/{SECOND}/{second_folder}/", store())),
+            "{new}"
+        );
+        assert_eq!(fetched(&new).await, (200, photo.clone()));
+        for path in media_of(item_of).await.unwrap().generated_conversions.values() {
+            let (status, size) = fetched(&format!("{}/{SECOND}/{second_folder}/{path}", store())).await;
+            assert_eq!((status, files::measures(&size).0 > 0), (200, true), "{path}");
+        }
+        // The old address goes on working until the old files are removed.
+        if storage.is_some() {
+            assert_eq!(fetched(&old).await, (200, photo.clone()));
+        }
+    }
+    assert_eq!(in_the_bucket(FIRST, &first_folder).await.len(), 3);
+    assert_eq!(in_the_bucket(SECOND, &second_folder).await.len(), 6);
+    // Its own bucket's name on the screen as well as in the environment: the disk is the server's, and stays.
+    app.command(&format!("media:move --from public --to {to} --remove-old"))
+        .await
+        .assert_exit_code(0)
+        .assert_error_output_contains("3 old files removed at `public`.");
+    drop(disk);
+
+    // Something lies in the bucket's folder that no record names: it is said, and the bucket stays.
+    let mine = in_the_bucket(FIRST, &first_folder).await;
+    assert_eq!(mine.len(), 3);
+    put_into(FIRST, &first_folder, "a-strangers.txt").await;
+    let remove = format!("media:move --from {from} --to {to} --remove-old");
+    let removed = app.command(&remove).await;
+    removed
+        .assert_exit_code(0)
+        .assert_error_output_contains("3 old files removed")
+        .assert_error_output_contains("files lie in its folder that no record names, such as a-strangers.txt");
+    said.push(format!("{}{}", removed.output(), removed.error_output()));
+    assert_eq!(in_the_bucket(FIRST, &first_folder).await, ["a-strangers.txt"]);
+    empty(FIRST, &first_folder).await;
+
+    // New files went there until a moment ago.
+    app.command(&remove)
+        .await
+        .assert_exit_code(0)
+        .assert_error_output_contains("New files went there until less than an hour ago");
+    let refused = act(&app, &ada, "remove", &[&first.to_string()]).await;
+    let word = notice(&app, &refused, "/admin/media-settings").await.to_string();
+    assert!(word.contains("with the command media:move"), "{word}");
+    app.travel(61.minutes());
+    // A file of the application's own is named there, and is gone: the storage stays for as long as its record does.
+    let article = laravel::resolve::<MediaLibrary>()
+        .await?
+        .add_media_from_bytes(&ModelRef::new("Article", 987_654_i64), "theirs.pdf", files::pdf())
+        .to_media_collection("file", Some(&from))
+        .await?;
+    empty(FIRST, &first_folder).await;
+    app.command(&remove)
+        .await
+        .assert_exit_code(0)
+        .assert_error_output_contains("stays on the Media Settings screen: 1 file is still named there.");
+    let refused = act(&app, &ada, "remove", &[&first.to_string()]).await;
+    refused.assert_redirect();
+    assert_eq!(kept().await.len(), 2);
+    db::table("media").filter(db::col("id").eq(article.id)).delete().await?;
+    app.command(&remove)
+        .await
+        .assert_exit_code(0)
+        .assert_error_output_contains("the storage can be removed on the Media Settings screen now");
+    let ada = enter(&app, "Ada").await;
+    act(&app, &ada, "remove", &[&first.to_string()]).await.assert_redirect();
+    assert_eq!(kept().await.iter().map(|place| place.id).collect::<Vec<_>>(), [second]);
+
+    // A key that opens nothing any more: nothing is moved, and neither the log nor the command says the key.
+    let third_folder = folder();
+    let third = bucket_added(&app, &ada, FIRST, &third_folder).await;
+    let (key, secret) = key_and_secret().expect("the store's key");
+    for (id, wrong) in [(third, "The storage"), (second, "could not be read:")] {
+        let right = kept().await.into_iter().find(|place| place.id == id).unwrap().keys;
+        db::table("media_storage")
+            .filter(db::col("id").eq(id))
+            .update(db::values! { keys: keys_that_open_nothing(&right)? })
+            .await?;
+        let failed = app
+            .command(&format!("media:move --from {to} --to media-storage-{third}"))
+            .await;
+        failed
+            .assert_exit_code(1)
+            .assert_error_output_contains(&format!("{wrong} `media-storage-{id}` refused"));
+        said.push(format!("{}{}", failed.output(), failed.error_output()));
+        assert_eq!(media_of(in_first).await.unwrap().disk, to);
+        db::table("media_storage")
+            .filter(db::col("id").eq(id))
+            .update(db::values! { keys: right })
+            .await?;
+    }
+    assert_eq!(in_the_bucket(SECOND, &second_folder).await.len(), 6);
+    for what in [
+        "whether two storages are one place could not be found out",
+        "a file could not be read",
+    ] {
+        assert!(
+            logged_here()
+                .iter()
+                .any(|line| line.contains(what) && line.contains("InvalidAccessKeyId")),
+            "what the storage said is not in the log"
+        );
+    }
+    let ours = logged_here().into_iter().filter(|line| line.contains(" otwdesign_"));
+    for line in said.into_iter().chain(ours) {
+        for secret in [&key, &secret, &A_WRONG_KEY.to_owned(), &A_WRONG_SECRET.to_owned()] {
+            assert!(!line.contains(secret.as_str()), "a key is said: {line}");
+        }
+    }
+    empty(SECOND, &second_folder).await;
+    empty(FIRST, &third_folder).await;
+
+    Ok(())
+}
+
+const A_WRONG_KEY: &str = "AKIAWRONGWRONGWRONG1";
+const A_WRONG_SECRET: &str = "a-wrong-secret-that-opens-nothing";
+
+/// The sealed keys `of` a saved bucket, with a key and a secret that the service doesn't know.
+fn keys_that_open_nothing(of: &str) -> laravel::Result<String> {
+    let mut keys: Value = laravel::crypt::decrypt(of)?;
+    keys["id"] = A_WRONG_KEY.into();
+    keys["secret"] = A_WRONG_SECRET.into();
+
+    laravel::crypt::encrypt(&keys)
+}
+
+/// Puts a small file into `folder` of `bucket`, with the store's own key.
+async fn put_into(bucket: &str, folder: &str, name: &str) {
+    use laravel::config::filesystems::S3Disk;
+
+    let (key, secret) = key_and_secret().expect("the store's key");
+    laravel::storage::build(
+        S3Disk::new(bucket, "us-east-1")
+            .endpoint(store())
+            .path_style()
+            .prefix(folder)
+            .credentials(key, secret),
+    )
+    .expect("the bucket's disk")
+    .put(name, "a stranger's")
+    .await
+    .expect("the file is written");
 }
 
 #[laravel::test(app = with_the_store_and_a_queue)]

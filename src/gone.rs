@@ -9,14 +9,20 @@
 //!
 //! The library's own deletion removes its items itself, all of them in one statement, and
 //! says so for as long as it has Spatie's library delete their media: the listener then does
-//! nothing, and a deletion runs the queries it ran before. An upload that is taken back says
+//! nothing of that, and a deletion runs the queries it ran before. An upload that is taken back says
 //! nothing of the kind: its item is not there as far as anyone knows, and the listener looks.
+//!
+//! A file that was moved from one storage to another, or is being moved, lies at two places. The listener has
+//! the one that Spatie's library doesn't know of removed too, whoever deletes.
 
 use laravel::event::Event;
 use otwdesign_admin::Boxes;
-use spatie_medialibrary::{MediaEvent, ModelKey};
+use spatie_medialibrary::{Media, MediaEvent, MediaLibrary, ModelKey};
 
+use crate::claim;
+use crate::elsewhere::Elsewhere;
 use crate::item::Item;
+use crate::jobs::{self, RemoveCopies};
 use crate::screen::SLUG;
 use crate::sizes::OWNER;
 
@@ -55,17 +61,47 @@ pub(crate) async fn the_item_goes_too(event: Event<MediaEvent>) -> laravel::Resu
     let Some(owner) = orphaned(&event) else {
         return Ok(());
     };
+    // On the heap, for the same reason as in `by_the_library`: this runs deep inside Spatie's own deletion.
+    Box::pin(its_copies_go_too(&event.media)).await?;
     if THE_LIBRARY_IS_DELETING.try_with(|()| ()).is_ok() {
         return Ok(());
     }
-    // On the heap, for the same reason as in `by_the_library`: this runs deep inside Spatie's
-    // own deletion. A media whose upload has not written its item yet removes nothing here.
+    // On the heap as well. A media whose upload has not written its item yet removes nothing here.
     let removed = Box::pin(remove(owner)).await?;
     if removed > 0 {
         tracing::info!(media = %event.media.id, "Media: an item was removed with its media, which was not deleted on the library's screen");
     }
 
     Ok(())
+}
+
+/// Has a worker remove the files of `media` that lie at another place than its record says: Spatie's own removal
+/// knows only of those the record names. The record says it itself ([`Elsewhere`]), so a site that moves no files
+/// asks the database nothing here. It is queued with the deletion, and only when that is kept.
+async fn its_copies_go_too(media: &Media) -> laravel::Result<()> {
+    let said = match Elsewhere::of(media) {
+        Ok(said) if said.files.is_empty() => return Ok(()),
+        Ok(said) => said,
+        Err(why) => {
+            tracing::error!(
+                media = %media.id,
+                reason = %why,
+                "Media: a file was deleted. If it was moved from one storage to another, a copy of it is left at the \
+                 other one"
+            );
+
+            return Ok(());
+        }
+    };
+    // Somebody is copying it at this moment: they may write once more before they notice.
+    let still_at_it = said
+        .claim
+        .map(|claim| claim.until)
+        .filter(|until| *until > claim::now());
+    let files = said.files.into_iter().map(|lies| (lies.disk, lies.path)).collect();
+    let library = laravel::resolve::<MediaLibrary>().await?;
+
+    jobs::remove_copies_later(&library, RemoveCopies::of(media, files, still_at_it), None).await
 }
 
 /// Removes the item that owns the media known by `owner`, and has other packages delete what they keep for it. How many

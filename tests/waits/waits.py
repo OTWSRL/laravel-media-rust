@@ -118,6 +118,10 @@ def sql(statement):
 
 
 def waiting():
+    """How many statements of other connections wait for a lock at this moment."""
+    if SERVER in ("mysql", "mariadb"):
+        # Asked again within a tenth of a second, InnoDB answers what it answered before: a wait that is over is still in it.
+        time.sleep(0.12)
     return int(sql(WAITING) or 0)
 
 

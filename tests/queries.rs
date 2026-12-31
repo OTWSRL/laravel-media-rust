@@ -6,6 +6,7 @@ mod common;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use common::files;
+use common::two_storages::*;
 use common::*;
 use laravel::db;
 use laravel::event::Event as Sent;
@@ -83,6 +84,17 @@ const PAGES: [(&str, usize, usize); 11] = [
 /// Where the chooser reads the library's rows.
 const CHOOSER: &str = "/admin/media/pick";
 
+/// What moving a file runs, its sizes included: the saved places, to know that new files still go there. The record, and
+/// the claim on it. Then, once the files are copied and compared, in one transaction: the item, the record as it stands,
+/// the record with its new place, and the item with it.
+const MOVED: usize = 7;
+
+/// What removing the old files of a file runs: the saved places, the claim as before, and the record without them.
+const REMOVED: usize = 5;
+
+const MOVE: &str = "media:move --from public --to archive";
+const REMOVE: &str = "media:move --from public --to archive --remove-old";
+
 /// What a coming to one of the library's pages runs inside the open page once an administrator
 /// saved a bucket: the admin's own two and the reading of the places, and nothing of the page. It
 /// is answered with a load of the page as a document, which then runs what a document runs.
@@ -155,6 +167,93 @@ async fn a_page_runs_a_fixed_number_of_queries_however_many_files_there_are(app:
     // open page runs three and no page, and the others what they ran.
     planted("files", "site", "https://cdn.example.com/site/", None).await?;
     assert_within_budget(&app, &eves, &queries, first, true).await;
+
+    Ok(())
+}
+
+/// What moving a file to another storage runs, however many files there are: a claim, and the record turned over. A
+/// page and a save run afterwards what they ran before, and a deletion one more: the job that removes the old files.
+#[laravel::test(app = two_storages)]
+async fn a_file_is_moved_in_a_fixed_number_of_queries_and_costs_a_page_none(app: Application) -> laravel::Result<()> {
+    let _folders = folders()?;
+    new_files_go_to_public(true).await?;
+    people().await?;
+    let eves = enter(&app, "Eve").await;
+    let queries = Queries::listen();
+    let uploads = async |many: usize| {
+        new_files_go_to_public(true).await?;
+        let mut items = Vec::new();
+        for number in 0..many {
+            items.push(uploaded(&app, &eves, &format!("file-{number}.png"), &files::png(8, 8)).await);
+        }
+        new_files_go_to_public(false).await?;
+
+        Ok::<_, laravel::Error>(items)
+    };
+    let changes = async |save_this: i64, delete_this: i64| {
+        queries.take();
+        save(&app, &eves, save_this, &[("title", "Plainer"), ("caption", "")])
+            .await
+            .assert_redirect();
+        let saved = queries.take();
+        bulk(&app, &eves, "delete", &[delete_this]).await.assert_redirect();
+
+        [saved, queries.take()]
+    };
+    let moves = async || {
+        queries.take();
+        app.command(MOVE).await.assert_exit_code(0);
+
+        queries.take()
+    };
+
+    let items = uploads(45).await?;
+    assert_within_budget(&app, &eves, &queries, items[0], false).await;
+    let before = changes(items[1], items[2]).await;
+    let one_page = moves().await;
+    assert_within_budget(&app, &eves, &queries, items[0], false).await;
+    let after = changes(items[3], items[4]).await;
+    assert_eq!(
+        before[0].len(),
+        after[0].len(),
+        "a save ran:\n  {}",
+        after[0].join("\n  ")
+    );
+    assert_eq!(
+        before[1].len() + 1,
+        after[1].len(),
+        "a deletion ran:\n  {}",
+        after[1].join("\n  ")
+    );
+
+    // As many files again and ten more, and not one of those that were moved.
+    uploads(44 + 10).await?;
+    let ten_more = moves().await;
+    let more = ten_more.len() - one_page.len();
+    assert_eq!(
+        more,
+        MOVED * 10,
+        "ten more ran {more} more. All of them:\n  {}",
+        ten_more.join("\n  ")
+    );
+
+    // The same for the old files, of all and then of two.
+    queries.take();
+    app.command(REMOVE).await.assert_exit_code(0);
+    let of_all = queries.take();
+    uploads(2).await?;
+    moves().await;
+    queries.take();
+    app.command(REMOVE).await.assert_exit_code(0);
+    let of_two = queries.take();
+    let files = usize::try_from(db::table("media").count().await?)? - 2 - 2;
+    let more = of_all.len() - of_two.len();
+    assert_eq!(
+        more,
+        REMOVED * files,
+        "{files} more ran {more} more. Those of two:\n  {}",
+        of_two.join("\n  ")
+    );
 
     Ok(())
 }

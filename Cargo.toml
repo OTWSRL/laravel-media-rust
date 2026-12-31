@@ -44,6 +44,9 @@ laravel = { package = "laravel-rust", version = "0.7", default-features = false,
 otwdesign-laravel-admin = { version = "0.3.0", path = "../laravel-admin-rust" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Says whether a file that was copied to another storage is the one that was read (`media:move`). The version the
+# framework and Spatie's media library are built with, so naming it adds nothing to a build.
+sha2 = { version = "0.11", default-features = false }
 # Stores every file, makes every smaller size and keeps the `media` table. Held to the exact
 # release this package was tested with: its patch releases change its API.
 spatie-laravel-medialibrary = "=0.1.15"
@@ -80,7 +83,8 @@ serde_json = "1"
 spatie-laravel-permission = "=0.1.9"
 tempfile = "3"
 # Runs the one test that looks a name up, which waits for an answer, and gives a thread a stack of its own size.
-tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
+# `test-util`: a test that waits for minutes has them pass at once.
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "test-util"] }
 # Makes the ZIP an office document is.
 zip = { version = "9.8", default-features = false, features = ["deflate"] }
 

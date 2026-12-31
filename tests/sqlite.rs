@@ -23,7 +23,7 @@ use laravel::model::create;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use otwdesign_media::Item;
-use spatie_medialibrary::{MediaLibrary, ModelRef};
+use spatie_medialibrary::{Media, MediaLibrary, ModelRef};
 
 /// Where the test store is, as tests/bucket.rs finds it.
 fn store() -> String {
@@ -142,6 +142,41 @@ async fn new_files_go_to() -> Option<i64> {
         .value("id")
         .await
         .expect("the saved places")
+}
+
+/// A file of the library's that lies in the saved bucket, as one that was uploaded while the site ran on another
+/// database: its record and its item.
+async fn a_file_in(bucket: i64) -> laravel::Result<(Media, Item)> {
+    let library = laravel::resolve::<MediaLibrary>().await?;
+    let owner = 4_611_686_018_000_000_001_i64;
+    let media = library
+        .add_media_from_bytes(
+            &ModelRef::new(otwdesign_media::OWNER, owner),
+            "in-the-bucket.pdf",
+            files::pdf(),
+        )
+        .using_name("In the bucket")
+        .to_media_collection("file", Some(&format!("media-storage-{bucket}")))
+        .await?;
+    let item = create!(Item {
+        owner: owner,
+        title: "In the bucket",
+        alt: "",
+        caption: "",
+        description: "",
+        file_name: "in-the-bucket.pdf",
+        mime_type: "application/pdf",
+        kind: "document",
+        size: i64::try_from(files::pdf().len()).unwrap_or(0),
+        width: None::<i32>,
+        height: None::<i32>,
+        uploader_id: 2_i64,
+        month: 202_612,
+        storage: Some(bucket),
+    })
+    .await?;
+
+    Ok((media, item))
 }
 
 #[laravel::test(app = create)]
@@ -315,33 +350,7 @@ async fn a_site_moved_to_sqlite_with_a_bucket_chosen_starts_refuses_uploads_and_
         return Ok(());
     }
     let library = laravel::resolve::<MediaLibrary>().await?;
-    let owner = 4_611_686_018_000_000_001_i64;
-    let media = library
-        .add_media_from_bytes(
-            &ModelRef::new(otwdesign_media::OWNER, owner),
-            "in-the-bucket.pdf",
-            files::pdf(),
-        )
-        .using_name("In the bucket")
-        .to_media_collection("file", Some(&format!("media-storage-{bucket}")))
-        .await?;
-    let item = create!(Item {
-        owner: owner,
-        title: "In the bucket",
-        alt: "",
-        caption: "",
-        description: "",
-        file_name: "in-the-bucket.pdf",
-        mime_type: "application/pdf",
-        kind: "document",
-        size: i64::try_from(files::pdf().len()).unwrap_or(0),
-        width: None::<i32>,
-        height: None::<i32>,
-        uploader_id: 2_i64,
-        month: 202_612,
-        storage: Some(bucket),
-    })
-    .await?;
+    let (media, item) = a_file_in(bucket).await?;
     account_as("Eve", "editor").await?;
     let eves = enter(&app, "Eve").await;
     let list = page(&app, &eves, "/admin/media?mode=list").await;
@@ -387,6 +396,59 @@ async fn a_site_moved_to_sqlite_with_a_bucket_chosen_starts_refuses_uploads_and_
         404,
         "the file is still in the bucket: {address}"
     );
+
+    Ok(())
+}
+
+/// A site that was moved to SQLite takes its files home: from the bucket they lie in to this server's disk. The other
+/// way round it is refused, for the reasons an upload is.
+#[laravel::test(app = with_the_store)]
+async fn a_site_moved_to_sqlite_takes_its_files_home_and_moves_none_to_a_bucket(
+    app: Application,
+) -> laravel::Result<()> {
+    if !on_sqlite() {
+        return Ok(());
+    }
+    let Some((key, secret)) = key_and_secret() else {
+        eprintln!("No store: nothing is moved. Run ./test-all.sh.");
+        return Ok(());
+    };
+    let _disk = laravel::storage::fake("public")?;
+    let folder = format!("home{}", laravel::str::random(12).to_lowercase());
+    let bucket = saved_before(&folder, Some((&key, &secret)), true).await?;
+    let (media, item) = a_file_in(bucket).await?;
+
+    let refused = app
+        .command(&format!("media:move --from public --to media-storage-{bucket}"))
+        .await;
+    refused.assert_exit_code(1);
+    for reason in REASONS {
+        assert!(
+            refused.error_output().contains(reason),
+            "{reason}: {}",
+            refused.error_output()
+        );
+    }
+    db::table("media_storage")
+        .update(db::values! { current: None::<bool> })
+        .await?;
+    app.command(&format!("media:move --from media-storage-{bucket} --to public"))
+        .await
+        .assert_exit_code(0)
+        .assert_error_output_contains("1 file moved");
+
+    assert_eq!(stored_files().await, [media.original_path.as_str()]);
+    let now = media_of(item.id).await.expect("the record");
+    assert_eq!((now.disk.as_str(), now.name.as_str()), ("public", "In the bucket"));
+    let old = format!("{}/media-tests/{folder}/{}", store(), media.original_path);
+    assert_eq!(laravel::http::client::get(&old).await?.status().as_u16(), 200);
+    app.command(&format!(
+        "media:move --from media-storage-{bucket} --to public --remove-old"
+    ))
+    .await
+    .assert_exit_code(0);
+    assert_eq!(laravel::http::client::get(&old).await?.status().as_u16(), 404);
+    assert_eq!(stored_files().await, [media.original_path]);
 
     Ok(())
 }

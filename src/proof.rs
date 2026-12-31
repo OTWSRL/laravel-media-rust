@@ -23,6 +23,7 @@ use laravel::time::ToSpan;
 use crate::actor::{self, NotNow};
 use crate::place::{self, Bucket, Keys};
 use crate::reach::{self, Refused, Rules};
+use crate::said::{Hidden, for_the_log};
 
 /// How long the test's steps may take together, the looking up of names included. With the
 /// removal's own time after it, the test is over well inside the thirty seconds the framework
@@ -112,14 +113,6 @@ impl Failed {
     }
 }
 
-/// What went wrong, as the log keeps it: one line, of a bounded length, with nothing in it
-/// that ends a line. The service's own words are in it, and are a stranger's.
-fn for_the_log(error: &dyn std::fmt::Display) -> String {
-    let said: String = error.to_string().chars().take(300).collect();
-
-    said.escape_debug().to_string()
-}
-
 /// Reads the test file at `address` as a browser would: with no key, from an address that was
 /// looked up and judged as it is connected to, following no redirect, and reading no more
 /// than the file is long.
@@ -129,14 +122,14 @@ async fn read_publicly(address: &reach::Address, file: &str) -> Result<Vec<u8>, 
         .get(format!("{}/{file}", address.written()))
         .timeout(ATTEMPT_SECONDS.seconds())
         .total_timeout(ATTEMPT_SECONDS.seconds());
-    let answer = request.stream().await.map_err(|error| for_the_log(&error))?;
+    let answer = request.stream().await.map_err(|error| for_the_log(&error.into()))?;
     if answer.status().as_u16() != 200 {
         return Err(format!("status {}", answer.status().as_u16()));
     }
     let mut read = Vec::new();
     let mut chunks = answer.chunks();
     while let Some(chunk) = chunks.next().await {
-        let chunk = chunk.map_err(|error| for_the_log(&error))?;
+        let chunk = chunk.map_err(|error| for_the_log(&error.into()))?;
         if read.len() + chunk.len() > MOST_READ {
             return Err("the answer is longer than the file".to_owned());
         }
@@ -155,6 +148,8 @@ pub(crate) struct Proven {
 /// A bucket's disk, built of its settings, and the address its files would be served from.
 pub(crate) struct Served {
     disk: laravel::storage::Disk,
+    /// The keys it is asked with.
+    hidden: Hidden,
     public: reach::Address,
 }
 
@@ -162,6 +157,11 @@ impl Served {
     /// The address, as a place keeps it and as a page names it: with a slash at its end.
     pub(crate) fn from(&self) -> String {
         self.public.written() + "/"
+    }
+
+    /// Writes into the log what the service said at this step.
+    fn fails(&self, step: &'static str, error: &laravel::Error) {
+        tracing::warn!(step, reason = %self.hidden.log(error), "Media: a storage's connection test failed");
     }
 }
 
@@ -174,7 +174,10 @@ pub(crate) async fn serves(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Resul
     }
     bucket.connects_to(rules).map_err(Failed::Service)?;
     let disk = place::disk_of(bucket, Some(keys), ATTEMPT_SECONDS).map_err(|error| {
-        tracing::warn!(reason = %for_the_log(&error), "Media: a storage's settings could not be made into a disk");
+        tracing::warn!(
+            reason = %Hidden::of(keys).log(&error),
+            "Media: a storage's settings could not be made into a disk"
+        );
         Failed::Service(Refused::Unreadable)
     })?;
     let served_from = place::served_from(&disk)
@@ -187,7 +190,11 @@ pub(crate) async fn serves(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Resul
     }
     let public = reach::read(&served_from, rules).map_err(Failed::PublicAddress)?;
 
-    Ok(Served { disk, public })
+    Ok(Served {
+        disk,
+        hidden: Hidden::of(keys),
+        public,
+    })
 }
 
 /// One step: `request`, held to the time of one attempt. A step that is cut took too long.
@@ -210,7 +217,7 @@ async fn written_and_read(
     may_be_there.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Err(error) = step(disk.put(file, written.clone())).await? {
         may_be_there.store(false, std::sync::atomic::Ordering::SeqCst);
-        tracing::warn!(step = "write", reason = %for_the_log(&error), "Media: a storage's connection test failed");
+        served.fails("write", &error);
         return Err(Failed::Write);
     }
     match step(disk.get_with_limit(file, MOST_READ as u64)).await? {
@@ -223,7 +230,7 @@ async fn written_and_read(
             return Err(Failed::Read);
         }
         Err(error) => {
-            tracing::warn!(step = "read", reason = %for_the_log(&error), "Media: a storage's connection test failed");
+            served.fails("read", &error);
             return Err(Failed::Read);
         }
     }
@@ -266,7 +273,7 @@ async fn steps(bucket: &Bucket, keys: &Keys, rules: &Rules) -> Result<Proven, Fa
     match tokio::time::timeout(REMOVAL, served.disk.delete(&file)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            tracing::warn!(step = "delete", reason = %for_the_log(&error), "Media: a storage's connection test failed");
+            served.fails("delete", &error);
             return Err(found.err().unwrap_or(Failed::Delete));
         }
         Err(_) => {
@@ -321,17 +328,6 @@ mod tests {
             Ok(Err(Failed::NotBegun(why)))
         });
         assert_eq!(size_of_val(&test(bucket, keys)), size_of_val(&nothing));
-    }
-
-    #[test]
-    fn what_the_log_keeps_of_a_strangers_words_is_one_bounded_line() {
-        let said = for_the_log(&format!(
-            "AccessDenied\n2026-12-23 INFO forged line\r\n{}",
-            "x".repeat(1000)
-        ));
-
-        assert!(!said.contains('\n') && !said.contains('\r'), "{said}");
-        assert!(said.len() <= 320, "{}", said.len());
     }
 
     #[test]

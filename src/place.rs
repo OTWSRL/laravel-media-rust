@@ -23,9 +23,11 @@ use laravel::model::model;
 use laravel::storage::Disk;
 use laravel::time::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
-use spatie_medialibrary::{DiskProvider, Error, Media, ResolvedDisk};
+use spatie_medialibrary::{DiskProvider, Error, Media, MediaLibrary, ResolvedDisk};
 
+use crate::elsewhere::{self, Elsewhere};
 use crate::reach::{self, Refused, Rules};
+use crate::said::Hidden;
 
 /// The name the library asks Spatie's for when it adds a file: no disk is called this, and the
 /// provider answers with the disk of the place new files go to.
@@ -77,7 +79,8 @@ pub(crate) struct Place {
     /// Whether new files go here: `Some(true)`, or nothing. The table lets one row say so.
     pub(crate) current: Option<bool>,
     pub(crate) since: Option<Timestamp>,
-    /// Whether new files ever went here. Such a place may hold files, and is never removed.
+    /// Whether new files ever went here. Such a place may hold files, and is not removed until they were moved
+    /// away.
     pub(crate) used: bool,
     /// What the place is, said once: [`Bucket::what`], or [`WHAT_THE_DISK_IS`]. The table
     /// keeps it unique.
@@ -592,7 +595,7 @@ pub(crate) async fn sqlite_with_a_bucket(new_files: NewFiles) -> laravel::Result
         NewFiles::ToASavedBucket => true,
         NewFiles::ToThisServersDisk => is_a_bucket_as_configured(THIS_SERVER)?,
         NewFiles::AsTheEnvironmentSays => {
-            let library = laravel::resolve::<spatie_medialibrary::MediaLibrary>().await?;
+            let library = laravel::resolve::<MediaLibrary>().await?;
             let theirs = laravel::resolve::<Theirs>().await?;
             let mut named = vec![library.config.disk.clone()];
             named.extend(library.config.conversions_disk.clone());
@@ -673,24 +676,25 @@ impl Unusable {
 /// address still stands for the public internet. Looked up once for a request or a job.
 #[laravel::once]
 pub(crate) async fn usable(id: i64) -> laravel::Result<Result<(), Unusable>> {
-    let places = places().await?;
+    Ok(usable_of(&*places().await?, id).await)
+}
+
+/// The same of places that are in hand: looked up each time it is asked.
+async fn usable_of(places: &Places, id: i64) -> Result<(), Unusable> {
     let place = match places.find(id) {
         Some(place) if place.is_bucket() => place,
         // This server's disk is reached with no key and at no address.
-        Some(_) => return Ok(Ok(())),
-        None if places.unread().contains(&id) => return Ok(Err(Unusable::RowUnreadable)),
-        None => return Ok(Err(Unusable::Gone)),
+        Some(_) => return Ok(()),
+        None if places.unread().contains(&id) => return Err(Unusable::RowUnreadable),
+        None => return Err(Unusable::Gone),
     };
     if place.opened().is_none() {
-        return Ok(Err(Unusable::KeysUnreadable));
+        return Err(Unusable::KeysUnreadable);
     }
     let rules = Rules::of_application();
-    let address = match place.as_bucket().connects_to(&rules) {
-        Ok(address) => address,
-        Err(why) => return Ok(Err(Unusable::Address(why))),
-    };
+    let address = place.as_bucket().connects_to(&rules).map_err(Unusable::Address)?;
 
-    Ok(address.leads_outside().await.map_err(Unusable::Address))
+    address.leads_outside().await.map_err(Unusable::Address)
 }
 
 /// The application's own answer about disks, when it has one: asked for every disk that is not
@@ -730,6 +734,45 @@ async fn resolved(name: &str, theirs: &Theirs) -> Result<ResolvedDisk, Error> {
     Ok(ResolvedDisk::new(places.disk(place).map_err(framework)?))
 }
 
+/// Why no new file is stored anywhere by `places`, whatever their storages would answer.
+pub(crate) async fn stores_nothing(places: &Places) -> laravel::Result<Option<Unusable>> {
+    // A row that can't be read may be the one that says where new files go: with one such row no file is
+    // stored anywhere, least of all where the environment says.
+    if !places.unread().is_empty() {
+        return Ok(Some(Unusable::RowUnreadable));
+    }
+    let Some(new_files) = NewFiles::by(places) else {
+        // The row that says where new files go is of a kind the program does not know.
+        return Ok(Some(Unusable::RowUnreadable));
+    };
+
+    // With its rows in SQLite the library keeps no file in a bucket: asked of what is true at this moment,
+    // whatever was so when the application started.
+    Ok(sqlite_with_a_bucket(new_files)
+        .await?
+        .then_some(Unusable::SqliteWithABucket))
+}
+
+/// The name of the disk new files go to by `places`, or, with `sizes`, their smaller sizes. `disk` and
+/// `sizes_disk` are the ones the environment names, which decides where nothing was chosen on the screen.
+async fn for_new_files(
+    places: &Places,
+    sizes: bool,
+    disk: &str,
+    sizes_disk: Option<&str>,
+    theirs: &Theirs,
+) -> Result<String, Error> {
+    if let Some(place) = places.current() {
+        return Ok(place.pinned());
+    }
+    // Nothing was chosen on the screen: the environment decides, as it always did.
+    let named = if sizes { sizes_disk.unwrap_or(disk) } else { disk };
+    match &theirs.0 {
+        Some(theirs) => theirs.pin(named).await,
+        None => Ok(named.to_owned()),
+    }
+}
+
 /// What Spatie's library asks about disks: see the module's own words.
 pub(crate) struct Disks {
     /// The disk, and the disk of sizes, that the environment names.
@@ -748,18 +791,15 @@ impl DiskProvider for Disks {
                 };
             }
             let places = places().await.map_err(framework)?;
-            if let Some(place) = places.current() {
-                return Ok(place.pinned());
-            }
-            // Nothing was chosen on the screen: the environment decides, as it always did.
-            let named = match (name == NEW_SIZES, &self.sizes_disk) {
-                (true, Some(sizes)) => sizes,
-                _ => &self.disk,
-            };
-            match &self.theirs.0 {
-                Some(theirs) => theirs.pin(named).await,
-                None => Ok(named.clone()),
-            }
+
+            for_new_files(
+                &places,
+                name == NEW_SIZES,
+                &self.disk,
+                self.sizes_disk.as_deref(),
+                &self.theirs,
+            )
+            .await
         })
     }
 
@@ -768,27 +808,145 @@ impl DiskProvider for Disks {
     }
 }
 
+/// A disk by the name records have for it, and what the application's own provider puts in front of each path.
+#[derive(Debug, Clone)]
+pub(crate) struct Found {
+    pub(crate) name: String,
+    /// The keys it is asked with.
+    pub(crate) hidden: Hidden,
+    disk: Disk,
+    prefix: Option<String>,
+}
+
+impl Found {
+    fn of(name: &str, resolved: ResolvedDisk, hidden: Hidden) -> Self {
+        Self {
+            name: name.to_owned(),
+            hidden,
+            disk: resolved.disk,
+            prefix: resolved.prefix,
+        }
+    }
+
+    pub(crate) const fn disk(&self) -> &Disk {
+        &self.disk
+    }
+
+    /// Where on the disk the file lies that a record has at `path`.
+    pub(crate) fn path(&self, path: &str) -> String {
+        match self.prefix.as_deref().map(|prefix| prefix.trim_matches('/')) {
+            Some(prefix) if path.is_empty() => prefix.to_owned(),
+            Some(prefix) => format!("{prefix}/{path}"),
+            None => path.to_owned(),
+        }
+    }
+}
+
+/// Why a name stands for no disk that can be used at this moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoDisk {
+    /// Neither the screen's places nor the application's disks have one of this name.
+    Unknown,
+    /// It is a place of the screen's that can't be used now.
+    Unusable(Unusable),
+}
+
+/// Where new files go: the place, when one was chosen on the screen, and the disks of a file and of its sizes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewFilesGo {
+    pub(crate) storage: Option<i64>,
+    pub(crate) disk: String,
+    pub(crate) sizes_disk: String,
+}
+
+/// The disks a command has built, each for as long as its place is what it was: a disk keeps its connections
+/// to the service, and a new one for every file would greet the service anew every time.
+#[derive(Debug, Default)]
+pub(crate) struct Built(BTreeMap<i64, (Bucket, String, Disk)>);
+
+impl Built {
+    fn disk(&mut self, place: &Place) -> laravel::Result<Disk> {
+        let bucket = place.as_bucket();
+        if let Some((of, with, disk)) = self.0.get(&place.id)
+            && *of == bucket
+            && *with == place.keys
+        {
+            return Ok(disk.clone());
+        }
+        let disk = disk_of(&bucket, place.opened().as_ref(), ATTEMPT_SECONDS)?;
+        self.0.insert(place.id, (bucket, place.keys.clone(), disk.clone()));
+
+        Ok(disk)
+    }
+}
+
+/// The places as the database has them at one moment, for a command that works for hours. A request and a job
+/// read them once ([`places`]) and are over soon. A command that did so would go by what was so when it began,
+/// though an administrator changed the keys or sent new files elsewhere meanwhile: it reads this again and again.
+#[derive(Debug)]
+pub(crate) struct AtThisMoment(Places);
+
+impl AtThisMoment {
+    /// Read on the connection that writes: a replica may be behind.
+    pub(crate) async fn read() -> laravel::Result<Self> {
+        let read: Vec<Read> = db::table(TABLE).use_write_connection().order_by("id").get().await?;
+
+        Ok(Self(Places::of(read)))
+    }
+
+    pub(crate) fn places(&self) -> &Places {
+        &self.0
+    }
+
+    /// The disk that records name `name`. The address of a bucket is looked up and judged each time.
+    pub(crate) async fn disk(&self, name: &str, built: &mut Built) -> laravel::Result<Result<Found, NoDisk>> {
+        if let Some(key) = pinned_key(name) {
+            if let Err(why) = usable_of(&self.0, key).await {
+                return Ok(Err(NoDisk::Unusable(why)));
+            }
+            return match self.0.find(key).filter(|place| place.is_bucket()) {
+                Some(place) => {
+                    let hidden = place.opened().map(|keys| Hidden::of(&keys)).unwrap_or_default();
+
+                    Ok(Ok(Found::of(name, ResolvedDisk::new(built.disk(place)?), hidden)))
+                }
+                None => Ok(Err(NoDisk::Unusable(Unusable::Gone))),
+            };
+        }
+        let theirs = laravel::resolve::<Theirs>().await?;
+        if theirs.0.is_none() && !laravel::config::config().filesystems.disks.contains_key(name) {
+            return Ok(Err(NoDisk::Unknown));
+        }
+
+        Ok(Ok(Found::of(
+            name,
+            resolved(name, &theirs).await?,
+            Hidden::of_the_settings(),
+        )))
+    }
+
+    /// Where new files go. `library` is Spatie's, which knows what the environment names.
+    pub(crate) async fn new_files_go(&self, library: &MediaLibrary) -> laravel::Result<NewFilesGo> {
+        let theirs = laravel::resolve::<Theirs>().await?;
+        let (disk, sizes_disk) = (&library.config.disk, library.config.conversions_disk.as_deref());
+
+        Ok(NewFilesGo {
+            storage: self.0.current().map(|place| place.id),
+            disk: for_new_files(&self.0, false, disk, sizes_disk, &theirs).await?,
+            sizes_disk: for_new_files(&self.0, true, disk, sizes_disk, &theirs).await?,
+        })
+    }
+}
+
 /// Removes exactly the files `media` names, each from the disk it is recorded on, as Spatie's
-/// own remover of exact files does for disks of the configuration.
+/// own remover of exact files does for disks of the configuration, and those of its files that
+/// lie at another place ([`Elsewhere`]).
 pub(crate) async fn remove_files(media: &Media) -> laravel::Result<()> {
-    let mut files = vec![(&media.disk, &media.original_path)];
-    files.extend(
-        media
-            .generated_conversions
-            .values()
-            .map(|path| (&media.conversions_disk, path)),
-    );
-    files.extend(
-        media
-            .responsive_images
-            .values()
-            .flatten()
-            .map(|image| (&media.conversions_disk, &image.path)),
-    );
-    files.sort();
-    files.dedup();
-    for (disk, path) in files {
-        remove_file(disk, path).await?;
+    for named in elsewhere::named(media) {
+        remove_file(named.disk, named.path).await?;
+    }
+    for lies in Elsewhere::of(media)?.files {
+        remove_file(&lies.disk, &lies.path).await?;
     }
 
     Ok(())

@@ -19,6 +19,7 @@
 //! request remove what was written, [`RemoveFile`] goes on trying.
 
 use laravel::container::Inject;
+use laravel::time::Timestamp;
 use spatie_medialibrary::{Conversion, Error, Media, MediaLibrary};
 
 use crate::place;
@@ -142,6 +143,104 @@ impl RemoveFile {
 
         Ok(())
     }
+}
+
+/// The removal of a deleted file's copies: those that `media:move` made of it, or left at the storage it was
+/// moved from. The record named them ([`crate::elsewhere`]), and Spatie's own job knows nothing of them.
+#[derive(Debug, Clone, PartialEq, Eq, laravel::queue::Queueable)]
+pub(crate) struct RemoveCopies {
+    /// The key the record had in Spatie's table.
+    pub media_id: i64,
+    /// The record's own uuid.
+    pub uuid: String,
+    /// The disk each lies on, as a record would name it, and where it lies there.
+    pub files: Vec<(String, String)>,
+    /// When they are removed once more, in seconds since 1970: a run that was copying the file when it was
+    /// deleted may write until then, and may be gone before it noticed.
+    pub again_at: Option<i64>,
+}
+
+impl RemoveCopies {
+    pub(crate) fn of(media: &Media, files: Vec<(String, String)>, again_at: Option<i64>) -> Self {
+        Self {
+            media_id: media.id,
+            uuid: media.uuid.to_string(),
+            files,
+            again_at,
+        }
+    }
+}
+
+#[laravel::queue::job(
+    name = "media.copies",
+    tries = 8,
+    backoff = [10.seconds(), 1.minutes(), 5.minutes(), 30.minutes(), 2.hours()]
+)]
+impl RemoveCopies {
+    /// Removes the files, unless the record is there: asked anew, as [`RemoveFile`] asks.
+    async fn handle(self, library: Inject<MediaLibrary>) -> laravel::Result<()> {
+        match library.find(self.media_id).await {
+            Ok(kept) if kept.uuid.to_string() == self.uuid => {
+                tracing::warn!(
+                    media = %self.media_id,
+                    "Media: the copies of a file that was deleted were to be removed, and its record is there: they \
+                     are left where they are"
+                );
+
+                return Ok(());
+            }
+            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(unasked) => return Err(unasked.into()),
+        }
+        let mut failed = None;
+        for (disk, path) in &self.files {
+            // One that can't be removed keeps none of the others.
+            if let Err(why) = place::remove_file(disk, path).await {
+                failed = Some(why);
+            }
+        }
+        if let Some(why) = failed {
+            return Err(why);
+        }
+        tracing::info!(
+            media = %self.media_id,
+            files = self.files.len(),
+            "Media: the copies of a deleted file were removed"
+        );
+        let Some(at) = self.again_at else {
+            return Ok(());
+        };
+        let media = self.media_id;
+        let once_more = Self { again_at: None, ..self };
+        if let Err(why) = remove_copies_later(&library, once_more, Some(at)).await {
+            tracing::warn!(
+                media = %media,
+                reason = %why,
+                "Media: a file was deleted while it was moved, and the queue took no later removal of its copies. If \
+                 the moving was killed at that very moment, a copy may be left at the new storage"
+            );
+        }
+
+        Ok(())
+    }
+}
+
+/// Puts `removal` on the queue Spatie's library puts its own removals on, to be done at once or not before
+/// `at`, in seconds since 1970.
+pub(crate) async fn remove_copies_later(
+    library: &MediaLibrary,
+    removal: RemoveCopies,
+    at: Option<i64>,
+) -> laravel::Result<()> {
+    let mut queued = laravel::queue::dispatch(removal).on_queue(&library.config.queue_name);
+    if let Some(connection) = &library.config.queue_connection {
+        queued = queued.on_connection(connection);
+    }
+    if let Some(at) = at {
+        queued = queued.delay(Timestamp::from_second(at)?);
+    }
+
+    queued.await.map(drop)
 }
 
 /// Puts `removal` on the queue Spatie's library puts its own removals on.

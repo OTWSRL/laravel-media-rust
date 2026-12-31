@@ -5,10 +5,11 @@
 //! where new files go, since when, and how many files each place holds. A bucket is added and
 //! changed on a form, and saved only when a test of exactly what is being saved passes
 //! (`proof`). Under each row: "Store new files here", "Test connection", and "Remove", which
-//! removes a bucket that was added and never used.
+//! removes a bucket that was added and never used, or was emptied since.
 //!
 //! Changing where new files go moves no file. A file stays where it was stored and is served
-//! from there, which is why a place that ever took new files is not removed.
+//! from there, which is why a place that took new files is not removed before the command
+//! `media:move` has taken its files to another one ([`frees`]).
 //!
 //! Every change holds every place first, in the order of their keys, and then asks again who
 //! is asking: two changes go one after the other, and there is one order to hold in. Nothing
@@ -328,6 +329,20 @@ fn named(place: &Place) -> String {
     }
 }
 
+/// What the disk that records name `name` is, for a person: a place's own name, or that the application's
+/// settings define it.
+pub(crate) fn what_is(places: &Places, name: &str) -> String {
+    match place::place_of(name) {
+        Some(id) => match places.find(id) {
+            Some(place) if place.folder.is_empty() => named(place),
+            Some(place) => format!("{}, folder {}", named(place), place.folder),
+            None => "A storage that is no longer among the library's".to_owned(),
+        },
+        None if name == place::THIS_SERVER => "This server's disk".to_owned(),
+        None => "A disk of the application's settings".to_owned(),
+    }
+}
+
 /// How many files each place holds: one query, grouped by the database, from one index.
 #[derive(Debug, Clone, db::FromRow)]
 struct Held {
@@ -376,7 +391,7 @@ async fn fits(others: Vec<&str>, this: &str) -> laravel::Result<Result<(), Inval
         Err(Unfit::TooLong) => Err(Invalid::form(
             "The address this storage's files would be served from is too long to be named beside the other \
              storages' addresses in the admin's pages: pictures from it would not show there. Shorten its public \
-             address or its folder, or remove a storage that was never used.",
+             address or its folder, or remove a storage that holds nothing.",
         )),
         Err(Unfit::Unnamed { why, .. }) => Err(Invalid::form(format!(
             "The address this storage's files would be served from can't be named in the admin's pages: {why}."
@@ -402,7 +417,7 @@ fn may_be_added(places: &Places, bucket: &Bucket) -> Result<(), Invalid> {
     }
     if places.rows().len() >= place::MOST {
         return Err(Invalid::form(format!(
-            "The library keeps at most {} storages. Remove one that was never used, and add this one then.",
+            "The library keeps at most {} storages. Remove one that holds nothing, and add this one then.",
             place::MOST
         )));
     }
@@ -543,7 +558,8 @@ impl<U: AdminUser> Resource for Storage<U> {
             BulkAction::new(REMOVE, "Remove")
                 .confirm(
                     "You are about to remove this storage's settings from your site. Only a storage that never \
-                     took new files can be removed.\n'Cancel' to stop, 'OK' to remove.",
+                     took new files, or whose files were moved to another one, can be removed.\n'Cancel' to stop, \
+                     'OK' to remove.",
                 )
                 .on_row(),
         ]
@@ -1259,12 +1275,63 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
     actor::to_the_end(choice, |why| Ok(Err(not_now(why)))).await
 }
 
-/// "Remove", for buckets that were added and never used.
+/// How long after a storage stopped taking new files an upload may still be on its way to it, in seconds: far longer
+/// than any request may take.
+const AN_UPLOAD_TAKES: i64 = 60 * 60;
+
+/// What became of the wish to have a storage that was used count as one that wasn't.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Freed {
+    /// "Remove" on the screen takes it now.
+    Yes,
+    /// It is where new files go, or was until a short time ago.
+    NotYet,
+    /// Files of the library's name it.
+    StillNamed,
+    /// There is no such storage, or it is none that was added on the screen.
+    NoSuch,
+}
+
+/// Has the storage `id` count as one that never took new files, so that the screen removes it. Whoever asks has
+/// looked through every record, and through the storage itself, and found nothing there any more. What could come
+/// since is asked here once more, behind the hold of every change to the storages.
+pub(crate) async fn frees(id: i64) -> laravel::Result<Freed> {
+    actor::change_in_turn(None, actor::TAKES, async |_| {
+        let held = place::held().await?;
+        let Some(place) = held.find(id).filter(|place| place.is_bucket()) else {
+            return Ok(Freed::NoSuch);
+        };
+        let changed = laravel::now().timestamp().as_second() - place.updated_at.as_second();
+        if place.takes_new_files() || (place.used && changed < AN_UPLOAD_TAKES) {
+            return Ok(Freed::NotYet);
+        }
+        let holding = db::table(crate::item::TABLE)
+            .filter(crate::item::Item::storage.eq(id))
+            .count()
+            .await?;
+        if holding > 0 {
+            return Ok(Freed::StillNamed);
+        }
+        let its = Place::query().filter(Place::id.eq(id));
+        update!(its { used: false, updated_at: place.updated_at }).await?;
+
+        Ok(Freed::Yes)
+    })
+    .await?
+    .said(|freed, kept| {
+        if *freed == Freed::Yes {
+            tracing::info!(storage = %id, kept, "Media: a storage that was used holds nothing any more, and can be removed");
+        }
+    })
+}
+
+/// "Remove", for buckets that were added and never used, or hold nothing any more.
 ///
 /// A place that ever took new files is not removed: files may lie in it, an upload that read
 /// it as the place may still be on its way, and the removal of a deleted file may still wait
 /// in the queue with nothing else that knows the bucket's keys. Whether it ever took new files
-/// is what its row says (`used`), written in the change that made it take them.
+/// is what its row says (`used`), written in the change that made it take them, and taken back once
+/// `media:move` has moved its files away and found nothing there ([`frees`]).
 async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> laravel::Result<Notice> {
     let removal = async move {
         let _turn = turn;
@@ -1285,9 +1352,9 @@ async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> lara
             }
             if found.iter().any(|place| place.used || place.takes_new_files()) {
                 return Ok(Err(
-                    "A storage that takes new files, or ever took them, is not removed in this version: files may \
-                     lie in it, and a deleted file's removal may still be waiting for it. Removing a storage that \
-                     was used comes with the tool that copies files to another storage. Nothing was removed.",
+                    "A storage that takes new files, or ever took them, is not removed: files may lie in it, and a \
+                     deleted file's removal may still be waiting for it. Whoever runs the site moves its files to \
+                     another storage first, with the command media:move. Nothing was removed.",
                 ));
             }
             let found: Vec<i64> = found.iter().map(|place| place.id).collect();

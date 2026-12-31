@@ -22,10 +22,11 @@ use spatie_medialibrary::{Media, MediaLibrary, MediaRecord, ModelRef};
 use crate::actor::{self, Actor, NotNow, Rights};
 use crate::capability::{MANAGE_MEDIA_SETTINGS, UPLOAD_FILES};
 use crate::config::MediaConfig;
+use crate::elsewhere::Elsewhere;
 use crate::intake::{self, Limits, Taken};
 use crate::item::{Item, TABLE};
 use crate::kinds::{self, Kind};
-use crate::place::{self, NEW_FILES, NEW_SIZES, NewFiles, Removal, Unusable};
+use crate::place::{self, NEW_FILES, NEW_SIZES, Removal, Unusable};
 use crate::shown::{self, Facts};
 use crate::sizes::{self, OWNER};
 use crate::when::{Zone, month_from_key, month_key, month_label};
@@ -666,11 +667,14 @@ impl std::error::Error for StorageCantBeUsed {}
 ///
 /// Fails with [`StorageCantBeUsed`] for such a bucket.
 pub(crate) async fn out_of_reach(media: &[Media]) -> laravel::Result<Vec<i64>> {
-    let stored: BTreeSet<i64> = media
-        .iter()
-        .flat_map(|media| [place::place_of(&media.disk), place::place_of(&media.conversions_disk)])
-        .flatten()
-        .collect();
+    let mut stored = BTreeSet::new();
+    for media in media {
+        stored.extend(place::place_of(&media.disk));
+        stored.extend(place::place_of(&media.conversions_disk));
+        // One whose word about other places can't be read keeps nobody from deleting it: the log says it then.
+        let elsewhere = Elsewhere::of(media).unwrap_or_default();
+        stored.extend(elsewhere.files.iter().filter_map(|lies| place::place_of(&lies.disk)));
+    }
     let mut left = Vec::new();
     if !stored.is_empty() {
         let places = place::places().await?;
@@ -960,25 +964,12 @@ impl<U: AdminUser> Resource for Library<U> {
         // is stored.
         let places = place::places().await?;
         let storage = places.current().map(|place| place.id);
-        // A row that can't be read may be the one that says where new files go: with one such
-        // row no file is stored anywhere, least of all where the environment says.
-        let unusable = if !places.unread().is_empty() {
-            Some(Unusable::RowUnreadable)
-        } else if let Some(new_files) = NewFiles::by(&places)
-            && place::sqlite_with_a_bucket(new_files).await?
-        {
-            // With its rows in SQLite the library keeps no file in a bucket: asked here of
-            // what is true at this moment, whatever was so when the application started.
-            Some(Unusable::SqliteWithABucket)
-        } else {
-            match places.current() {
-                Some(bucket) if bucket.is_bucket() => place::usable(bucket.id).await?.err(),
-                // This server's disk, which is reached with no key and at no address.
-                Some(disk) if disk.kind == place::DISK => None,
-                // The row that says where new files go is of a kind the program does not know.
-                Some(_) => Some(Unusable::RowUnreadable),
-                None => None,
-            }
+        let unusable = match (place::stores_nothing(&places).await?, places.current()) {
+            (Some(why), _) => Some(why),
+            (None, Some(bucket)) if bucket.is_bucket() => place::usable(bucket.id).await?.err(),
+            // This server's disk, which is reached with no key and at no address, or wherever the
+            // environment says.
+            (None, _) => None,
         };
         if let Some(why) = unusable {
             return Ok(Err(Invalid::form(

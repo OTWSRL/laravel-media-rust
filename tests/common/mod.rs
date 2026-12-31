@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 
 pub mod files;
+pub mod letters;
+pub mod two_storages;
 
 use futures_util::StreamExt;
 use laravel::auth::{Authenticatable, RememberToken};

@@ -55,7 +55,7 @@ case "$*" in "rev-parse --short HEAD") echo abc1234 ;; esac
 STANDIN
 chmod +x "$work/bin/"* "$work/e2e/serve.sh"
 for tool in cargo curl npm npx python3; do ln -s stand-in "$work/bin/$tool"; done
-for file in built locked oldest-rust parts proxied proxy waits/depth waits/places waits/slow waits/stops waits/waits; do
+for file in built locked oldest-rust parts proxied proxy waits/depth waits/moves waits/places waits/slow waits/stops waits/waits; do
     ln -s "$work/bin/stand-in" "$work/tests/$file.sh"
 done
 
@@ -113,7 +113,7 @@ for what in steps ran; do
     if ! diff "$work/whole.$what" "$work/this" >"$work/said"; then fail "the parts together ran something else than the whole script (<) did"; fi
 done
 # What every part needs is run in each. A test is run in one.
-grep -E '^(cargo|npx playwright|python3|(depth|places|slow|stops|waits)\.sh) ' "$work/together.ran" | sort | uniq -d >"$work/said"
+grep -E '^(cargo|npx playwright|python3|(depth|moves|places|slow|stops|waits)\.sh) ' "$work/together.ran" | sort | uniq -d >"$work/said"
 [ ! -s "$work/said" ] || fail "more than one part ran these"
 # The name before the hyphen stands for all the parts that begin with it.
 # shellcheck disable=SC2086 # Each part is a line of its own.

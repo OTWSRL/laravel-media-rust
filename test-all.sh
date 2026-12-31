@@ -25,10 +25,12 @@
 # tests/waits/places.sh), the test of a
 # store that is slow on each of the three servers and of an upload that waits for SQLite's one
 # writer (the same site and port, and a proxy in front of the store on 127.0.0.1:9963, started
-# and stopped by tests/waits/slow.sh), the test of copies that are told to stop while a change is
-# on its way, on each of the four databases (the same site and ports, tests/waits/stops.sh), the largest
-# deletions against the site with three quarters of a thread's stack (tests/waits/depth.sh), the browser
-# tests of the library's screens (the example site on 127.0.0.1:8961, started and stopped by
+# and stopped by tests/waits/slow.sh), the test of copies that are told to stop while a change is on
+# its way, on each of the four databases (the same site and ports, tests/waits/stops.sh), the test
+# of files that are moved to another storage by a command that is killed, doubled and met by others,
+# on each of the three servers (the same site and ports, tests/waits/moves.sh), the largest
+# deletions against the site with three quarters of a thread's stack (tests/waits/depth.sh), the
+# browser tests of the library's screens (the example site on 127.0.0.1:8961, started and stopped by
 # the test runner), and the two-copy test: the example site built into an image, two web copies
 # behind a load balancer and a queue worker, their rows in PostgreSQL and their files in MinIO.
 #
@@ -116,6 +118,7 @@ parts_of() {
             "The places an administrator chooses, on "* | \
             "A store that is slow, on "* | \
             "Copies that are told to stop, on "* | \
+            "Files that are moved to another storage, on "* | \
             "How deep a deletion goes, on "*) echo rust ;;
         "Browser tests of the library's screens, on SQLite with files in a folder") echo copies-browsers ;;
         "The two-copy stack: nothing of an earlier run in its way" | \
@@ -464,6 +467,13 @@ done
 for server in sqlite postgres mysql mariadb; do
     step "Copies that are told to stop, on $server"
     if here; then ./tests/waits/stops.sh "$server"; fi
+done
+
+# The files moved from the site's folder to the store and back, by a command that is killed at each of its steps and run
+# again, by two at once, beside uploads and deletions, and to a store that is full, refuses or gives back something else.
+for server in postgres mysql mariadb; do
+    step "Files that are moved to another storage, on $server"
+    if here; then ./tests/waits/moves.sh "$server"; fi
 done
 
 # The largest deletions there are, against the site as cargo builds it for development, where a
