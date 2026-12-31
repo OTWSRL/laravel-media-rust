@@ -90,7 +90,10 @@ async fn somebodys_files_are_counted_and_given(app: Application) -> laravel::Res
     assert_eq!(item(hers).await.unwrap().uploader_id, people.administrator.id);
 
     // Left as they are, they are nobody's.
-    assert_eq!(deleted(&app, &session, &people.editor, "").await, "1 user deleted.");
+    assert_eq!(
+        deleted(&app, &session, &people.editor, ":nobody").await,
+        "1 user deleted."
+    );
     assert_eq!(item(picture).await.unwrap().uploader_id, people.editor.id);
 
     Ok(())
