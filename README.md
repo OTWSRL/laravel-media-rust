@@ -24,8 +24,8 @@ bucket:
 ```toml
 [dependencies]
 laravel-rust = { version = "0.7", default-features = false, features = ["inertia", "minijinja", "s3"] }
-otwdesign-laravel-admin = "0.2"
-otwdesign-laravel-media = "0.1"
+otwdesign-laravel-admin = "0.3"
+otwdesign-laravel-media = "0.2"
 spatie-laravel-medialibrary = "=0.1.15"
 ```
 
