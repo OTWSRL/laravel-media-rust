@@ -1415,8 +1415,10 @@ writer held back), the test of copies that are told to stop while a change is on
 library's screens (`e2e/media.spec.ts`, Playwright, against the example site in `site/` on SQLite), and the
 two-copy test: the example site built into an image, two web copies behind a load balancer and a queue worker,
 with their rows in PostgreSQL and their files in MinIO, asked to behave as one copy with a disk would, and attacked
-as a site that copied its files would be. It needs Node, a browser for Playwright
-(`npx playwright install chromium`) and the five servers of `tests/databases.yml`:
+as a site that copied its files would be. It checks the package and the example site with the oldest Rust that `Cargo.toml`
+promises as well (`tests/oldest-rust.sh`), which rustup installs beside the newest: without it the script stops and says
+how. It needs Node, a browser for Playwright (`npx playwright install chromium`) and the five servers of
+`tests/databases.yml`:
 
 ```sh
 ./tests/servers.sh up       # PostgreSQL 54961, MySQL 33961, MariaDB 33962 and 33963, MinIO 9961, on 127.0.0.1

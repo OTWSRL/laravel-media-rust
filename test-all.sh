@@ -14,7 +14,9 @@
 # copies-browsers, and copies-stack, which builds the image. `parts_of` below says which step is in which, and
 # `servers_of` which servers a part asks for. On GitHub each of the smallest is a job of its own.
 #
-# The whole script then runs the Rust tests on PostgreSQL, MySQL and MariaDB with the tests of
+# The whole script then checks the package and the example site with the oldest Rust that Cargo.toml promises
+# (tests/oldest-rust.sh), which has to be installed: without it the script stops and says how. It runs the Rust tests on
+# PostgreSQL, MySQL and MariaDB with the tests of
 # the library in a real bucket (on SQLite the library keeps no file in a bucket, and the tests
 # of that run in their place) and on MariaDB 10.6, the oldest the framework runs on, the test of
 # changes that wait on each of the first three (the example site on 127.0.0.1:8963, started and
@@ -107,6 +109,7 @@ parts_of() {
         # On SQLite, and on the server that has no part of its own.
         "The admin's README and the example proxy say the same" | \
             "Rust: format, lint" | \
+            "The oldest Rust that Cargo.toml promises" | \
             "Rust tests on "* | \
             "The crate as it is packed" | \
             "Changes that wait, on "* | \
@@ -255,6 +258,10 @@ if [ -n "$quick" ]; then
     printf '\nQuick: the three database servers, the bucket, the browser tests and the two copies were not run.\n'
     exit 0
 fi
+
+step "The oldest Rust that Cargo.toml promises"
+# Before the long part: a machine that doesn't have it is told so at once.
+if here; then ./tests/oldest-rust.sh; fi
 
 step "The servers: PostgreSQL, MySQL, MariaDB and MinIO"
 if ! docker info >/dev/null 2>&1; then

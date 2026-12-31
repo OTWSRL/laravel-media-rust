@@ -55,7 +55,7 @@ case "$*" in "rev-parse --short HEAD") echo abc1234 ;; esac
 STANDIN
 chmod +x "$work/bin/"* "$work/e2e/serve.sh"
 for tool in cargo curl npm npx python3; do ln -s stand-in "$work/bin/$tool"; done
-for file in built locked parts proxied proxy waits/depth waits/places waits/slow waits/stops waits/waits; do
+for file in built locked oldest-rust parts proxied proxy waits/depth waits/places waits/slow waits/stops waits/waits; do
     ln -s "$work/bin/stand-in" "$work/tests/$file.sh"
 done
 
