@@ -102,6 +102,9 @@ application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and
 
 ## Upgrading from 0.1
 
+- **Change the line of Spatie's media library in your `Cargo.toml` with the one of this package:**
+  `spatie-laravel-medialibrary = "=0.1.15"`. "Installing" asks for that one version, and with the one before it cargo finds none
+  that fits both.
 - **`MEDIA_TIMEZONE` is empty unless it is set, and then the site's zone counts,** the admin's `ADMIN_TIMEZONE`, which is UTC
   unless it is set. A site that sets `MEDIA_TIMEZONE` goes on by it.
 - **A file of the library is a "media file" on its screens,** as in WordPress: "Add Media File", "Media file updated.". A test of
