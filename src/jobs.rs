@@ -18,6 +18,7 @@
 //! that failed while its file was written has no record, and when the store does not let the
 //! request remove what was written, [`RemoveFile`] goes on trying.
 
+use laravel::config::queue::ConnectionConfig;
 use laravel::container::Inject;
 use laravel::time::Timestamp;
 use spatie_medialibrary::{Conversion, Error, Media, MediaLibrary};
@@ -210,11 +211,17 @@ impl RemoveCopies {
         let Some(at) = self.again_at else {
             return Ok(());
         };
-        let media = self.media_id;
+        let (media, files) = (self.media_id, self.files.clone());
         let once_more = Self { again_at: None, ..self };
-        if let Err(why) = remove_copies_later(&library, once_more, Some(at)).await {
+        let later = if keeps_nothing_for_later(&library) {
+            Err(laravel::Error::msg("this queue does each job as it is queued"))
+        } else {
+            remove_copies_later(&library, once_more, Some(at)).await
+        };
+        if let Err(why) = later {
             tracing::warn!(
                 media = %media,
+                files = ?files,
                 reason = %why,
                 "Media: a file was deleted while it was moved, and the queue took no later removal of its copies. If \
                  the moving was killed at that very moment, a copy may be left at the new storage"
@@ -223,6 +230,15 @@ impl RemoveCopies {
 
         Ok(())
     }
+}
+
+/// Whether the queue that Spatie's library puts its own removals on is `sync`: a job is done as it is queued there,
+/// whenever it was to be done.
+fn keeps_nothing_for_later(library: &MediaLibrary) -> bool {
+    let queues = &laravel::config::config().queue;
+    let connection = library.config.queue_connection.as_ref().unwrap_or(&queues.default);
+
+    matches!(queues.connections.get(connection), Some(ConnectionConfig::Sync))
 }
 
 /// Puts `removal` on the queue Spatie's library puts its own removals on, to be done at once or not before

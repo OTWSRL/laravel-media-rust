@@ -3,6 +3,7 @@
 
 pub mod files;
 pub mod letters;
+pub mod log;
 pub mod two_storages;
 
 use futures_util::StreamExt;

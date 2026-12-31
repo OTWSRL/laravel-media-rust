@@ -17,9 +17,11 @@ use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
 use serde_json::Value;
 
+use super::common::log::{keep_the_log, logged};
 use super::common::two_storages::*;
 use super::common::{
-    account_as, bulk, driver, enter, files, item, media_of, page, rows, save, set_up_on_a_database_of_its_own, uploaded,
+    account_as, bare, bulk, driver, enter, files, item, media_of, page, rows, save, set_up_on_a_database_of_its_own,
+    uploaded,
 };
 use super::{library, work};
 use crate::claim::{Lost, Meanwhile, Run, Step, Taken};
@@ -303,6 +305,45 @@ async fn what_a_killed_run_wrote_of_a_picture_that_was_deleted_goes_when_its_cla
     work(&app).await;
 
     nothing_is_left("after the claim").await;
+
+    Ok(())
+}
+
+/// The host with the two storages, and no worker: what is queued is done at once, whenever it was to be done.
+fn two_storages_and_no_worker() -> Application {
+    with_two_storages(bare()).with_env("QUEUE_CONNECTION", "sync").create()
+}
+
+/// The same where nothing removes them later. The log says where what the run wrote would lie, and Spatie's sweep over
+/// that folder lists it and removes it, as the README tells.
+#[laravel::test(app = two_storages_and_no_worker)]
+async fn what_a_killed_run_wrote_is_named_in_the_log_where_nothing_can_remove_it_later(
+    app: Application,
+) -> laravel::Result<()> {
+    keep_the_log();
+    let site = site(&app).await?;
+    let media = media_of(site.photo).await.unwrap();
+    killed_at(Step::Claimed, run(180), async |run| moves(run, site.photo).await).await;
+    bulk(&app, &site.ada, "delete", &[site.photo]).await.assert_redirect();
+    laravel::storage::disk("archive")?
+        .put(&media.original_path, "late")
+        .await?;
+
+    let said: Vec<String> = logged()
+        .into_iter()
+        .filter(|line| line.contains(&media.original_path) && line.contains("a copy may be left at the new storage"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains(&format!("media={} ", media.id)) && said[0].contains("\"archive\""),
+        "{said:?}"
+    );
+    let sweep = format!("media-library:clean archive --exclusive-prefix {}", media.id);
+    let listed = app.command(&format!("{sweep} --dry-run --force")).await;
+    listed.assert_successful().assert_output_contains(&media.original_path);
+    assert_eq!(at("archive").await.len(), 1, "a dry run removed it");
+    app.command(&format!("{sweep} --force")).await.assert_successful();
+    nothing_is_left("after the sweep").await;
 
     Ok(())
 }

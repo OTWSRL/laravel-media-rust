@@ -1178,7 +1178,11 @@ optimisation, on each of the three servers).
 **After a kill, and with the `sync` queue.** An upload of a large file that was cut leaves its unfinished parts in the bucket, as every cut
 upload does: a rule of the bucket's removes those ("What becomes of a file whose upload is not kept"). A file that is
 deleted while the run that copies it is killed is removed at the new place by the worker once the claim is over. With the
-`sync` queue nothing runs later, and what that run had written stays there, with no record: `media-library:clean` finds it.
+`sync` queue nothing runs later, and what that run had written stays there. `media:leftovers` goes by records and doesn't show it. The
+application's log does, on the deletion's line "the queue took no later removal of its copies": the number of the file that was
+deleted (`media=`), and the storage and the path of each copy (`files=`). `media-library:clean media-storage-3 --exclusive-prefix 57
+--dry-run --force`, with that storage and that number, lists what is left, and without `--dry-run` removes it. The number is the first
+folder of such a path. Where a path generator of your own makes another folder of it, that one goes there.
 
 **With the database in SQLite** files are moved from a bucket to this server's disk, and not the other way round.
 
