@@ -30,6 +30,8 @@ pub(crate) enum Keeps {
     NotRead(String, Why),
     /// The old place didn't remove it.
     NotRemoved(String, Why),
+    /// Nobody looked up the storage of this name, so nothing is known of the file of this path.
+    NoDisk(String, String),
 }
 
 /// How it went with one record.
@@ -177,16 +179,17 @@ fn is_shown(media: &Media, alike: &BTreeSet<File>, lies: &Lies) -> bool {
 
 /// What was done to a record's old files.
 #[derive(Debug, Default)]
-struct Done {
-    removed: BTreeSet<File>,
+pub(crate) struct Done {
+    pub(crate) removed: BTreeSet<File>,
     /// Those that the record named as old, and that are the files it shows: another name of the place they lie at.
     is_shown: BTreeSet<File>,
     /// Why others stay.
-    keeps: Option<Keeps>,
+    pub(crate) keeps: Option<Keeps>,
 }
 
-/// Looks at every file the record names, and then removes the old ones.
-async fn checks_and_removes(
+/// Looks at every file the record names, and then removes the old ones. A file whose storage is not among `disks` was
+/// not looked at, and counts as one that isn't there.
+pub(crate) async fn checks_and_removes(
     run: &Run,
     between: &Between,
     disks: &Disks,
@@ -197,10 +200,11 @@ async fn checks_and_removes(
     let mut done = Done::default();
     let mut kept = BTreeSet::new();
     for file in named(media) {
-        let Some(disk) = disks.get(file.disk) else {
-            continue;
+        let whole = match disks.get(file.disk) {
+            Some(disk) => is_whole(disk, file.path, file.original, said).await,
+            None => Err(Keeps::NoDisk(file.path.to_owned(), file.disk.to_owned())),
         };
-        if let Err(why) = is_whole(disk, file.path, file.original, said).await {
+        if let Err(why) = whole {
             // Nothing of a file is removed that isn't there itself. A size that isn't keeps its own old one.
             done.keeps = Some(why);
             if file.original {
@@ -212,6 +216,7 @@ async fn checks_and_removes(
     run.has_reached(Step::Checked).await;
     for lies in said.files.iter().filter(|lies| is_old(between, lies)) {
         let Some(disk) = disks.get(&lies.disk) else {
+            done.keeps = Some(Keeps::NoDisk(lies.path.clone(), lies.disk.clone()));
             continue;
         };
         if is_shown(media, alike, lies) {

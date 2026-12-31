@@ -4,6 +4,7 @@
 //! deletes the file, saves its title, makes a size of it, or is a second run. A run that ends is one whose work is
 //! dropped there, with nothing it could do any more, as when it is killed.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,10 +24,11 @@ use super::common::{
 use super::{library, work};
 use crate::claim::{Lost, Meanwhile, Run, Step, Taken};
 use crate::copying::{NotCopied, Why};
+use crate::elsewhere::Elsewhere;
 use crate::jobs::{self, RemoveCopies};
-use crate::moving::{self, Between, Ended, Stays, Stops};
+use crate::moving::{self, Between, Disks, Ended, Stays, Stops};
 use crate::place::AtThisMoment;
-use crate::removing;
+use crate::removing::{self, Keeps};
 
 /// The two storages, one picture at the old one with no size made of it yet, and new files going to the new one.
 struct Site {
@@ -417,6 +419,54 @@ async fn nothing_goes_where_new_files_do_not_go_any_more(app: Application) -> la
 
     assert_eq!(ended, removing::Ended::Stops(elsewhere));
     assert!(at("public").await.contains(&media.original_path));
+
+    Ok(())
+}
+
+/// The last look before old files go has no storage to ask for one of them. What nobody looked at counts as not there:
+/// without the file itself nothing is removed, and without a size that size's old file stays.
+#[laravel::test(app = two_storages)]
+async fn an_old_file_stays_when_the_storage_of_the_new_one_was_not_asked(app: Application) -> laravel::Result<()> {
+    let site = site(&app).await?;
+    sizes_are_made(&site).await;
+    let (run, mut between) = (run(180), from_to("public").await?);
+    assert!(is_moved(&moves(&run, site.photo).await?, 3));
+    let media = media_of(site.photo).await.expect("the record");
+    let said = Elsewhere::of(&media)?;
+    let looked = between.looks().await?.expect("both storages can be used");
+    let mut all = Disks::new();
+    for name in ["public", "archive"] {
+        let found = between.disk(&looked, name).await?.expect("it can be used");
+        all.insert(name.to_owned(), found);
+    }
+    let without = |name: &str| {
+        let mut disks = all.clone();
+        disks.remove(name);
+        disks
+    };
+    let alike = BTreeSet::new();
+
+    let done = removing::checks_and_removes(&run, &between, &without("archive"), &alike, &media, &said).await;
+    let not_asked = Keeps::NoDisk(media.original_path.clone(), "archive".to_owned());
+    assert_eq!((done.removed.len(), done.keeps), (0, Some(not_asked)));
+
+    let done = removing::checks_and_removes(&run, &between, &without("public"), &alike, &media, &said).await;
+    assert!(
+        matches!(&done.keeps, Some(Keeps::NoDisk(_, disk)) if disk == "public"),
+        "{done:?}"
+    );
+    assert_eq!((done.removed.len(), at("public").await.len()), (0, 3));
+
+    // The sizes lie at a third place, which nobody asked: only the old file of the picture itself goes.
+    let mut its_sizes_elsewhere = media.clone();
+    its_sizes_elsewhere.conversions_disk = "a third".to_owned();
+    let done = removing::checks_and_removes(&run, &between, &all, &alike, &its_sizes_elsewhere, &said).await;
+    assert!(
+        matches!(&done.keeps, Some(Keeps::NoDisk(_, disk)) if disk == "a third"),
+        "{done:?}"
+    );
+    let original = BTreeSet::from([("public".to_owned(), media.original_path.clone())]);
+    assert_eq!((done.removed, at("public").await.len()), (original, 2));
 
     Ok(())
 }

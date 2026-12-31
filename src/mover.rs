@@ -718,7 +718,7 @@ impl RemovesOld {
                 self.removed += removed;
                 self.kept.insert(id);
                 console.error(format!("{id}  {}", kept_with(&why, &media.original_path)));
-                if matches!(why, Keeps::NotRead(..) | Keeps::NotRemoved(..)) {
+                if matches!(why, Keeps::NotRead(..) | Keeps::NotRemoved(..) | Keeps::NoDisk(..)) {
                     return self.failed();
                 }
             }
@@ -957,6 +957,11 @@ fn kept_with(why: &Keeps, original: &str) -> String {
             "{original}: the old file {} could not be removed. Its storage {}.",
             printable(path),
             why.said()
+        ),
+        Keeps::NoDisk(path, disk) => format!(
+            "{original}: the storage `{}` of {} could not be asked. The old file stays.",
+            printable(disk),
+            printable(path)
         ),
     }
 }
