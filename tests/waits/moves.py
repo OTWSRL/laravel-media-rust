@@ -44,8 +44,18 @@ THERE = ["--from", "public", "--to", "s3"]
 BACK = ["--from", "s3", "--to", "public"]
 # What every program of the site is started with while new files go to its folder.
 AT_HOME = {"MEDIA_DISK": "public"}
-# The most memory the command may take, in megabytes, whatever it moves. It takes about forty.
-MOST_MEMORY = 90
+# The most memory the command may take, in megabytes, whatever it moves. As it is built for the tests it takes about forty on
+# macOS and just under a hundred on Linux, for a file of 96 megabytes as for one of 288. One that held the file would take
+# that and the file's length.
+MOST_MEMORY = 130
+# Runs a command, and says the most memory it took. A small program does it: Linux counts what whoever starts a command had
+# itself into the command's own, and this test holds files.
+SAYS_ITS_MEMORY = """
+import resource, subprocess, sys
+code = subprocess.call(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+sys.exit(code)
+"""
 
 
 class Store(stops.HeldStore):
@@ -406,12 +416,10 @@ def one_large_file():
         for _ in range(96):
             file.write(piece)
     with open(large, "rb") as file:
-        UPLOADED[record["uuid"]] = hashlib.sha256(file.read()).hexdigest()
-    run = subprocess.Popen([w.SITE, "media:move", *THERE], cwd=w.FOLDER, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, env={**slow.environment(), "AWS_ENDPOINT": "http://127.0.0.1:9961"})
-    _, code, used = os.wait4(run.pid, 0)
-    run.returncode = os.waitstatus_to_exitcode(code)
-    memory = used.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+        UPLOADED[record["uuid"]] = hashlib.file_digest(file, "sha256").hexdigest()
+    run = subprocess.run([sys.executable, "-c", SAYS_ITS_MEMORY, w.SITE, "media:move", *THERE], cwd=w.FOLDER,
+                         stdout=subprocess.PIPE, env={**slow.environment(), "AWS_ENDPOINT": "http://127.0.0.1:9961"})
+    memory = int(run.stdout or 0) / (1024 * 1024 if sys.platform == "darwin" else 1024)
     w.check(scenario, "the code it ended with", run.returncode, 0)
     w.holds(scenario, f"it took less than {MOST_MEMORY} MB of memory", 0 < memory < MOST_MEMORY, f"{memory:.0f} MB")
     all_is_well(scenario, "s3")
