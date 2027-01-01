@@ -1503,9 +1503,9 @@ stopped. With one of these taken out, the run named beside it fails.
 | A file that is moved is found again whatever ends the run that moves it, and a copy that comes back changed is not taken | `tests/waits/moves.sh`, on the three servers; a storage that alters or cuts a file is also in the Rust tests there |
 | A character that Spatie's table can't keep is refused with the reason | the Rust tests on MySQL and MariaDB |
 
-`./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL, MariaDB and
-MariaDB 10.6, the oldest the framework runs on, with the tests of the library in a real bucket, the test of changes
-that wait (`tests/waits/waits.sh`: the example site as
+`./test-all.sh` is the check before a release. It also runs the Rust tests on PostgreSQL, MySQL, MariaDB, and on
+MySQL 8.0.19 and MariaDB 10.6, the oldest the framework runs on, with the tests of the library in a real bucket, the test of
+changes that wait (`tests/waits/waits.sh`: the example site as
 a program of its own on each of the three servers, with rows held from a second connection), the test of the
 places two administrators change at once (`tests/waits/places.sh`, the same way), the test of a store
 that is slow (`tests/waits/slow.sh`: the same site on each of the three servers, with its files in the bucket
@@ -1520,11 +1520,12 @@ two-copy test: the example site built into an image, two web copies behind a loa
 with their rows in PostgreSQL and their files in MinIO, asked to behave as one copy with a disk would, and attacked
 as a site that copied its files would be. It checks the package and the example site with the oldest Rust that `Cargo.toml`
 promises as well (`tests/oldest-rust.sh`), which rustup installs beside the newest: without it the script stops and says
-how. It needs Node, a browser for Playwright (`npx playwright install chromium`) and the five servers of
-`tests/databases.yml`:
+how. If a server ends in the middle of a step, the script says so as its reason, with the server's last words. It needs
+Node, a browser for Playwright (`npx playwright install chromium`) and the six servers of `tests/databases.yml`. The image
+of MySQL 8.0.19 is for `amd64` alone; on another processor Docker has to translate it:
 
 ```sh
-./tests/servers.sh up       # PostgreSQL 54961, MySQL 33961, MariaDB 33962 and 33963, MinIO 9961, on 127.0.0.1
+./tests/servers.sh up       # PostgreSQL 54961, MySQL 33961 and 33964, MariaDB 33962 and 33963, MinIO 9961, on 127.0.0.1
 ./test-all.sh
 ./tests/servers.sh down
 ```

@@ -1,5 +1,5 @@
-# What the tests run on besides SQLite and a folder: three database servers, an older one, and MinIO,
-# an S3-compatible store. `./test-all.sh` asks for all five running and healthy, says how to start
+# What the tests run on besides SQLite and a folder: three database servers, two older ones, and MinIO,
+# an S3-compatible store. `./test-all.sh` asks for all six running and healthy, says how to start
 # them, and never starts, stops or removes one itself:
 #
 #   ./tests/servers.sh up      start them, with a key for the store made up for the occasion
@@ -54,6 +54,21 @@ services:
       test: ["CMD", "mysql", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
       interval: 1s
       retries: 90
+
+  # The oldest MySQL the framework runs on. Its image is made for this one kind of processor: another translates it, and is
+  # slower to start it.
+  mysql80:
+    image: mysql:8.0.19
+    platform: linux/amd64
+    command: ["--performance-schema=OFF"]
+    environment:
+      MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+    ports: ["127.0.0.1:33964:3306"]
+    tmpfs: [/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysql", "-uroot", "-h127.0.0.1", "--protocol=tcp", "-e", "select 1"]
+      interval: 1s
+      retries: 180
 
   mariadb:
     image: mariadb:11.4

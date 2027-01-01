@@ -8,17 +8,18 @@
 # It is the check before a push; the whole script is the check before a release.
 #
 # ./test-all.sh --part <part> runs one of the parts the whole is in, for where a run may take only so
-# long: rust, postgres, mysql, mariadb and copies. The three in the middle are everything that runs on that server,
-# copies is the browser tests and the two copies, and rust is what else there is. It is the whole only when every one has
-# passed on one commit, which is what the last line of each names. The two of copies run by names of their own as well:
-# copies-browsers, and copies-stack, which builds the image. `parts_of` below says which step is in which, and
-# `servers_of` which servers a part asks for. On GitHub each of the smallest is a job of its own.
+# long: rust, postgres, mysql, mysql80, mariadb and copies. Each of the four in the middle is everything that runs on that
+# server, mysql80 being the oldest MySQL, which has the Rust tests alone. copies is the browser tests and the two copies, and
+# rust is what else there is. It is the whole only when every one has passed on one commit, which is what the last line of
+# each names. The two of copies run by names of their own as well: copies-browsers, and copies-stack, which builds the image.
+# `parts_of` below says which step is in which, and `servers_of` which servers a part asks for. On GitHub each of the
+# smallest is a job of its own.
 #
 # The whole script then checks the package and the example site with the oldest Rust that Cargo.toml promises
 # (tests/oldest-rust.sh), which has to be installed: without it the script stops and says how. It runs the Rust tests on
 # PostgreSQL, MySQL and MariaDB with the tests of
 # the library in a real bucket (on SQLite the library keeps no file in a bucket, and the tests
-# of that run in their place) and on MariaDB 10.6, the oldest the framework runs on, the test of
+# of that run in their place) and on MySQL 8.0.19 and MariaDB 10.6, the oldest the framework runs on, the test of
 # changes that wait on each of the first three (the example site on 127.0.0.1:8963, started and
 # stopped by tests/waits/waits.sh), the test of the
 # places two administrators change at once on each of those three (the same site and port,
@@ -35,8 +36,8 @@
 # behind a load balancer and a queue worker, their rows in PostgreSQL and their files in MinIO.
 #
 # What it uses, and what it starts and removes:
-# - The five servers of tests/databases.yml, the Compose project `media-tests`: PostgreSQL on
-#   54961, MySQL on 33961, MariaDB on 33962, MariaDB 10.6 on 33963 and MinIO on 9961, on this
+# - The six servers of tests/databases.yml, the Compose project `media-tests`: PostgreSQL on
+#   54961, MySQL on 33961 and 8.0.19 on 33964, MariaDB on 33962 and 10.6 on 33963, and MinIO on 9961, on this
 #   machine's own address.
 #   They have to be running: ./tests/servers.sh up starts them, and this script never starts,
 #   stops or removes one. On them it makes and drops only its own databases (`media_tests`,
@@ -71,7 +72,7 @@ cd "$(dirname "$0")"
 for script in test-all.sh tests/*.sh; do sh -n "$script"; done
 # Each of them is run with --part, and together they are the whole. What stands before the hyphen is a part as well:
 # all of those that begin with it.
-PARTS='rust postgres mysql mariadb copies-browsers copies-stack'
+PARTS='rust postgres mysql mysql80 mariadb copies-browsers copies-stack'
 usage() {
     echo "usage: ./test-all.sh [--quick | --part $(printf '%s' "$PARTS" | tr ' ' '|')]" >&2
     exit 2
@@ -108,6 +109,7 @@ parts_of() {
         "Rust tests on postgres" | *", on postgres") echo postgres ;;
         "Rust tests on mysql" | *", on mysql") echo mysql ;;
         "Rust tests on mariadb" | *", on mariadb") echo mariadb ;;
+        "Rust tests on MySQL 8.0.19") echo mysql80 ;;
         # On SQLite, and on the server that has no part of its own.
         "The admin's README and the example proxy say the same" | \
             "Rust: format, lint" | \
@@ -132,10 +134,10 @@ parts_of() {
 servers_of() {
     case "$1" in
         rust) echo mariadb106 ;;
-        postgres | mysql | mariadb) echo "$1" ;;
+        postgres | mysql | mysql80 | mariadb) echo "$1" ;;
         copies | copies-stack) echo postgres ;;
         copies-browsers) ;;
-        '') echo "postgres mysql mariadb mariadb106" ;;
+        '') echo "postgres mysql mysql80 mariadb mariadb106" ;;
     esac
 }
 in_a_part() {
@@ -164,12 +166,15 @@ if [ -n "$(git status --porcelain 2>/dev/null)" ]; then commit="$commit and what
 
 postgres() { docker exec media-tests-postgres-1 psql -U postgres "$@"; }
 mysql() { docker exec media-tests-mysql-1 mysql -uroot "$@"; }
+mysql80() { docker exec media-tests-mysql80-1 mysql -uroot "$@"; }
 mariadb() { docker exec media-tests-mariadb-1 mariadb -uroot "$@"; }
 mariadb106() { docker exec media-tests-mariadb106-1 mariadb -uroot "$@"; }
-SERVERS='postgres|postgres://postgres@127.0.0.1:54961
-mysql|mysql://root@127.0.0.1:33961
-mariadb|mariadb://root@127.0.0.1:33962
-MariaDB 10.6|mariadb://root@127.0.0.1:33963'
+# what its step calls it | the server | its address
+SERVERS='postgres|postgres|postgres://postgres@127.0.0.1:54961
+mysql|mysql|mysql://root@127.0.0.1:33961
+mariadb|mariadb|mariadb://root@127.0.0.1:33962
+MariaDB 10.6|mariadb106|mariadb://root@127.0.0.1:33963
+MySQL 8.0.19|mysql80|mysql://root@127.0.0.1:33964'
 
 step "The lock file holds one version of the framework"
 # Spatie's crates take any Laravel Rust from 0.3 up, and the admin takes 0.7. A lock file can hold
@@ -288,6 +293,7 @@ ports_of() {
     case "$1" in
         postgres) echo "5432 54961" ;;
         mysql) echo "3306 33961" ;;
+        mysql80) echo "3306 33964" ;;
         mariadb) echo "3306 33962" ;;
         mariadb106) echo "3306 33963" ;;
         minio) echo "9000 9961" ;;
@@ -318,6 +324,7 @@ drop() {
     case "$1" in
         postgres) postgres -qc "DROP DATABASE IF EXISTS \"$2\" WITH (FORCE)" >/dev/null 2>&1 || true ;;
         mysql) mysql -e "DROP DATABASE IF EXISTS \`$2\`" >/dev/null 2>&1 || true ;;
+        mysql80) mysql80 -e "DROP DATABASE IF EXISTS \`$2\`" >/dev/null 2>&1 || true ;;
         mariadb) mariadb -e "DROP DATABASE IF EXISTS \`$2\`" >/dev/null 2>&1 || true ;;
         mariadb106) mariadb106 -e "DROP DATABASE IF EXISTS \`$2\`" >/dev/null 2>&1 || true ;;
     esac
@@ -412,23 +419,57 @@ MEDIA_TEST_STORE_SECRET=$(store MINIO_ROOT_PASSWORD)
 MEDIA_TEST_STORE_REQUIRED=1
 export MEDIA_TEST_STORE_KEY MEDIA_TEST_STORE_SECRET MEDIA_TEST_STORE_REQUIRED
 
+# How a server stands, and since when: the same before a step and after it, unless the server ended in between. SQLite is
+# none, and always the same.
+stands() { [ "$1" = sqlite ] || docker inspect --format '{{.State.Status}} since {{.State.StartedAt}}' "media-tests-$1-1" 2>/dev/null || true; }
+# Stops the script if <server> doesn't stand as it did, with that as the reason and the server's last words. What was asked
+# of it from then on says only that a connection was lost, or refused. After a step that failed it is given a moment: a
+# server writes its last words before it is gone.
+still_stands() {
+    [ "$3" -eq 0 ] || sleep 3
+    [ "$(stands "$1")" != "$2" ] || return 0
+    echo >&2
+    case "$1" in
+        # It keeps its files in memory and ends when that is full, which Docker says and its log doesn't.
+        minio) docker inspect --format 'Exit code {{.State.ExitCode}}, and its memory was full: {{.State.OOMKilled}}.' "media-tests-$1-1" >&2 || true ;;
+        *) docker logs --tail 60 "media-tests-$1-1" >&2 || true ;;
+    esac
+    echo "The server media-tests-$1-1 ended while this step ran, and that is why the step failed. Above are its last words." >&2
+    exit 1
+}
+# Runs what asks a server, and the store: <server> <command..>. It ends as the command does, unless one of the two ended.
+asks() {
+    asked=$1
+    shift
+    began=$(stands "$asked")
+    store_began=$(stands minio)
+    status=0
+    "$@" || status=$?
+    still_stands "$asked" "$began" "$status"
+    still_stands minio "$store_began" "$status"
+    return "$status"
+}
+# The Rust tests on one server: <server> <its address>.
+tests_on() {
+    case "$1" in
+        postgres) asks "$1" env MEDIA_TEST_DATABASE_URL="$2/media_tests" cargo test --workspace --locked ;;
+        # With the second variable set, a test of the three-byte databases that finds none fails.
+        *)
+            asks "$1" env MEDIA_TEST_DATABASE_URL="$2/media_tests" MEDIA_TEST_MB3_DATABASE_URL="$2/media_tests_mb3" \
+                MEDIA_TEST_MB3_REQUIRED=1 cargo test --workspace --locked
+            ;;
+    esac
+}
+
 # With its rows in SQLite the library keeps no file in a bucket: the tests of a bucket say so
 # there and do nothing, and tests/sqlite.rs asks the store what a site that was moved to SQLite
 # with a bucket chosen still does with the files that lie in it.
 step "Rust tests on SQLite, with the library in a folder and the store for what a moved site left in a bucket"
-if here; then cargo test --workspace --locked; fi
+if here; then asks sqlite cargo test --workspace --locked; fi
 # The list is read on its own descriptor: the commands in the loop have the terminal to themselves.
-while IFS='|' read -r name url <&3; do
+while IFS='|' read -r name server url <&3; do
     step "Rust tests on $name"
-    here || continue
-    case "$name" in
-        # With the second variable set, a test of the three-byte databases that finds none fails.
-        mysql | mariadb | "MariaDB 10.6")
-            MEDIA_TEST_DATABASE_URL="$url/media_tests" MEDIA_TEST_MB3_DATABASE_URL="$url/media_tests_mb3" \
-                MEDIA_TEST_MB3_REQUIRED=1 cargo test --workspace --locked
-            ;;
-        *) MEDIA_TEST_DATABASE_URL="$url/media_tests" cargo test --workspace --locked ;;
-    esac
+    if here; then tests_on "$server" "$url"; fi
 done 3<<LIST
 $SERVERS
 LIST
@@ -439,7 +480,7 @@ packed_crate
 # of those runs in one transaction on one connection.
 for server in postgres mysql mariadb; do
     step "Changes that wait, on $server"
-    if here; then ./tests/waits/waits.sh "$server"; fi
+    if here; then asks "$server" ./tests/waits/waits.sh "$server"; fi
 done
 
 # Two administrators at the places at once, and a change of the places whose sender loses the
@@ -447,7 +488,7 @@ done
 # store named as a service of the operator's own.
 for server in postgres mysql mariadb; do
     step "The places an administrator chooses, on $server"
-    if here; then ./tests/waits/places.sh "$server"; fi
+    if here; then asks "$server" ./tests/waits/places.sh "$server"; fi
 done
 
 # A store that takes seconds to take a file: what everyone else gets meanwhile, and what becomes
@@ -457,7 +498,7 @@ done
 # becomes of an upload whose sender is changed while it waits for the database's one writer.
 for server in sqlite postgres mysql mariadb; do
     step "A store that is slow, on $server"
-    if here; then ./tests/waits/slow.sh "$server"; fi
+    if here; then asks "$server" ./tests/waits/slow.sh "$server"; fi
 done
 
 # A copy that a deployment tells to stop: what it leaves of an upload, a deletion, a change of the
@@ -466,21 +507,21 @@ done
 # are in a folder, and the store is there for the connection test of a bucket saved before.
 for server in sqlite postgres mysql mariadb; do
     step "Copies that are told to stop, on $server"
-    if here; then ./tests/waits/stops.sh "$server"; fi
+    if here; then asks "$server" ./tests/waits/stops.sh "$server"; fi
 done
 
 # The files moved from the site's folder to the store and back, by a command that is killed at each of its steps and run
 # again, by two at once, beside uploads and deletions, and to a store that is full, refuses or gives back something else.
 for server in postgres mysql mariadb; do
     step "Files that are moved to another storage, on $server"
-    if here; then ./tests/waits/moves.sh "$server"; fi
+    if here; then asks "$server" ./tests/waits/moves.sh "$server"; fi
 done
 
 # The largest deletions there are, against the site as cargo builds it for development, where a
 # long chain of calls takes the most stack: with the stack a thread usually has, and with three quarters.
 for server in sqlite postgres mysql mariadb; do
     step "How deep a deletion goes, on $server"
-    if here; then ./tests/waits/depth.sh "$server"; fi
+    if here; then asks "$server" ./tests/waits/depth.sh "$server"; fi
 done
 
 browsers() {
@@ -549,7 +590,7 @@ two_copies() {
     export COMPOSE_IGNORE_ORPHANS=1
 
     step "The stack: the tables, the roles, the accounts, two web copies, a worker, the load balancer"
-    compose up -d --no-build migrate install seed web worker proxy
+    asks postgres compose up -d --no-build migrate install seed web worker proxy
     tries=0
     until curl -s -o /dev/null -f "http://127.0.0.1:$PORT/up"; do
         tries=$((tries + 1))
@@ -562,12 +603,14 @@ two_copies() {
     done
 
     step "Two copies and a worker as one"
-    status=0
-    python3 tests/stack/stack.py || status=$?
-    if [ "$status" -ne 0 ]; then
-        compose logs --tail 60 web worker >&2 || true
-        exit "$status"
-    fi
+    asks postgres two_copies_as_one
+}
+# The logs of the stack's own are said before anything is said of the servers.
+two_copies_as_one() {
+    python3 tests/stack/stack.py && return
+    failed=$?
+    compose logs --tail 60 web worker >&2 || true
+    return "$failed"
 }
 two_copies
 

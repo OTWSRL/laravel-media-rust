@@ -7,6 +7,7 @@
 # the parts ran together has to be what the whole ran, and none of the tests may be in two of them. Each part
 # has to ask for the servers that its job in .github/workflows/ci.yml starts, for every one of them and for no other. Then a
 # step is left without a part, and another is added that says none: both have to stop the script before it has run anything.
+# And a server ends while it is asked, by each program that asks one: that has to be the reason the script gives.
 set -eu
 unset CDPATH E2E_DATABASE E2E_DATABASE_URL
 cd "$(dirname "$0")/.."
@@ -19,10 +20,22 @@ cp tests/databases.yml tests/lock.sh "$work/tests/"
 WORK=$work
 export WORK
 
-# Writes down its name, what it was given and which databases it was told, and does nothing.
+# Writes down its name, what it was given and which databases it was told, and does nothing. If what it wrote down fits
+# $ASKS, its answer is $SAYS, and the server $ENDS ends: at once, or a moment after an answer that isn't 0.
 cat >"$work/bin/stand-in" <<'STANDIN'
 #!/bin/sh
-printf '%s %s | %s %s %s\n' "$(basename "$0")" "$*" "${MEDIA_TEST_DATABASE_URL:-}" "${MEDIA_TEST_MB3_DATABASE_URL:-}" "${MEDIA_TEST_STORE_REQUIRED:-}" >>"$WORK/ran"
+line="$(basename "$0") $* | ${MEDIA_TEST_DATABASE_URL:-} ${MEDIA_TEST_MB3_DATABASE_URL:-} ${MEDIA_TEST_STORE_REQUIRED:-}"
+printf '%s\n' "$line" >>"$WORK/ran"
+if [ -n "${ASKS:-}" ] && printf '%s\n' "$line" | grep -qE "$ASKS"; then
+    [ "$SAYS" -eq 0 ] && when=ended || when=ending
+    echo "$ENDS" >"$WORK/$when"
+    exit "$SAYS"
+fi
+STANDIN
+# That moment is over when somebody has waited for it, and nobody here has to.
+cat >"$work/bin/sleep" <<'STANDIN'
+#!/bin/sh
+[ ! -f "$WORK/ending" ] || mv "$WORK/ending" "$WORK/ended"
 STANDIN
 # The start script refuses what the script checks that it refuses.
 cat >"$work/e2e/serve.sh" <<'STANDIN'
@@ -43,8 +56,13 @@ for word in "$@"; do
     echo "$server" >>"$WORK/asked"
     case " $UP " in *" $server "*) ;; *) exit 1 ;; esac
 done
+case "$*" in
+    *ExitCode*) echo "the last words of $server"; exit ;;
+esac
 case "$1" in
-    inspect) echo "running healthy" ;;
+    compose) exec "$WORK/bin/compose" "$@" ;;
+    inspect) if [ "$(cat "$WORK/ended" 2>/dev/null)" = "$server" ]; then echo exited; else echo "running healthy"; fi ;;
+    logs) echo "the last words of $server" ;;
     network) echo 172.31.96.0/24 ;;
     port) sed -n "/^  $server:\$/,/healthcheck:/s/.*\"\(127.0.0.1:[0-9]*\):$3\".*/\1/p" tests/databases.yml ;;
 esac
@@ -54,7 +72,7 @@ cat >"$work/bin/git" <<'STANDIN'
 case "$*" in "rev-parse --short HEAD") echo abc1234 ;; esac
 STANDIN
 chmod +x "$work/bin/"* "$work/e2e/serve.sh"
-for tool in cargo curl npm npx python3; do ln -s stand-in "$work/bin/$tool"; done
+for tool in cargo compose curl npm npx python3; do ln -s stand-in "$work/bin/$tool"; done
 for file in built locked oldest-rust parts proxied proxy waits/depth waits/moves waits/places waits/slow waits/stops waits/waits; do
     ln -s "$work/bin/stand-in" "$work/tests/$file.sh"
 done
@@ -62,7 +80,7 @@ done
 # Runs the copy with the options given. What it said is in $work/said, the steps it named in
 # $work/steps, and what it ran in $work/ran.
 run() {
-    rm -f "$work/ran" "$work/asked"
+    rm -f "$work/ran" "$work/asked" "$work/ended" "$work/ending"
     : >"$work/ran"
     : >"$work/asked"
     status=0
@@ -128,6 +146,52 @@ for group in $(printf '%s\n' $parts | sed -n 's/-.*//p' | sort -u); do
     done
 done
 
+# A server that ended is the reason, whatever was said by what asked it, and no reason while it stands. What asks one is
+# known by the server's name or port in what it was given, and tried in the part that runs it. The two copies are on the
+# servers by their own files.
+export ASKS ENDS SAYS
+port_of() { sed -n "/^  $1:\$/,/healthcheck:/s/.*\"127.0.0.1:\([0-9]*\):.*/\1/p" tests/databases.yml; }
+# Runs <part>, in which <server> ends, and holds that it is the reason.
+ends() {
+    ENDS=$2
+    run --part "$1"
+    [ "$status" -eq 1 ] && grep -qx "the last words of $2" "$work/said" &&
+        grep -q "^The server media-tests-$2-1 ended while this step ran, and that is why the step failed\." "$work/said" ||
+        fail "$2 ended while it was asked by what fits \"$ASKS\" and said $SAYS, and that isn't the reason"
+}
+for part in $parts; do
+    UP="$(starts "$part") minio"
+    for server in sqlite $(starts "$part"); do
+        its=" $server |:$(port_of "$server")/"
+        case "$part $server" in
+            "copies-stack postgres") asking='^compose .* up
+^python3 ' ;;
+            "rust sqlite") asking="^cargo test .*\|   1\$
+$(sed -n 's/^\([a-z]*\)\.sh sqlite .*/^\1.sh sqlite /p' "$work/rust.ran")" ;;
+            *" sqlite") continue ;;
+            *) asking=$(grep -E "$its" "$work/$part.ran" | cut -d' ' -f1 | sort -u | sed "s#.*#^&.*($its)#") ;;
+        esac
+        [ -n "$asking" ] || fail "nothing asks $server in the part $part"
+        while IFS= read -r ASKS <&3; do
+            SAYS=7
+            if [ "$server" = sqlite ]; then ends "$part" minio; else ends "$part" "$server"; fi
+            # The scripts are run in one way, which is tried with cargo in all its cases.
+            case "$ASKS" in *.sh*) continue ;; esac
+            # Each asks the store too.
+            SAYS=0
+            ends "$part" minio
+            [ "$server" != sqlite ] || continue
+            ends "$part" "$server"
+            SAYS=7
+            ENDS=
+            run --part "$part"
+            [ "$status" -eq 7 ] && ! grep -q 'ended while' "$work/said" || fail "$server stands, and what fits \"$ASKS\" failed for a reason of its own"
+        done 3<<LIST
+$asking
+LIST
+    done
+done
+ASKS=
 UP=$all
 
 # What is no part is refused, and so is more than one: the others would be left out without a word.

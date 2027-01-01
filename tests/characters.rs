@@ -35,7 +35,10 @@ async fn character_set_of(table: &'static str) -> laravel::Result<String> {
         .scalar()
         .await?;
 
-    Ok(said.unwrap_or_default())
+    let said = said.unwrap_or_default();
+
+    // Older versions of MySQL 8.0 call it so.
+    Ok(if said == "utf8" { "utf8mb3".to_owned() } else { said })
 }
 
 /// Where the databases created `character set utf8mb3` are: `./test-all.sh` makes them on
