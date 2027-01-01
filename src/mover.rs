@@ -297,7 +297,7 @@ fn says_what_is_open(console: &mut Console, at: &AtThisMoment, survey: &Survey, 
                 sizes => format!("{sizes} are there now: whoever has the address of one can open it."),
             };
             console.warn(format!(
-                "`{from}` isn't private, and the smaller sizes of {} go there. {there}",
+                "`{from}` isn't private, and the smaller sizes, if any, of {} go there. {there}",
                 counted(open.files, "private file", "private files")
             ));
             if goes_to_a_private_one {
@@ -313,7 +313,10 @@ fn says_what_is_open(console: &mut Console, at: &AtThisMoment, survey: &Survey, 
                 counted(open.old, "old file of private ones is", "old files of private ones are")
             ));
             if *name != new_files.disk {
-                console.info(format!("To remove them: {moves} --remove-old"));
+                console.info("To remove them, run these, one after the other:");
+                for also in [" --texts --replace", " --remove-old"] {
+                    console.info(format!("  {moves}{also}"));
+                }
             }
         }
         has_to_be_chosen |= !goes_to_a_private_one && (open.files > 0 || (open.old > 0 && *name == new_files.disk));

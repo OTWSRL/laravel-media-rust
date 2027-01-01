@@ -126,9 +126,10 @@ async fn said(app: &Application, command: &str, code: u8) -> String {
     format!("{}{}", ran.output(), ran.error_output())
 }
 
-/// What `media:move` says of the disk `name` when smaller sizes of `files` go there, and `sizes` lie there.
+/// What `media:move` says of the disk `name` when smaller sizes of `files` go there, and `sizes` lie there. A file that
+/// isn't a picture counts too: its record names the disk, and the command moves it.
 fn open_at(name: &str, files: &str, sizes: &str) -> String {
-    format!("`{name}` isn't private, and the smaller sizes of {files} go there. {sizes} there now:")
+    format!("`{name}` isn't private, and the smaller sizes, if any, of {files} go there. {sizes} there now:")
 }
 
 /// What a bucket of the environment's is set up with where nothing is sent to it.
@@ -444,40 +445,62 @@ async fn a_private_file_is_not_taken_along_to_the_open(app: Application) -> lara
 }
 
 /// A private file goes on to another private storage, and its sizes, which were in the open, with it. The old ones are
-/// at a third storage, which the command was told nothing of: they are said, and removed as it is printed.
-#[laravel::test(app = closed)]
-async fn old_sizes_in_the_open_are_said_wherever_their_file_was_moved_to(app: Application) -> laravel::Result<()> {
+/// at a third storage, which the command was told nothing of: they are said, and removed as it is printed, where a text
+/// still shows one of them too.
+#[laravel::test]
+async fn old_sizes_in_the_open_are_said_wherever_their_file_was_moved_to() -> laravel::Result<()> {
     if !stored() {
         return Ok(());
     }
-    let _disk = laravel::storage::fake("public")?;
-    account_as("Ada", "administrator").await?;
-    let ada = enter(&app, "Ada").await;
-    let photo = with_its_sizes_in_the_open(&app, &ada, "a photo.png", true).await?;
-    let in_folder = folder();
-    let second = format!("media-storage-{}", closed_added(&app, &ada, &in_folder).await);
-    let remove = format!("media:move --from public --to {second} --remove-old");
+    let letters = Letters::default();
+    let theirs = letters.clone();
+    let app = in_a_closed_bucket(with_a_queue())
+        .with_services(move |app| {
+            app.admin().texts(theirs.clone());
+        })
+        .create();
+    app.scope(async || {
+        let _disk = laravel::storage::fake("public")?;
+        account_as("Ada", "administrator").await?;
+        let ada = enter(&app, "Ada").await;
+        let photo = with_its_sizes_in_the_open(&app, &ada, "a photo.png", true).await?;
+        let in_folder = folder();
+        let list = page(&app, &ada, "/admin/media").await;
+        let medium = list["rows"][0]["file"]["sizes"][1]["url"].as_str().unwrap().to_owned();
+        assert!(medium.starts_with("/storage/"), "{medium}");
+        letters.are(&[&medium]);
+        let second = format!("media-storage-{}", closed_added(&app, &ada, &in_folder).await);
+        let replace = format!("media:move --from public --to {second} --texts --replace");
+        let remove = format!("media:move --from public --to {second} --remove-old");
 
-    for arguments in ["", " --remove-old"] {
-        let ran = said(&app, &format!("media:move --from s3 --to {second}{arguments}"), 0).await;
+        for arguments in ["", " --remove-old"] {
+            let ran = said(&app, &format!("media:move --from s3 --to {second}{arguments}"), 0).await;
 
-        assert!(
-            ran.contains("`public` isn't private, and 3 old files of private ones are there:"),
-            "{arguments}: {ran}"
-        );
-        assert!(ran.contains(&remove), "{arguments}: {ran}");
+            assert!(
+                ran.contains("`public` isn't private, and 3 old files of private ones are there:"),
+                "{arguments}: {ran}"
+            );
+            let (first, then) = (ran.find(&replace), ran.find(&remove));
+            assert!(first.is_some() && first < then, "{arguments}: {ran}");
+            assert_eq!(stored_files().await.len(), 3);
+        }
+        assert_eq!(lies_at(photo).await, both_at(&second));
+        assert_eq!(in_the_bucket(CLOSED, &in_folder).await.len(), 4);
+
+        // By itself the second keeps the files: a text still shows one of them.
+        said(&app, &remove, 1).await;
         assert_eq!(stored_files().await.len(), 3);
-    }
-    assert_eq!(lies_at(photo).await, both_at(&second));
-    assert_eq!(in_the_bucket(CLOSED, &in_folder).await.len(), 4);
+        said(&app, &replace, 0).await;
+        assert!(letters.now()[0].starts_with("/media/file-"), "{:?}", letters.now());
+        let removed = said(&app, &remove, 0).await;
 
-    let removed = said(&app, &remove, 0).await;
+        assert!(removed.contains("3 old files removed at `public`"), "{removed}");
+        assert!(!removed.contains("isn't private"), "{removed}");
+        assert_eq!(stored_files().await, Vec::<String>::new());
 
-    assert!(removed.contains("3 old files removed at `public`"), "{removed}");
-    assert!(!removed.contains("isn't private"), "{removed}");
-    assert_eq!(stored_files().await, Vec::<String>::new());
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 /// The command removes the old files at the storage it was told, of every file that lies elsewhere by now. Those that a
