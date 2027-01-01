@@ -1,6 +1,6 @@
 [package]
 name = "otwdesign-laravel-media"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 description = "The media library for OTW Admin, the WordPress-style admin panel for Laravel Rust"
@@ -41,7 +41,7 @@ futures-util = { version = "0.3", default-features = false }
 laravel = { package = "laravel-rust", version = "0.7", default-features = false, features = ["database"] }
 # The admin this package adds its screens to. Here it is its repository, cloned beside this one;
 # a published crate asks for the version, which cargo puts in the path's place.
-otwdesign-laravel-admin = { version = "0.3.0", path = "../laravel-admin-rust" }
+otwdesign-laravel-admin = { version = "0.4.0", path = "../laravel-admin-rust" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Says whether a file that was copied to another storage is the one that was read (`media:move`). The version the

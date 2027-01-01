@@ -24,8 +24,8 @@ bucket:
 ```toml
 [dependencies]
 laravel-rust = { version = "0.7", default-features = false, features = ["inertia", "minijinja", "s3"] }
-otwdesign-laravel-admin = "0.3"
-otwdesign-laravel-media = "0.2"
+otwdesign-laravel-admin = "0.4"
+otwdesign-laravel-media = "0.3"
 spatie-laravel-medialibrary = "=0.1.15"
 ```
 
@@ -106,6 +106,8 @@ application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and
 
 ## Upgrading from 0.2
 
+- **It needs the admin's 0.4.** Change the lines of all the admin's packages in your `Cargo.toml` at once: each is made for one
+  version of the admin.
 - **The files of the library can be moved to another storage now**, with `media:move`: "Moving the files to another storage". A
   storage that took files can be removed on the Media Settings screen once they were moved away.
 - **Run it only when every copy of the site and every worker is on the new version.** An older one that deletes a file which
