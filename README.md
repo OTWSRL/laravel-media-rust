@@ -960,6 +960,11 @@ network; the folder is added to it), the access key ID and the secret access key
   bucket, or its folder, or a public address in front of it serves it to everyone. A bucket that nobody may read
   without a key can't be a place in this version, and the third step says so: the library writes plain addresses
   into pages. Addresses signed for a private bucket are the next version's ("Not in this version").
+- **The key needs five rights**, here with Amazon's names and for a bucket called `my-files`, and so does the key of a bucket
+  that the environment names: `s3:PutObject`, `s3:GetObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` for
+  `arn:aws:s3:::my-files/*`, and `s3:ListBucket` for `arn:aws:s3:::my-files`. Without the last one uploads work all the same,
+  but a service then answers "not allowed" and not "not there" for a file that is missing, and a storage whose files were moved
+  away can't be removed: nobody can see that it is empty ("Moving the files to another storage").
 - **The keys are kept encrypted with the application's key** (`APP_KEY`), by the framework's own encryption, bound
   to the bucket they were saved for. The secret is never sent to a browser again: the form shows that a key is
   saved, by the last four characters of its ID, and leaving both boxes empty keeps it. The secret is in no line of
@@ -1154,7 +1159,8 @@ place and compared with what was copied. A file that isn't whole there keeps its
 all at the new storage, which a storage service may charge for. If the old storage turns out to be the new one under another name, nothing is
 copied and nothing is removed. Wait for what may still show the old addresses first: a page cache, a content delivery
 network, feeds, and pages that are open in a browser. A storage that was added on the Media Settings screen and holds nothing any
-more can then be removed there.
+more can then be removed there. The command lists its bucket to find that out. Where its key may not do that, the old files are
+gone, and the command names the right that is missing (`s3:ListBucket`) and ends with `1`: allow the key that, and run it again.
 
 **Old addresses in posts.** A post holds the address of a picture as it was when it was put in. `--texts` lists the posts, pages and other
 texts that hold old addresses, and changes nothing. With `--replace` it writes the new addresses; make a backup of the

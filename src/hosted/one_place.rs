@@ -10,8 +10,10 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use laravel::config::filesystems::{DiskConfig, S3Disk};
+use laravel::db;
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
+use laravel::time::SignedDuration;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
@@ -20,7 +22,7 @@ use super::common::{Account, account_as, bare, driver, enter, files, host_on, me
 use crate::claim::Run;
 use crate::copying::{NotCopied, Why};
 use crate::moving::{self, Between, OnePlace, Stays, Stops};
-use crate::place::{AtThisMoment, NewFilesGo};
+use crate::place::{AtThisMoment, Bucket, Keys, NewFilesGo};
 use crate::removing;
 
 /// May do everything but list.
@@ -101,6 +103,20 @@ fn answers(mut stream: TcpStream, held: &Files) -> Option<()> {
         "DELETE" if may("DELETE") => {
             files.remove(&path);
             ("204 No Content", Vec::new())
+        }
+        "GET" if target.contains("list-type=2") && head.contains(&format!("Credential={ALSO_LISTS}/")) => {
+            let found: String = files
+                .keys()
+                .filter_map(|path| path.strip_prefix("/files/"))
+                .filter(|path| target.contains(&format!("prefix={}", path.split('/').next().unwrap_or_default())))
+                .map(|path| format!("<Contents><Key>{path}</Key><Size>1</Size></Contents>"))
+                .collect();
+            let listed = format!(
+                "<?xml version=\"1.0\"?><ListBucketResult><Name>files</Name><IsTruncated>false</IsTruncated>{found}\
+                 </ListBucketResult>"
+            );
+
+            ("200 OK", listed.into_bytes())
         }
         "GET" | "HEAD" if head.contains(&format!("Credential={ALSO_LISTS}/")) => (
             "404 Not Found",
@@ -190,10 +206,13 @@ async fn two_names_of_one_bucket_are_found_out_with_whatever_the_old_key_may_do(
 
 static HOLDS: OnceLock<BTreeMap<&'static str, (u16, Files)>> = OnceLock::new();
 
+/// The service of the test in which a storage was saved there, and of no other.
+const SAVED: &str = "HASASAVEDSTORAGE";
+
 /// One service for each of the keys that the tests below use.
 fn of(key: &str) -> &'static (u16, Files) {
     &HOLDS.get_or_init(|| {
-        [ALL, ALSO_LISTS, NOT_READ, ONLY_WRITE, ALTERS, CUTS]
+        [ALL, ALSO_LISTS, NOT_READ, ONLY_WRITE, ALTERS, CUTS, SAVED]
             .map(|key| (key, service()))
             .into()
     })[key]
@@ -248,6 +267,113 @@ async fn the_only_file_stays(app: &Application, key: &str, expected: removing::E
 
     assert_eq!(ended, expected, "{key}");
     assert_eq!(*of(key).1.lock().unwrap(), kept, "{key}: the only file was removed");
+
+    Ok(())
+}
+
+/// The host whose operator named the service as one of their own, so that a storage of the Media Settings screen may be
+/// there.
+fn with_a_storage_whose_key_may_not_list() -> Application {
+    with_two_storages(bare())
+        .with_env("MEDIA_STORAGE_TRUSTED", format!("http://127.0.0.1:{}", of(SAVED).0))
+        .create()
+}
+
+/// A bucket of the service, as a form of the Media Settings screen describes it.
+fn described() -> Bucket {
+    Bucket {
+        service: "other".to_owned(),
+        bucket: "files".to_owned(),
+        region: "us-east-1".to_owned(),
+        endpoint: format!("http://127.0.0.1:{}", of(SAVED).0),
+        path_style: true,
+        folder: "saved".to_owned(),
+        public_url: String::new(),
+    }
+}
+
+/// A storage of the screen there, which was used until two hours ago and is asked with a key that may not list.
+async fn saved() -> laravel::Result<i64> {
+    let bucket = described();
+    let what = bucket.what();
+    let keys = Keys::of(ALL, "a-secret", &bucket).sealed()?;
+    let long_ago = laravel::now().timestamp() - SignedDuration::from_hours(2);
+    db::table("media_storage")
+        .insert(db::values! {
+            kind: "bucket",
+            service: bucket.service,
+            bucket: bucket.bucket,
+            region: bucket.region,
+            endpoint: bucket.endpoint.clone(),
+            path_style: bucket.path_style,
+            folder: bucket.folder,
+            public_url: bucket.public_url,
+            served_from: format!("{}/files/saved/", bucket.endpoint),
+            keys: keys,
+            used: true,
+            what: what.clone(),
+            created_at: long_ago,
+            updated_at: long_ago,
+        })
+        .await?;
+    let id: Option<i64> = db::table("media_storage")
+        .filter(db::col("what").eq(what))
+        .value("id")
+        .await?;
+
+    Ok(id.expect("the storage"))
+}
+
+/// Everything was moved away from a storage whose key may not list its bucket. The old files go, and whether anything
+/// else lies there nobody can tell: the command names the right that is missing and doesn't end as if all were done,
+/// and the storage stays. Once its key may list, the same command sets it free.
+#[laravel::test(app = with_a_storage_whose_key_may_not_list)]
+async fn a_storage_that_can_not_be_listed_is_not_said_to_be_empty(app: Application) -> laravel::Result<()> {
+    if driver() == "sqlite" {
+        eprintln!("No bucket on SQLite: this test runs on PostgreSQL, MySQL and MariaDB.");
+        return Ok(());
+    }
+    let _folders = folders()?;
+    new_files_go_to_public(true).await?;
+    account_as("Ada", "administrator").await?;
+    let ada = enter(&app, "Ada").await;
+    let paper = uploaded(&app, &ada, "a paper.pdf", &files::pdf()).await;
+    let from = format!("media-storage-{}", saved().await?);
+    let mut media = media_of(paper).await.expect("the record");
+    laravel::storage::disk("public")?.delete(&media.original_path).await?;
+    let holds = of(SAVED).1.clone();
+    let lies_at = format!("/files/saved/{}", media.original_path.replace(' ', "%20"));
+    holds.lock().unwrap().insert(lies_at, files::pdf());
+    media.disk.clone_from(&from);
+    media.conversions_disk.clone_from(&from);
+    assert!(crate::records::write(&mut media).await?);
+    app.command(&format!("media:move --from {from} --to public"))
+        .await
+        .assert_exit_code(0);
+    let remove = format!("media:move --from {from} --to public --remove-old");
+
+    for removed in ["1 old file removed", "0 old files removed"] {
+        app.command(&remove)
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains(removed)
+            .assert_error_output_contains(&format!(
+                "`{from}` refused to say what else lies there: its key needs the right to list the bucket, \
+                 `s3:ListBucket`. Until then the storage can't be removed on the Media Settings screen. Allow the key \
+                 that, and run this again."
+            ));
+        assert!(holds.lock().unwrap().is_empty(), "the old file is gone");
+    }
+    // The key is given the right.
+    let keys = Keys::of(ALSO_LISTS, "a-secret", &described()).sealed()?;
+    db::table("media_storage")
+        .filter(db::col("kind").eq("bucket"))
+        .update(db::values! { keys: keys })
+        .await?;
+    app.command(&remove)
+        .await
+        .assert_exit_code(0)
+        .assert_error_output_contains("the storage can be removed on the Media Settings screen now");
 
     Ok(())
 }

@@ -547,9 +547,10 @@ pub(crate) async fn keep_the_old_files(
     };
     if counted.addresses > 0 {
         console.error(format!(
-            "{} still hold {} of files at `{from}`, and would show nothing once those are removed. Nothing was removed. To \
+            "{} still {} {} of files at `{from}`, and would show nothing once those are removed. Nothing was removed. To \
              see them: media:move --from {from} --to {to} --texts",
             texts(counted.texts),
+            if counted.texts == 1 { "holds" } else { "hold" },
             addresses(counted.addresses)
         ));
     } else if counted.failed > 0 {

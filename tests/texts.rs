@@ -114,6 +114,17 @@ async fn texts_are_listed_then_changed_and_only_then_the_old_files_go() -> larav
             .assert_error_output_contains("2 texts still hold 5 addresses of files at `public`")
             .assert_error_output_contains(TEXTS)
             .assert_error_output_contains("--ignore-texts");
+        for (alone, holds) in [
+            (&own, "1 text still holds 4 addresses"),
+            (a, "1 text still holds 1 address"),
+        ] {
+            letters.are(&[alone]);
+            app.command(REMOVE)
+                .await
+                .assert_exit_code(1)
+                .assert_error_output_contains(&format!("{holds} of files at `public`, and would show nothing"));
+        }
+        letters.are(&all);
         assert_eq!(at("public").await, there);
 
         app.command(REPLACE)

@@ -19,7 +19,7 @@ use spatie_medialibrary::{Media, MediaLibrary, MediaRecord, ModelKey};
 use tokio::time::Instant;
 
 use crate::claim::Run;
-use crate::copying::{self, NotCopied};
+use crate::copying::{self, NotCopied, Why};
 use crate::elsewhere::{Elsewhere, named};
 use crate::intake;
 use crate::item::Item;
@@ -791,19 +791,18 @@ impl RemovesOld {
             ));
         }
         let left = self.not_moved + self.by_others + (self.kept.len() + self.unread.len()) as u64;
-        if left == 0 {
-            self.frees(console).await?;
-        }
+        let is_done = left == 0 && self.frees(console).await?;
 
-        Ok(u8::from(left > 0))
+        Ok(u8::from(!is_done))
     }
 
     /// Has the screen remove the old storage when whoever runs it says so, where it was added there and holds
-    /// nothing any more: no record names it, the application's own models' included, and its folder is empty.
-    async fn frees(&self, console: &mut Console) -> laravel::Result<()> {
+    /// nothing any more: no record names it, the application's own models' included, and its folder is empty. Answers
+    /// whether that could be found out.
+    async fn frees(&self, console: &mut Console) -> laravel::Result<bool> {
         let from = printable(&self.between.from);
         let Some(id) = place::place_of(&self.between.from) else {
-            return Ok(());
+            return Ok(true);
         };
         let on = survey().await?.of(&self.between.from);
         let named = on.files + on.sizes + on.old + on.others;
@@ -813,15 +812,15 @@ impl RemovesOld {
                 counted(named, "file is still named", "files are still named")
             ));
 
-            return Ok(());
+            return Ok(true);
         }
         let at = AtThisMoment::read().await?;
         let found = match at.disk(&self.between.from, &mut Built::default()).await? {
             Ok(found) => copying::some_files(&found, 5).await,
             Err(why) => {
-                console.warn(stops_with(&Stops::NoDisk(self.between.from.clone(), why)));
+                console.error(stops_with(&Stops::NoDisk(self.between.from.clone(), why)));
 
-                return Ok(());
+                return Ok(false);
             }
         };
         match found {
@@ -835,12 +834,25 @@ impl RemovesOld {
                     some.join(", ")
                 ));
 
-                return Ok(());
+                return Ok(true);
+            }
+            Err(Why::Refused) => {
+                console.error(format!(
+                    "`{from}` refused to say what else lies there: its key needs the right to list the bucket, \
+                     `s3:ListBucket`. Until then the storage can't be removed on the Media Settings screen. Allow the key \
+                     that, and run this again."
+                ));
+
+                return Ok(false);
             }
             Err(why) => {
-                console.warn(stops_with(&Stops::Fails(self.between.from.clone(), why)));
+                console.error(format!(
+                    "{} Whether anything else lies there isn't known, and the storage can't be removed on the Media \
+                     Settings screen until it is. Run this again.",
+                    stops_with(&Stops::Fails(self.between.from.clone(), why))
+                ));
 
-                return Ok(());
+                return Ok(false);
             }
         }
         console.info(match settings::frees(id).await? {
@@ -855,7 +867,7 @@ impl RemovesOld {
             settings::Freed::NoSuch => format!("There is no storage `{from}` any more."),
         });
 
-        Ok(())
+        Ok(true)
     }
 }
 
