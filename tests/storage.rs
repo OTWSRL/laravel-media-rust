@@ -2907,7 +2907,16 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
         for title in ["on-the-disk", "fine", "no-keys"] {
             assert!(address(&list, title).is_some(), "{path}: {title} has no address");
         }
-        for title in ["gone", "unknown", "unread", "no-disk"] {
+        let (gone, not_now) = (
+            "(its storage is no longer among the library's storages, and the file can't be reached)",
+            "(its storage can't be used at the moment, and the file can't be reached)",
+        );
+        for (title, why) in [
+            ("gone", gone),
+            ("unknown", gone),
+            ("unread", not_now),
+            ("no-disk", not_now),
+        ] {
             assert_eq!(address(&list, title), None, "{path}: {title}");
             let row = list["rows"]
                 .as_array()
@@ -2916,10 +2925,7 @@ async fn a_file_whose_place_is_gone_unknown_or_unreadable_takes_the_library_from
                 .find(|row| row["cells"]["title"] == title)
                 .expect("the row");
             assert!(
-                row["cells"]["name"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .contains("the file can't be reached"),
+                row["cells"]["name"].as_str().unwrap_or_default().ends_with(why),
                 "{path}: {row}"
             );
         }

@@ -6,6 +6,7 @@ mod common;
 
 use common::files;
 use common::log::{keep_the_log, logged_here};
+use common::queries::Queries;
 use common::store::*;
 use common::*;
 use laravel::db;
@@ -108,6 +109,57 @@ async fn locked_row(app: &Application, ada: &TestResponse, storage: i64) -> Valu
         .clone()
 }
 
+/// What the Media Settings screen says of new files beside what the environment names.
+async fn new_files_of_the_environment(app: &Application, ada: &TestResponse) -> String {
+    let list = page(app, ada, "/admin/media-settings").await;
+    let rows = list["rows"].as_array().expect("rows");
+    let row = rows.iter().find(|row| row["id"] == "environment").expect("its row");
+
+    row["cells"]["new"].as_str().expect("a text").to_owned()
+}
+
+/// What the library's list shows as the name of the item `id`, and its own screen as the file's address.
+async fn said_of_the_file(app: &Application, session: &TestResponse, id: i64) -> (String, String) {
+    let list = page(app, session, "/admin/media?mode=list").await;
+    let key = id.to_string();
+    let rows = list["rows"].as_array().expect("rows");
+    let row = rows
+        .iter()
+        .find(|row| row["id"] == key.as_str())
+        .unwrap_or_else(|| panic!("it is not listed: {list}"));
+    let screen = page(app, session, &format!("/admin/media/{id}/edit")).await;
+    let text = |value: &Value| value.as_str().expect("a text").to_owned();
+
+    (text(&row["cells"]["name"]), text(&screen["values"]["file_url"]))
+}
+
+/// What both say of `name` where its storage is there and can't be used, and where it is gone.
+fn without_its_file(name: &str, why: &str) -> (String, String) {
+    let why = format!("{why}, and the file can't be reached");
+
+    (format!("{name} ({why})"), format!("None: {why}."))
+}
+
+const NOT_AT_THE_MOMENT: &str = "its storage can't be used at the moment";
+const IS_GONE: &str = "its storage is no longer among the library's storages";
+
+/// `media:move` in each of its ways ends with `why` and says nothing else.
+async fn nothing_is_moved_because(app: &Application, storage: i64, why: &str) {
+    let named = format!("media-storage-{storage}");
+    for command in [
+        "media:move".to_owned(),
+        format!("media:move --from public --to {named}"),
+        format!("media:move --from {named} --to public"),
+        format!("media:move --from public --to {named} --texts --replace"),
+        format!("media:move --from {named} --to public --remove-old --ignore-texts"),
+    ] {
+        let ran = app.command(&command).await;
+        ran.assert_exit_code(1);
+        assert_eq!(ran.error_output().trim(), why, "{command}: {}", ran.output());
+        assert_eq!(ran.output().trim(), "", "{command}");
+    }
+}
+
 /// The address the library shows the picture `title` with, if any.
 async fn shown_at(app: &Application, session: &TestResponse, title: &str) -> Option<String> {
     let list = page(app, session, "/admin/media").await;
@@ -175,6 +227,7 @@ async fn a_table_from_before_is_said_as_what_it_is_until_migrate_has_run() -> la
         }
 
         // The screen, and every change that can be asked for on it or on a page that was open before.
+        assert_eq!(new_files_of_the_environment(&app, &ada).await, "—");
         assert_eq!(
             row["cells"]["place"],
             "A storage that can't be read until the command migrate has run: the table of storages is from an older \
@@ -223,21 +276,16 @@ async fn a_table_from_before_is_said_as_what_it_is_until_migrate_has_run() -> la
         assert_eq!((rows("media_items").await, everywhere(&in_folder).await), (1, files_before));
         if driver() != "sqlite" {
             assert_eq!(shown_at(&app, &eve, "before").await, None);
+            for who in [&ada, &eve] {
+                assert_eq!(
+                    said_of_the_file(&app, who, picture).await,
+                    without_its_file("before.png", NOT_AT_THE_MOMENT)
+                );
+            }
         }
 
         // The command that moves files says that, whatever is asked of it, and not where new files would go without the row.
-        let named = format!("media-storage-{storage}");
-        for command in [
-            "media:move".to_owned(),
-            format!("media:move --from public --to {named}"),
-            format!("media:move --from public --to {named} --texts --replace"),
-            format!("media:move --from {named} --to public --remove-old --ignore-texts"),
-        ] {
-            let ran = app.command(&command).await;
-            ran.assert_exit_code(1);
-            assert_eq!(ran.error_output().trim(), why, "{command}: {}", ran.output());
-            assert_eq!(ran.output().trim(), "", "{command}");
-        }
+        nothing_is_moved_because(&app, storage, why).await;
         // So is whoever has Spatie's library make a size anew.
         if driver() != "sqlite" {
             let record = media_of(picture).await.expect("the record").id;
@@ -258,6 +306,10 @@ async fn a_table_from_before_is_said_as_what_it_is_until_migrate_has_run() -> la
         let list = page(&app, &ada, "/admin/media-settings").await.to_string();
         assert!(!list.contains("unreadable") && !list.contains(CAUSE), "{list}");
         assert_eq!(shown_at(&app, &eve, "before").await, address);
+        assert_eq!(said_of_the_file(&app, &eve, picture).await.0, "before.png");
+        // A bucket that was chosen takes them again, or what the environment names.
+        let new_files = if driver() == "sqlite" { "Stored here" } else { "—" };
+        assert_eq!(new_files_of_the_environment(&app, &ada).await, new_files);
         uploaded(&app, &eve, "after.png", &files::png(20, 16)).await;
         assert!(everywhere(&in_folder).await > files_before);
         bulk(&app, &ada, "delete", &[picture]).await.assert_redirect();
@@ -294,6 +346,13 @@ async fn a_row_that_cant_be_read_is_told_apart_from_a_table_from_before(app: App
         "A row of the table of storages that can't be read. Whoever runs the site has to put it right in the database: \
          until then no file is stored anywhere."
     );
+    assert_eq!(new_files_of_the_environment(&app, &ada).await, "—");
+    nothing_is_moved_because(
+        &app,
+        storage,
+        "The table of storages holds a row that can't be read. Whoever runs the site has to put it right in the database.",
+    )
+    .await;
     assert_eq!(
         refusal(&refused),
         "The file was not stored. The table of storages holds a row that can't be read. Whoever runs the site has to put \
@@ -318,6 +377,58 @@ async fn a_row_that_cant_be_read_is_told_apart_from_a_table_from_before(app: App
             "{line}"
         );
     }
+
+    Ok(())
+}
+
+/// A file is shown without its address while its storage can't be used, and where its storage is gone. The library says
+/// which of the two it is, to everybody alike, and asks the database nothing more for it.
+#[laravel::test(app = create)]
+async fn a_file_whose_storage_cant_be_read_is_not_said_to_be_in_one_that_is_gone(
+    app: Application,
+) -> laravel::Result<()> {
+    let _disk = laravel::storage::fake("public")?;
+    account_as("Ada", "administrator").await?;
+    account_as("Eve", "editor").await?;
+    let (ada, eve) = (enter(&app, "Ada").await, enter(&app, "Eve").await);
+    let picture = uploaded(&app, &ada, "there.png", &files::png(20, 16)).await;
+    let storage = planted("files", &folder(), "https://storage.example.com/files/", None).await?;
+    let place = db::table("media_storage").filter(db::col("id").eq(storage));
+    kept_on(picture, &format!("media-storage-{storage}")).await?;
+    let asked = Queries::listen();
+    let asks = async |path: &str| {
+        asked.take();
+        page(&app, &eve, path).await;
+
+        asked.take()
+    };
+    let pages = [
+        "/admin/media?mode=list".to_owned(),
+        format!("/admin/media/{picture}/edit"),
+    ];
+    assert_eq!(said_of_the_file(&app, &eve, picture).await.0, "there.png");
+    let shown = (asks(&pages[0]).await, asks(&pages[1]).await);
+
+    place
+        .clone()
+        .update(db::values! { updated_at: None::<laravel::time::Timestamp> })
+        .await?;
+    for who in [&ada, &eve] {
+        assert_eq!(
+            said_of_the_file(&app, who, picture).await,
+            without_its_file("there.png", NOT_AT_THE_MOMENT)
+        );
+    }
+    assert_eq!((asks(&pages[0]).await, asks(&pages[1]).await), shown);
+
+    place.delete().await?;
+    for who in [&ada, &eve] {
+        assert_eq!(
+            said_of_the_file(&app, who, picture).await,
+            without_its_file("there.png", IS_GONE)
+        );
+    }
+    assert_eq!((asks(&pages[0]).await, asks(&pages[1]).await), shown);
 
     Ok(())
 }

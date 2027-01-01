@@ -467,6 +467,12 @@ async fn a_private_file_whose_storages_keys_cant_be_read_says_not_now(app: Appli
     let list = page(&app, &session, "/admin/media").await;
     assert_eq!(list["rows"][0]["cells"]["title"], "photo", "{}", list["rows"]);
     assert_eq!(list["rows"][0]["file"], Value::Null, "{}", list["rows"]);
+    // The storage is there, and its keys are all that is missing.
+    let name = list["rows"][0]["cells"]["name"].as_str().unwrap_or_default();
+    assert!(
+        name.ends_with("(its storage can't be used at the moment, and the file can't be reached)"),
+        "{name}"
+    );
     let answer = app.get(address.as_str()).await;
     assert_eq!(answer.status().as_u16(), 503);
     assert_eq!(answer.header("cache-control"), Some("no-store"));

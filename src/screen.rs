@@ -242,17 +242,36 @@ async fn files_of(ids: &[i64]) -> laravel::Result<Vec<(Listed, Option<Attachment
     Ok(files)
 }
 
-/// What a list says beside the name of a file whose place is no longer among the library's.
-const CANT_BE_REACHED: &str = "its storage is no longer among the library's storages, and the file can't be reached";
+/// What is said of a file whose place is no longer among the library's.
+const ITS_STORAGE_IS_GONE: &str =
+    "its storage is no longer among the library's storages, and the file can't be reached";
+
+/// The same where the place is there, and its files have no address until somebody puts it right. What is the matter with
+/// it isn't said: everybody in the library reads this.
+const ITS_STORAGE_CANT_BE_USED: &str = "its storage can't be used at the moment, and the file can't be reached";
+
+/// What is said of the file of `media` that is shown as `file`, where that is nothing because it can't be reached. Nothing
+/// is asked of the database: the places were read for the file's address.
+async fn unreachable(media: Option<&Media>, file: Option<&Attachment>) -> laravel::Result<Option<&'static str>> {
+    let (Some(media), None) = (media, file) else {
+        return Ok(None);
+    };
+    let is_gone = place::any_is_gone([&media.disk, &media.conversions_disk]).await?;
+
+    Ok(Some(if is_gone {
+        ITS_STORAGE_IS_GONE
+    } else {
+        ITS_STORAGE_CANT_BE_USED
+    }))
+}
 
 /// A row of the list, for a person with `rights`. `file` is what the row is shown as, or
-/// nothing for a file that can't be reached: such a row is drawn with its title and its name,
-/// and can be deleted as any other.
-fn row(listed: &Listed, file: Option<Attachment>, unreachable: bool, rights: &Rights) -> Row {
-    let name = if unreachable {
-        format!("{} ({CANT_BE_REACHED})", listed.file_name)
-    } else {
-        listed.file_name.clone()
+/// nothing for a file that can't be reached: such a row is drawn with its title, its name and what
+/// `unreachable` says, and can be ticked as any other.
+fn row(listed: &Listed, file: Option<Attachment>, unreachable: Option<&str>, rights: &Rights) -> Row {
+    let name = match unreachable {
+        Some(why) => format!("{} ({why})", listed.file_name),
+        None => listed.file_name.clone(),
     };
     let row = Row::new(listed.id).cell(TITLE, &listed.title).cell("name", name);
     let row = match file {
@@ -279,9 +298,8 @@ fn row(listed: &Listed, file: Option<Attachment>, unreachable: bool, rights: &Ri
 struct Opened {
     item: Item,
     file: Option<Attachment>,
-    /// Whether the file lies in a place that is no longer among the library's: it is then shown
-    /// with no address, since none can be written for it.
-    unreachable: bool,
+    /// What is said in place of the file's address, where none can be written for it.
+    unreachable: Option<&'static str>,
     /// The key of the row Spatie's library keeps for the file, when it keeps one.
     media: Option<i64>,
 }
@@ -298,7 +316,7 @@ async fn opened(id: i64) -> laravel::Result<Option<Arc<Opened>>> {
         Some(media) => shown::attachment_if_reachable(&library, &Facts::of(&item), media).await?,
         None => None,
     };
-    let unreachable = media.is_some() && file.is_none();
+    let unreachable = unreachable(media, file.as_ref()).await?;
     let media = media.map(|media| media.id);
 
     Ok(Some(Arc::new(Opened {
@@ -915,7 +933,7 @@ impl<U: AdminUser> Resource for Library<U> {
                 Some(media) => shown::attachment_if_reachable(&library, &listed.facts(), media).await?,
                 None => None,
             };
-            let unreachable = stored.is_some() && file.is_none();
+            let unreachable = unreachable(stored, file.as_ref()).await?;
             let mut shown = row(listed, file, unreachable, &rights);
             if let Some(media) = stored {
                 shown = shown.sizes_to_come(shown::sizes_to_come(media));
@@ -1149,10 +1167,10 @@ impl<U: AdminUser> Resource for Library<U> {
             ("uploaded_by".to_owned(), uploader.unwrap_or_else(|| "—".to_owned())),
             (
                 "file_url".to_owned(),
-                match &opened.file {
-                    Some(file) => file.url.clone(),
-                    None if opened.unreachable => format!("None: {CANT_BE_REACHED}."),
-                    None => String::new(),
+                match (&opened.file, opened.unreachable) {
+                    (Some(file), _) => file.url.clone(),
+                    (None, Some(why)) => format!("None: {why}."),
+                    (None, None) => String::new(),
                 },
             ),
             ("file_name".to_owned(), item.file_name.clone()),

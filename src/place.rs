@@ -497,6 +497,12 @@ impl Places {
         }
     }
 
+    /// Whether nothing can reach the files of the place `id` ever again: the table has no row of it, or one of a kind the
+    /// program doesn't know. One whose row can't be read is there, as is one whose keys can't.
+    fn is_gone(&self, id: i64) -> bool {
+        !self.unread.contains(&id) && self.find(id).is_none_or(|place| !place.is_bucket())
+    }
+
     /// Whether a page can show the files of the place `id` with an address: the table holds it
     /// as a bucket, and the row does not put the bucket in front of the host of a service
     /// whoever runs the application named as their own. The address such a row's disk would
@@ -594,6 +600,13 @@ pub(crate) async fn shows(name: &str) -> laravel::Result<Shows> {
     };
 
     Ok(places().await?.shows(key))
+}
+
+/// Whether one of the disks named `names` is a place of the screen's that is gone ([`Places::is_gone`]).
+pub(crate) async fn any_is_gone(names: [&str; 2]) -> laravel::Result<bool> {
+    let places = places().await?;
+
+    Ok(names.into_iter().filter_map(pinned_key).any(|key| places.is_gone(key)))
 }
 
 /// The key of the place a file recorded on the disk named `name` lies in, when it is one of

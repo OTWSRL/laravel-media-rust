@@ -664,7 +664,11 @@ impl<U: AdminUser> Resource for Storage<U> {
                 .cell("folder", "")
                 .cell("served", "")
                 .cell("files", files(None))
-                .cell("new", new_files_say(places.current().is_none(), None, &zone)),
+                .cell(
+                    "new",
+                    // Beside a row that can't be read nothing is stored anywhere: it may be the one that takes new files.
+                    new_files_say(places.unread().is_empty() && places.current().is_none(), None, &zone),
+                ),
             Row::new(THIS_SERVER)
                 .cell("place", "This server's disk")
                 .cell("folder", "")

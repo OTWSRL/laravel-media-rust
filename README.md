@@ -993,15 +993,16 @@ network; the folder is added to it), the access key ID and the secret access key
   address no longer leads to the internet) says something of the server, and is told to whoever holds the screen's
   capability, and to the log, with who was refused.
 - **A file whose place is no longer in the table**, as after a row deleted by hand or a dump restored in part, is
-  listed with its title and its name and without its file, and says that its storage can't be reached. It takes no
+  listed with its title and its name and without its file, and says that its storage is no longer there. It takes no
   page from anyone: the grid, the table, the chooser and the file's own screen answer as ever, with every other
   file. It can be deleted from the library; nothing here can reach its file, which stays at its address, and both
   the answer and the log say so. A file is listed so too when its place's row is there and no address can be
   written of it: a public address that is none, or a bucket put in front of the host of a service whoever runs the
-  site named, whose address would name a host nobody named. A place whose row the program can't read (a row with
-  no date, a text where a yes or no belongs) is said in the list of places and in the log; until it is put right
-  in the database no file is stored anywhere and no place is changed, since that row may be the one that says where
-  new files go. Whoever removes such a row removes the keys of that storage with it. Where `migrate` hasn't run since an upgrade, it is
+  site named, whose address would name a host nobody named. It says then that its storage can't be used at the moment,
+  and so does one in a place whose row the program can't read (a row with no date, a text where a yes or no belongs).
+  Such a row is said in the list of places and in the log; until it is put right in the database no file is stored
+  anywhere, no place is changed and `media:move` moves nothing, since that row may be the one that says where new files go.
+  Whoever removes such a row removes the keys of that storage with it. Where `migrate` hasn't run since an upgrade, it is
   none of the rows, and both say that instead: "Upgrading from 0.2".
 - **Each file stays where it was stored.** Choosing another place changes where new files go and moves nothing.
   Each item records the place that holds its file, and Spatie's library records the file under a disk named for
@@ -1109,8 +1110,8 @@ this server's disk it is a path: in a feed or a mail, put your site's address in
   file opens all the same.
 - **No session is read and no cookie is set.** The address is in none of the framework's route groups, and nothing that
   is signed is written to the log, the database or a cache.
-- **Where the keys of a bucket can't be read**, since `APP_KEY` was changed, nothing can be signed. The library shows its files as it
-  does those of a storage that is gone, the address answers `503`, and the log says why.
+- **Where the keys of a bucket can't be read**, since `APP_KEY` was changed, nothing can be signed. The library shows its files
+  without an address and says that their storage can't be used at the moment, the address answers `503`, and the log says why.
 
 **What this takes from your own routes** are the addresses that begin with `/media/file-` and have exactly three more parts. Routes
 such as `/media/{*path}`, `/media/{a}/{b}/{c}/{d}` and `/{*path}`, a fallback, and files in `public/media` go on answering for
