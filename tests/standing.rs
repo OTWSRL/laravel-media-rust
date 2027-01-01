@@ -84,6 +84,14 @@ fn sent_to(answer: &TestResponse) -> String {
     answer.header("location").expect("a way").to_owned()
 }
 
+/// The address `to` was signed for `seconds`: never for longer, and shorter by no more than what passed while it was
+/// made. The clock's second may end in the middle of that.
+fn assert_signed_for(to: &str, seconds: u64) {
+    let (_, after) = to.split_once("X-Amz-Expires=").expect("how long it lasts");
+    let lasts: u64 = after.split('&').next().unwrap().parse().expect("a number of seconds");
+    assert!((seconds - 10..=seconds).contains(&lasts), "{lasts} of {seconds}: {to}");
+}
+
 /// What a 404 of the address is, whatever it is for.
 fn assert_no_such_file(answer: &TestResponse, asked: &str) -> String {
     assert_eq!(answer.status().as_u16(), 404, "{asked}");
@@ -140,7 +148,7 @@ async fn a_private_file_is_shown_with_an_address_on_this_site_that_leads_to_a_si
         assert_eq!(ran.take().len(), 1, "{address}");
         let to = sent_to(&answer);
         assert!(to.starts_with(&format!("{BUCKET}{path}?")), "{address} led to {to}");
-        assert!(to.contains("X-Amz-Expires=3600&"), "{to}");
+        assert_signed_for(&to, 3600);
         assert!(to.contains("X-Amz-Signature="), "{to}");
         assert_eq!(answer.header("cache-control"), Some("private, max-age=1800"));
         assert_eq!(answer.header("set-cookie"), None);
@@ -184,7 +192,7 @@ async fn the_way_to_a_sound_lasts_for_half_a_day_and_is_kept_no_longer_than_any_
 
     let answer = app.get(shown(&app, id).await[0].as_str()).await;
 
-    assert!(sent_to(&answer).contains("X-Amz-Expires=43200&"));
+    assert_signed_for(&sent_to(&answer), 43_200);
     assert_eq!(answer.header("cache-control"), Some("private, max-age=1800"));
 
     Ok(())
