@@ -160,7 +160,9 @@ async fn a_run_that_ends_at_any_step_leaves_a_picture_that_is_shown_and_the_next
     let site = site(&app).await?;
     sizes_are_made(&site).await;
     for step in [Step::Claimed, Step::Copied] {
+        let before = crate::claim::now();
         killed_at(step, run(180), async |run| moves(run, site.photo).await).await;
+        let claimed_in = before..=crate::claim::now();
         is_shown_from(&site, "public").await;
         let said = elsewhere(site.photo).await.expect("it says where the copies lie");
         let named: Vec<&str> = said["files"]
@@ -170,10 +172,10 @@ async fn a_run_that_ends_at_any_step_leaves_a_picture_that_is_shown_and_the_next
             .map(|file| file["path"].as_str().unwrap())
             .collect();
         assert_eq!(named.len(), 3, "{step:?}: {said}");
-        assert_eq!(
-            said["claim"]["until"].as_i64().unwrap() - crate::claim::now(),
-            180,
-            "{step:?}"
+        let until = said["claim"]["until"].as_i64().unwrap();
+        assert!(
+            claimed_in.contains(&(until - 180)),
+            "{step:?}: until {until}, claimed in {claimed_in:?}"
         );
         for path in at("archive").await {
             assert!(named.contains(&path.as_str()), "{step:?}: nobody knows of {path}");
