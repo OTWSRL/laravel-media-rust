@@ -30,7 +30,7 @@ use spatie_medialibrary::MediaLibrary;
 
 use crate::actor::{self, Actor, NotNow, Turn};
 use crate::capability::MANAGE_MEDIA_SETTINGS;
-use crate::place::{self, AMAZON, BUCKET, Bucket, DISK, Keys, NewFiles, OTHER, Place, Places, places};
+use crate::place::{self, AMAZON, BUCKET, Bucket, DISK, Keys, NewFiles, OTHER, Place, Places, Unusable, places};
 use crate::proof;
 use crate::reach::{self, Rules};
 use crate::when::Zone;
@@ -91,6 +91,11 @@ const ON_THIS_SERVERS_DISK: &str = "Tick this to keep new files in a folder of t
 /// What a change is told when a row of the table can't be read: nothing is changed beside it.
 const A_ROW_CANT_BE_READ: &str = "Nothing was changed: the table of storages holds a row that can't be read. Whoever \
                                   runs the site has to put it right in the database first.";
+
+/// What it is told when the table is one from before, and `migrate` hasn't run.
+const THE_TABLE_IS_OLDER: &str = "Nothing was changed: the table of storages is from an older version of the library. \
+                                  Whoever runs the site has to run the command migrate first, and change nothing in \
+                                  the table by hand: the keys of the storages lie in it.";
 
 /// What a change is told when the table refused it because another change was saved at the
 /// same moment: the same place added twice, or two places chosen for new files.
@@ -450,11 +455,20 @@ fn others(places: &Places, except: Option<i64>) -> Vec<&str> {
         .collect()
 }
 
+/// Why nothing is changed beside `places`: one of their rows can't be read, and may be the one that says where new files
+/// go.
+fn nothing_is_changed(places: &Places) -> Option<&'static str> {
+    places.unread_because().map(|why| match why {
+        Unusable::TableIsOlder => THE_TABLE_IS_OLDER,
+        _ => A_ROW_CANT_BE_READ,
+    })
+}
+
 /// Whether `bucket` may be added beside `places`: there is room for it, and it is not one of
 /// them already.
 fn may_be_added(places: &Places, bucket: &Bucket) -> Result<(), Invalid> {
-    if !places.unread().is_empty() {
-        return Err(Invalid::form(A_ROW_CANT_BE_READ));
+    if let Some(why) = nothing_is_changed(places) {
+        return Err(Invalid::form(why));
     }
     if places.rows().len() >= place::MOST {
         return Err(Invalid::form(format!(
@@ -689,14 +703,18 @@ impl<U: AdminUser> Resource for Storage<U> {
         }
         // A row the program can't read is said, so that someone looks: it is no place to anyone
         // until it is put right, and nothing here can change it.
+        let why = if places.unread_because() == Some(Unusable::TableIsOlder) {
+            "A storage that can't be read until the command migrate has run: the table of storages is from an older \
+             version of the library. Whoever runs the site has to run it, and change nothing in the table by hand: the \
+             keys of the storages lie in it. Until then no file is stored anywhere."
+        } else {
+            "A row of the table of storages that can't be read. Whoever runs the site has to put it right in the \
+             database: until then no file is stored anywhere."
+        };
         for key in places.unread() {
             rows.push(
                 Row::new(format!("unreadable-{key}"))
-                    .cell(
-                        "place",
-                        "A row of the table of storages that can't be read. Whoever runs the site has to put it \
-                         right in the database: until then no file is stored anywhere.",
-                    )
+                    .cell("place", why)
                     .cell("folder", "")
                     .cell("served", "")
                     .cell("files", files(Some(*key)))
@@ -1055,8 +1073,8 @@ impl<U: AdminUser> Resource for Storage<U> {
             let saved = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
                 let held = place::held().await?;
                 still_allowed::<U>(&arrived).await?;
-                if !held.unread().is_empty() {
-                    return Ok(Some(Err(Invalid::form(A_ROW_CANT_BE_READ))));
+                if let Some(why) = nothing_is_changed(&held) {
+                    return Ok(Some(Err(Invalid::form(why))));
                 }
                 let Some(now) = held.find(id).filter(|place| place.is_bucket()) else {
                     return Ok(None);
@@ -1168,7 +1186,10 @@ impl<U: AdminUser> Resource for Storage<U> {
 async fn tested(id: i64) -> laravel::Result<Result<Place, String>> {
     let places = places().await?;
     let Some(place) = places.find(id).filter(|place| place.is_bucket()).cloned() else {
-        return Ok(Err(NO_LONGER_THERE.to_owned()));
+        return Ok(Err(match places.why_unread(id) {
+            Some(Unusable::TableIsOlder) => THE_TABLE_IS_OLDER.to_owned(),
+            _ => NO_LONGER_THERE.to_owned(),
+        }));
     };
     let Some(keys) = place.opened() else {
         return Ok(Err(
@@ -1265,8 +1286,8 @@ async fn choose<U: AdminUser>(arrived: Actor, turn: Turn, chosen: Chosen) -> lar
         let changed = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
             let held = place::held().await?;
             still_allowed::<U>(&arrived).await?;
-            if !held.unread().is_empty() {
-                return Ok(Err(A_ROW_CANT_BE_READ.to_owned()));
+            if let Some(why) = nothing_is_changed(&held) {
+                return Ok(Err(why.to_owned()));
             }
             let place = match chosen {
                 Chosen::Environment => None,
@@ -1401,8 +1422,8 @@ async fn remove<U: AdminUser>(arrived: Actor, turn: Turn, ids: Vec<i64>) -> lara
         let removed = actor::change_in_turn(Some(&arrived), actor::TAKES, async |_| {
             let held = place::held().await?;
             still_allowed::<U>(&arrived).await?;
-            if !held.unread().is_empty() {
-                return Ok(Err(A_ROW_CANT_BE_READ));
+            if let Some(why) = nothing_is_changed(&held) {
+                return Ok(Err(why));
             }
             let found: Vec<&Place> = held.rows().iter().filter(|place| ids.contains(&place.id)).collect();
             if found.is_empty() {

@@ -19,7 +19,7 @@ use futures_util::future::BoxFuture;
 use laravel::config::filesystems::{DiskConfig, S3Disk};
 use laravel::context::Context;
 use laravel::db;
-use laravel::model::model;
+use laravel::model::{Model, model};
 use laravel::storage::Disk;
 use laravel::time::{Timestamp, ToSpan};
 use serde::{Deserialize, Serialize};
@@ -340,17 +340,35 @@ pub(crate) fn takes_buckets() -> bool {
     laravel::storage::build(S3Disk::new("bucket", "us-east-1").credentials("none", "none")).is_ok()
 }
 
-/// One row of the table as it was read: the place, or the key of a row that can't be read as
+/// One row of the table as it was read: the place, or what is known of a row that can't be read as
 /// one. A row written from outside the screen may hold what the program can't read: an empty
 /// date, a text where a yes or no belongs. Such a row is told apart here, and never takes the
 /// whole reading with it: one row must not take the library from everyone.
-struct Read(Result<Place, i64>);
+struct Read(Result<Place, Unread>);
+
+/// A row that can't be read as a place.
+struct Unread {
+    key: i64,
+    /// The columns that the program reads and the table doesn't have: its migration hasn't run yet. Nothing is known to
+    /// be wrong with the row then.
+    lacks: Vec<&'static str>,
+}
 
 impl db::FromRow for Read {
     fn from_row(row: &db::Row) -> laravel::Result<Self> {
-        Ok(Self(
-            Place::from_row(row).map_err(|_| row.try_get("id").unwrap_or_default()),
-        ))
+        Ok(Self(Place::from_row(row).map_err(|_| Unread::of(row))))
+    }
+}
+
+impl Unread {
+    fn of(row: &db::Row) -> Self {
+        let there = row.column_names();
+        let read = Place::META.columns.iter().map(|column| column.name);
+
+        Self {
+            key: row.try_get("id").unwrap_or_default(),
+            lacks: read.filter(|name| !there.contains(name)).collect(),
+        }
     }
 }
 
@@ -382,6 +400,8 @@ pub(crate) struct Places {
     rows: Vec<Place>,
     /// The keys of the rows that can't be read as a place.
     unread: Vec<i64>,
+    /// The columns the table lacks, where that is why: see [`Unread::lacks`].
+    lacks: Vec<&'static str>,
     built: Mutex<BTreeMap<i64, Disk>>,
     /// Whether an address can be written for the files of a place, for each place that was
     /// asked about so far: judged once for a request, however many files of the place it shows.
@@ -394,18 +414,46 @@ impl Places {
         for row in read {
             match row.0 {
                 Ok(place) => places.rows.push(place),
-                Err(key) => places.unread.push(key),
+                Err(unread) => {
+                    places.unread.push(unread.key);
+                    places.lacks = unread.lacks;
+                }
             }
         }
-        if !places.unread.is_empty() {
-            tracing::error!(
+        match places.unread_because() {
+            Some(Unusable::TableIsOlder) => tracing::error!(
+                rows = ?places.unread,
+                columns = ?places.lacks,
+                "Media: the table of storages is from an older version of the library, and lacks a column that this \
+                 version reads. Run `migrate`. Change nothing in the table and remove no row: the keys of the storages \
+                 lie in them. Until then files in the storages can't be reached, and no file is stored anywhere."
+            ),
+            Some(_) => tracing::error!(
                 rows = ?places.unread,
                 "Media: the table of storages holds rows that can't be read. Files in them can't be reached, and no \
-                 file is stored anywhere until the rows are put right or removed."
-            );
+                 file is stored anywhere until the rows are put right or removed. Whoever removes a row removes the \
+                 keys of that storage with it, and the files that lie there can't be reached any more."
+            ),
+            None => {}
         }
 
         places
+    }
+
+    /// Why the table holds rows that can't be read as a place, where it does.
+    pub(crate) fn unread_because(&self) -> Option<Unusable> {
+        if self.unread.is_empty() {
+            None
+        } else if self.lacks.is_empty() {
+            Some(Unusable::RowUnreadable)
+        } else {
+            Some(Unusable::TableIsOlder)
+        }
+    }
+
+    /// Why nothing is known of the place `id`: its row is there, and can't be read.
+    pub(crate) fn why_unread(&self, id: i64) -> Option<Unusable> {
+        self.unread_because().filter(|_| self.unread.contains(&id))
     }
 
     pub(crate) fn rows(&self) -> &[Place] {
@@ -445,8 +493,7 @@ impl Places {
                 (_, Err(why)) => Removal::NotNow(Unusable::Address(why)),
             },
             Some(_) => Removal::Gone,
-            None if self.unread.contains(&id) => Removal::NotNow(Unusable::RowUnreadable),
-            None => Removal::Gone,
+            None => self.why_unread(id).map_or(Removal::Gone, Removal::NotNow),
         }
     }
 
@@ -694,6 +741,8 @@ pub(crate) enum Unusable {
     Address(Refused),
     /// The table holds a row that can't be read as a place.
     RowUnreadable,
+    /// The table lacks a column that the program reads: `migrate` hasn't run since the program is a newer one.
+    TableIsOlder,
     /// The table holds no such place.
     Gone,
     /// The library's rows are in SQLite, and new files would go to a bucket.
@@ -721,6 +770,10 @@ impl Unusable {
             Self::RowUnreadable => {
                 "The table of storages holds a row that can't be read. Whoever runs the site has to put it right in \
                  the database."
+            }
+            Self::TableIsOlder => {
+                "The table of storages is from an older version of the library. Whoever runs the site has to run the \
+                 command migrate, and change nothing in the table by hand: the keys of the storages lie in it."
             }
             Self::Gone => "The storage is no longer among the library's storages.",
             Self::SqliteWithABucket => {
@@ -757,8 +810,7 @@ async fn usable_of(places: &Places, id: i64) -> Result<(), Unusable> {
         Some(place) if place.is_bucket() => place,
         // This server's disk is reached with no key and at no address.
         Some(_) => return Ok(()),
-        None if places.unread().contains(&id) => return Err(Unusable::RowUnreadable),
-        None => return Err(Unusable::Gone),
+        None => return Err(places.why_unread(id).unwrap_or(Unusable::Gone)),
     };
     if place.opened().is_none() {
         return Err(Unusable::KeysUnreadable);
@@ -789,9 +841,13 @@ async fn resolved(name: &str, theirs: &Theirs) -> Result<ResolvedDisk, Error> {
     };
     let places = places().await.map_err(framework)?;
     let Some(place) = places.find(key).filter(|place| place.is_bucket()) else {
-        return Err(Error::Invalid(format!(
-            "the storage `{name}` that holds this file is no longer among the library's places"
-        )));
+        return Err(Error::Invalid(match places.why_unread(key) {
+            Some(why) => format!(
+                "the storage `{name}` that holds this file can't be used: {}",
+                why.reason()
+            ),
+            None => format!("the storage `{name}` that holds this file is no longer among the library's places"),
+        }));
     };
     // A worker's job connects to what it asks for. A page only writes addresses, and looks
     // nothing up; the requests that store and remove ask for themselves.
@@ -810,8 +866,8 @@ async fn resolved(name: &str, theirs: &Theirs) -> Result<ResolvedDisk, Error> {
 pub(crate) async fn stores_nothing(places: &Places) -> laravel::Result<Option<Unusable>> {
     // A row that can't be read may be the one that says where new files go: with one such row no file is
     // stored anywhere, least of all where the environment says.
-    if !places.unread().is_empty() {
-        return Ok(Some(Unusable::RowUnreadable));
+    if let Some(why) = places.unread_because() {
+        return Ok(Some(why));
     }
     let Some(new_files) = NewFiles::by(places) else {
         // The row that says where new files go is of a kind the program does not know.

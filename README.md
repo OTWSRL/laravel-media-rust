@@ -116,8 +116,13 @@ application has started (`laravel::resolve::<MediaLibrary>()`). `src/own.rs` and
 - **A bucket that nobody can read without a key can keep the library's files now**: "Private buckets". Add one only when every
   copy of the site is on the new version. An older one writes the bucket's own addresses into its pages, and the bucket
   refuses them.
-- **Run `migrate`**: the table of the storages has a new column, which says of each storage you have that it is not private. `MEDIA_PRIVATE_DISKS`
-  is a new setting, and empty.
+- **Run `migrate` before the new version serves the site or works on the queue**: the table of the storages has a new column, which
+  says of each storage you have that it is not private. Where a storage was added or chosen on the Media Settings screen, no file is
+  stored until then, none that lies in such a storage is reached, and the log says "the table of storages is from an older version of
+  the library". Nothing is wrong with the table's rows, and the keys of your storages lie in them: change none and remove none. As soon
+  as `migrate` has run everything goes on, without a restart. Where none ever was, files are stored as before, and only adding or
+  choosing one fails.
+- **`MEDIA_PRIVATE_DISKS` is a new setting, and empty.**
 - **Addresses that begin with `/media/file-` and have three more parts belong to the library**: "An address on this site". An application
   that has a route of exactly this form doesn't start until its route is another.
 
@@ -996,7 +1001,8 @@ network; the folder is added to it), the access key ID and the secret access key
   site named, whose address would name a host nobody named. A place whose row the program can't read (a row with
   no date, a text where a yes or no belongs) is said in the list of places and in the log; until it is put right
   in the database no file is stored anywhere and no place is changed, since that row may be the one that says where
-  new files go.
+  new files go. Whoever removes such a row removes the keys of that storage with it. Where `migrate` hasn't run since an upgrade, it is
+  none of the rows, and both say that instead: "Upgrading from 0.2".
 - **Each file stays where it was stored.** Choosing another place changes where new files go and moves nothing.
   Each item records the place that holds its file, and Spatie's library records the file under a disk named for
   that place (`media-storage-7`), through its own `DiskProvider`: no row of Spatie's is written by hand. Which

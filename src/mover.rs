@@ -24,7 +24,7 @@ use crate::elsewhere::{Elsewhere, named};
 use crate::intake;
 use crate::item::Item;
 use crate::moving::{self, Between, Stays, Stops};
-use crate::place::{self, AtThisMoment, Built, NewFilesGo, NoDisk};
+use crate::place::{self, AtThisMoment, Built, NewFilesGo, NoDisk, Unusable};
 use crate::records::{self, printable};
 use crate::removing::{self, Keeps};
 use crate::said::for_the_log;
@@ -220,9 +220,21 @@ impl Command for MoveFiles {
     }
 }
 
+/// Why the command says nothing of the storages and moves nothing between them: their table is one from before, so none of
+/// its rows is read, and where new files go isn't known.
+fn of_an_older_table(at: &AtThisMoment) -> Option<&'static str> {
+    at.places()
+        .unread_because()
+        .filter(|why| *why == Unusable::TableIsOlder)
+        .map(Unusable::reason)
+}
+
 /// The two storages by the names that were typed, or what is wrong with them.
 async fn between(from: &str, to: &str) -> laravel::Result<Result<Between, String>> {
     let at = AtThisMoment::read().await?;
+    if let Some(why) = of_an_older_table(&at) {
+        return Ok(Err(why.to_owned()));
+    }
     let library = laravel::resolve::<MediaLibrary>().await?;
     let new_files = at.new_files_go(&library).await?;
     if to != new_files.disk {
@@ -248,6 +260,11 @@ async fn between(from: &str, to: &str) -> laravel::Result<Result<Between, String
 /// The storages, by the names records have for them, and what lies in each.
 async fn overview(console: &mut Console) -> laravel::Result<u8> {
     let at = AtThisMoment::read().await?;
+    if let Some(why) = of_an_older_table(&at) {
+        console.error(why);
+
+        return Ok(1);
+    }
     let library = laravel::resolve::<MediaLibrary>().await?;
     let new_files = at.new_files_go(&library).await?;
     let mut survey = look_through(&at).await?;
