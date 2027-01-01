@@ -1115,8 +1115,9 @@ this server's disk it is a path: in a feed or a mail, put your site's address in
 **What this takes from your own routes** are the addresses that begin with `/media/file-` and have exactly three more parts. Routes
 such as `/media/{*path}`, `/media/{a}/{b}/{c}/{d}` and `/{*path}`, a fallback, and files in `public/media` go on answering for
 everything else. An address such as `/media/file-abc/x/y/z`, which is no file of the library, is the library's `404` and no longer
-yours. A route of exactly this form can't stand beside it, and the application doesn't start: `Insertion failed due to conflict with
-previously registered route: /media/file-{id}/{uuid}/{size}/{name}`. Give your route another address.
+yours. A `GET` route of exactly this form can't stand beside it, whatever its parts are called. The application doesn't start then, and none
+of its commands runs, `migrate` included: each ends with `the application's routes are invalid` and, below it, the route that is
+meant. Give your route another address.
 
 #### For a few people, or for a few minutes
 

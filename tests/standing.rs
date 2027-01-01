@@ -536,27 +536,63 @@ async fn an_applications_own_addresses_under_media_go_on_answering() {
     }
 }
 
-/// Two routes of one form can't stand side by side. The application doesn't start, and the README quotes what it is told.
+/// Two routes of one form can't stand side by side. The application doesn't start, with a command as little as without one,
+/// and the README quotes what it is told, whichever of the framework's two reasons stands below it.
 #[tokio::test]
 async fn an_application_with_a_route_of_the_very_same_form_is_told_so_at_its_start() {
-    let app = bare().with_routing(|routing, _| {
-        routing.web(|route| {
-            route.get("/media/file-{a}/{b}/{c}/{d}", theirs);
-        });
-    });
+    for (address, because) in [
+        ("/media/file-{id}/{uuid}/{size}/{name}", "is registered twice"),
+        ("/media/file-{a}/{b}/{c}/{d}", "can't be registered"),
+    ] {
+        let with_theirs = || {
+            let app = bare().with_routing(move |routing, _| {
+                routing.web(|route| {
+                    route.get(address, theirs);
+                });
+            });
 
-    // The framework ends the program with it.
-    let starts = AssertUnwindSafe(async { app.create().boot().await })
+            app.create()
+        };
+
+        // The framework ends the program with it.
+        let starts = AssertUnwindSafe(async { with_theirs().boot().await.is_ok() })
+            .catch_unwind()
+            .await;
+        let migrates = AssertUnwindSafe(async {
+            let app = with_theirs();
+            app.scope(async || app.command("migrate --force").await.output().is_empty())
+                .await
+        })
         .catch_unwind()
         .await;
 
-    let ended = starts.expect_err("the application started");
-    let told = ended.downcast_ref::<String>().expect("what it is told");
-    let says = "Insertion failed due to conflict with previously registered route: ";
-    let (_, named) = told.split_once(says).unwrap_or_else(|| panic!("{told}"));
-    assert!(named.starts_with("/media/file-{"), "{told}");
+        for ended in [starts, migrates] {
+            let ended = ended.expect_err("the application started");
+            let told = ended.downcast_ref::<String>().expect("what it is told");
+            let (_, below) = told.split_once(ROUTES_INVALID).unwrap_or_else(|| panic!("{told}"));
+            assert!(below.contains(because) && below.contains("/media/file-{"), "{told}");
+        }
+    }
     let readme = include_str!("../README.md").replace('\n', " ");
-    assert!(readme.contains(&format!("{says}/media/file-{{id}}/{{uuid}}/{{size}}/{{name}}")));
+    assert!(readme.contains(&format!("`{ROUTES_INVALID}`")));
+}
+
+/// What the framework says of two routes that can't stand side by side, above the two.
+const ROUTES_INVALID: &str = "the application's routes are invalid";
+
+/// One of the same form for another method does.
+#[tokio::test]
+async fn a_route_of_the_same_form_for_another_method_stands_beside_it() {
+    let app = bare().with_routing(|routing, _| {
+        routing.routes(|route| {
+            route.post("/media/file-{a}/{b}/{c}/{d}", theirs);
+        });
+    });
+
+    let app = app.create();
+
+    let answer = app.post("/media/file-1/x/y/z").await;
+    assert_eq!(answer.text(), "the application's own");
 }
 
 /// What an application is told when it starts with `named` in `MEDIA_PRIVATE_DISKS`.
