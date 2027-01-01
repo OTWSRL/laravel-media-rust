@@ -3774,7 +3774,7 @@ dependencies = [
 
 [[package]]
 name = "otwdesign-laravel-media"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "file-format",
  "flate2",
